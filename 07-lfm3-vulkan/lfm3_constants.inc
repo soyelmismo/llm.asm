@@ -115,6 +115,8 @@
 %define VK_BUF_USAGE_READBACK                       0x00000022  ; STORAGE | TRANSFER_DST
 %define VK_BUF_USAGE_KV                             0x00000023  ; STORAGE | TRANSFER_DST | TRANSFER_SRC
 %define VK_BUF_USAGE_STAGING                        0x00000001  ; TRANSFER_SRC
+%define VK_BUF_USAGE_XFER                           0x00000003  ; TRANSFER_SRC | TRANSFER_DST
+%define LFM3_XFER_BUF_BYTES                         4194304     ; 4 MiB persistent host DMA buffer
 
 %define VK_SHARING_MODE_EXCLUSIVE                   0
 %define VK_COMMAND_POOL_CREATE_RESET_CMD_BUF_BIT    0x00000002
@@ -519,4 +521,7 @@ LFM3_BATCH_MAX                      equ 64
 %define LFM3_ST_SWA_CKPT0_W                 1096        ; uint32 word offset in kv_buf
 %define LFM3_ST_SWA_CKPT1_W                 1100        ; uint32 word offset in kv_buf
 %define LFM3_ST_SWA_KV_BYTES                1104        ; uint64 total swa_kv bytes
-%define LFM3_ST_TOTAL_SIZE                  1112
+%define LFM3_ST_XFER_BUF                    1112        ; VkBuffer (4 MiB host-visible DMA)
+%define LFM3_ST_XFER_MEM                    1120        ; VkDeviceMemory
+%define LFM3_ST_XFER_MAP                    1128        ; void * persistently mapped
+%define LFM3_ST_TOTAL_SIZE                  1136

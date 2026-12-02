@@ -18,6 +18,11 @@ extern lfm3_vk_init
 extern lfm3_vk_reset_state
 extern lfm3_vk_save_state
 extern lfm3_vk_load_state
+extern lfm3_vk_snapshot_size
+extern lfm3_vk_export_snapshot
+extern lfm3_vk_import_snapshot
+extern sys_mmap_anon
+extern sys_munmap
 extern lfm3_vk_forward
 extern lfm3_vk_prefill_batch
 extern lfm3_vk_free
@@ -460,6 +465,251 @@ print_rate:
 ; ============================================================================
 ; _start — Linux x86-64 ELF entrypoint
 ; ============================================================================
+; ============================================================================
+; 128-Session / 4 GiB LRU RAM Prefix-Cache Pool helpers
+; ============================================================================
+%define POOL_MAX_SLOTS      128
+%define POOL_SLOT_SIZE      32          ; +0 len, +8 last_used, +16 map_bytes, +24 map_ptr
+%define POOL_MAX_BYTES      4294967296  ; 4 GiB RAM cap
+%define POOL_MIN_SAVE_TOKS  64          ; ignore tiny pings (<64 tok)
+
+; void pool_free_all(void)
+pool_free_all:
+    push    rbx
+    push    r12                         ; 2 pushes(16) + ret(8) = 24 -> sub 8
+    sub     rsp, 8
+    lea     rbx, [rel g_pool]
+    xor     r12d, r12d
+.lp:
+    cmp     r12d, POOL_MAX_SLOTS
+    jae     .done
+    mov     rdi, [rbx + 24]             ; map_ptr
+    test    rdi, rdi
+    jz      .next
+    mov     rsi, [rbx + 16]             ; map_bytes
+    call    sys_munmap
+    mov     qword [rbx + 0], 0
+    mov     qword [rbx + 8], 0
+    mov     qword [rbx + 16], 0
+    mov     qword [rbx + 24], 0
+.next:
+    add     rbx, POOL_SLOT_SIZE
+    inc     r12d
+    jmp     .lp
+.done:
+    mov     qword [rel g_pool_used_bytes], 0
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; int64 pool_find_best(const uint32 *prompt [rdi], uint64 max_lcp [rsi], uint64 min_pos [rdx])
+; Returns slot index 0..127 with largest len <= max_lcp and len > min_pos, or -1.
+pool_find_best:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    cld
+    mov     r12, rdi                    ; prompt
+    mov     r13, rsi                    ; max_lcp
+    mov     r14, rdx                    ; best_pos = min_pos
+    mov     r15, -1                     ; best_idx = -1
+    lea     rbx, [rel g_pool]
+    xor     r8d, r8d                    ; idx = 0
+.lp:
+    cmp     r8d, POOL_MAX_SLOTS
+    jae     .done
+    mov     rcx, [rbx + 0]              ; slot.len
+    test    rcx, rcx
+    jz      .next
+    cmp     rcx, r14                    ; must beat best_pos
+    jbe     .next
+    cmp     rcx, r13                    ; must fit <= max_lcp
+    ja      .next
+    mov     rsi, [rbx + 24]             ; slot.map_ptr (starts with uint32 toks[len])
+    test    rsi, rsi
+    jz      .next
+    mov     rdi, r12
+    mov     r9, rcx                     ; save len
+    repe    cmpsd
+    jne     .next
+    mov     r14, r9                     ; new best_pos
+    mov     r15, r8                     ; new best_idx
+.next:
+    add     rbx, POOL_SLOT_SIZE
+    inc     r8d
+    jmp     .lp
+.done:
+    mov     rax, r15
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; void pool_save_current(uint64 pos [rdi])
+; Saves g_cached_toks[0..pos) + GPU snapshot into the 128-slot / 4 GiB LRU RAM pool.
+pool_save_current:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6 pushes(48) + 8 + ret(8) = 64 (16B aligned)
+    cld
+
+    mov     r12, rdi                    ; pos
+    cmp     r12, POOL_MIN_SAVE_TOKS
+    jb      .ret
+    cmp     r12, LFM3_MAX_PROMPT_TOKS
+    ja      .ret
+
+    ; 1. Dedup: if exact same (len, toks) already in pool, just refresh LRU tick
+    lea     rbx, [rel g_pool]
+    xor     r8d, r8d
+.dedup_lp:
+    cmp     r8d, POOL_MAX_SLOTS
+    jae     .calc_sz
+    cmp     [rbx + 0], r12
+    jne     .dedup_next
+    mov     rsi, [rbx + 24]
+    test    rsi, rsi
+    jz      .dedup_next
+    lea     rdi, [rel g_cached_toks]
+    mov     rcx, r12
+    repe    cmpsd
+    jne     .dedup_next
+    inc     qword [rel g_pool_tick]
+    mov     rax, [rel g_pool_tick]
+    mov     [rbx + 8], rax
+    jmp     .ret
+.dedup_next:
+    add     rbx, POOL_SLOT_SIZE
+    inc     r8d
+    jmp     .dedup_lp
+
+.calc_sz:
+    mov     rdi, r12
+    call    lfm3_vk_snapshot_size       ; rax = snap_bytes
+    mov     rcx, r12
+    shl     rcx, 2                      ; toks_bytes = pos * 4
+    add     rax, rcx
+    add     rax, 4095
+    and     rax, -4096                  ; page-aligned map_bytes
+    mov     r13, rax                    ; need_bytes
+    mov     rdx, POOL_MAX_BYTES
+    cmp     r13, rdx
+    ja      .ret
+
+.evict_check:
+    ; Check if we have budget AND a free slot
+    mov     rax, [rel g_pool_used_bytes]
+    add     rax, r13
+    mov     rdx, POOL_MAX_BYTES
+    cmp     rax, rdx
+    ja      .do_evict
+
+    ; Find first free slot
+    lea     rbx, [rel g_pool]
+    xor     r14d, r14d
+.find_free:
+    cmp     r14d, POOL_MAX_SLOTS
+    jae     .do_evict
+    cmp     qword [rbx + 0], 0
+    je      .alloc_slot
+    add     rbx, POOL_SLOT_SIZE
+    inc     r14d
+    jmp     .find_free
+
+.do_evict:
+    ; Find occupied slot with minimum last_used
+    lea     rbp, [rel g_pool]
+    xor     r8d, r8d
+    mov     r9, -1                      ; victim ptr = NULL
+    mov     r10, -1                     ; min_tick = UINT64_MAX
+.evict_scan:
+    cmp     r8d, POOL_MAX_SLOTS
+    jae     .evict_victim
+    cmp     qword [rbp + 0], 0
+    je      .evict_next
+    mov     rax, [rbp + 8]
+    cmp     rax, r10
+    jae     .evict_next
+    mov     r10, rax
+    mov     r9, rbp
+.evict_next:
+    add     rbp, POOL_SLOT_SIZE
+    inc     r8d
+    jmp     .evict_scan
+
+.evict_victim:
+    cmp     r9, -1
+    je      .ret                        ; nothing to evict (impossible if need <= max)
+    mov     rdi, [r9 + 24]
+    mov     rsi, [r9 + 16]
+    push    r9
+    sub     rsp, 8
+    call    sys_munmap
+    add     rsp, 8
+    pop     r9
+    mov     rax, [r9 + 16]
+    sub     [rel g_pool_used_bytes], rax
+    mov     qword [r9 + 0], 0
+    mov     qword [r9 + 8], 0
+    mov     qword [r9 + 16], 0
+    mov     qword [r9 + 24], 0
+    jmp     .evict_check
+
+.alloc_slot:
+    ; rbx points to free PoolSlot
+    mov     rdi, r13
+    call    sys_mmap_anon
+    cmp     rax, -4096
+    ja      .ret                        ; mmap failed -> skip caching cleanly
+    mov     r15, rax                    ; map_ptr
+
+    ; Copy token IDs into start of mapped buffer
+    mov     rdi, r15
+    lea     rsi, [rel g_cached_toks]
+    mov     rcx, r12
+    rep     movsd
+
+    ; Export GPU snapshot right after token IDs
+    lea     rdi, [r15 + r12*4]
+    mov     rsi, r12
+    call    lfm3_vk_export_snapshot
+    test    rax, rax
+    jz      .commit_slot
+
+    ; Export failed -> unmap and return
+    mov     rdi, r15
+    mov     rsi, r13
+    call    sys_munmap
+    jmp     .ret
+
+.commit_slot:
+    inc     qword [rel g_pool_tick]
+    mov     rax, [rel g_pool_tick]
+    mov     [rbx + 0], r12              ; len
+    mov     [rbx + 8], rax              ; last_used
+    mov     [rbx + 16], r13             ; map_bytes
+    mov     [rbx + 24], r15             ; map_ptr
+    add     [rel g_pool_used_bytes], r13
+
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 _start:
     mov     r12, [rsp]                  ; argc
     lea     r13, [rsp + 8]              ; argv
@@ -1441,15 +1691,31 @@ _start:
 .chk_live:
     mov     rcx, [rel g_cached_len]
     test    rcx, rcx
-    jz      .apply_cache
+    jz      .chk_pool
     cmp     rcx, rax
-    ja      .apply_cache
+    ja      .chk_pool
     cmp     rcx, rbx
-    jbe     .apply_cache
+    jbe     .chk_pool
     mov     rbx, rcx
     mov     r13d, 3
 
+.chk_pool:
+    ; Also check 128-session LRU RAM pool (r8 = max_lcp = n_prompt - 1)
+    mov     rdi, [rbp + CTX_BUF_PROMPT]
+    mov     rsi, r8
+    mov     rdx, rbx
+    call    pool_find_best
+    test    rax, rax
+    js      .apply_cache
+    mov     [rel g_serve_pool_hit], rax
+    imul    rcx, rax, POOL_SLOT_SIZE
+    lea     rdx, [rel g_pool]
+    mov     rbx, [rdx + rcx + 0]        ; best_pos = slot.len
+    mov     r13d, 4                     ; best_mode = 4 (RAM pool import)
+
 .apply_cache:
+    cmp     r13d, 4
+    je      .do_load_pool
     cmp     r13d, 3
     je      .cache_ready
     cmp     r13d, 2
@@ -1479,6 +1745,33 @@ _start:
     call    lfm3_vk_load_state
     test    rax, rax
     jnz     .err_vk_fwd
+    jmp     .cache_ready
+
+.do_load_pool:
+    mov     rax, [rel g_serve_pool_hit]
+    imul    rcx, rax, POOL_SLOT_SIZE
+    lea     r10, [rel g_pool]
+    add     r10, rcx                    ; slot ptr
+    mov     r11, [r10 + 24]             ; map_ptr
+    lea     rdi, [r11 + rbx*4]          ; snapshot data ptr
+    mov     rsi, rbx                    ; n_tokens
+    push    r10
+    push    r11
+    call    lfm3_vk_import_snapshot
+    pop     r11
+    pop     r10
+    test    rax, rax
+    jnz     .err_vk_fwd
+    ; Refresh LRU tick & mirror restored tokens into g_cached_toks[0..rbx)
+    inc     qword [rel g_pool_tick]
+    mov     rax, [rel g_pool_tick]
+    mov     [r10 + 8], rax
+    mov     rsi, r11
+    lea     rdi, [rel g_cached_toks]
+    mov     rcx, rbx
+    rep     movsd
+    mov     qword [rel g_ckpt0_len], 0
+    mov     qword [rel g_ckpt1_len], 0
 
 .cache_ready:
     ; Invalidate any checkpoint strictly beyond start_pos (rbx)
@@ -1606,6 +1899,8 @@ _start:
     jnz     .err_vk_fwd
     mov     [rel g_ckpt0_len], rbx
     mov     qword [rel g_serve_pf_stop], 0
+    mov     rdi, rbx
+    call    pool_save_current
     jmp     .serve_pf_lp
 
 .serve_gen_init:
@@ -1620,6 +1915,8 @@ _start:
     test    rax, rax
     jnz     .err_vk_fwd
     mov     [rel g_ckpt1_len], rbx
+    mov     rdi, rbx
+    call    pool_save_current
 .serve_gen_sel:
     mov     edi, r14d
     mov     esi, r15d
@@ -1810,6 +2107,7 @@ _start:
     call    sys_exit_group
 
 .clean_exit:
+    call    pool_free_all
     call    lfm3_vk_free
     call    lfm3_model_free
     xor     edi, edi
@@ -1913,3 +2211,9 @@ alignb 16
 g_seg_toks:         resd 8192
 alignb 16
 g_cached_toks:      resd LFM3_MAX_PROMPT_TOKS
+alignb 8
+g_pool_tick:        resq 1
+g_pool_used_bytes:  resq 1
+g_serve_pool_hit:   resq 1
+alignb 16
+g_pool:             resb POOL_MAX_SLOTS * POOL_SLOT_SIZE

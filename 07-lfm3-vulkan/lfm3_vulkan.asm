@@ -87,6 +87,9 @@ global lfm3_vk_init
 global lfm3_vk_reset_state
 global lfm3_vk_save_state
 global lfm3_vk_load_state
+global lfm3_vk_snapshot_size
+global lfm3_vk_export_snapshot
+global lfm3_vk_import_snapshot
 global lfm3_vk_forward
 global lfm3_vk_prefill_batch
 global lfm3_vk_free
@@ -989,6 +992,357 @@ lfm3_vk_copy_state_common:
     ret
 
 ; ============================================================================
+; uint64 lfm3_vk_snapshot_size(uint64 n_tokens [rdi]) -> rax
+; Returns exact byte size of [conv_state | swa_kv | full_kv(0..n_tokens)].
+; ============================================================================
+lfm3_vk_snapshot_size:
+    lea     r8, [rel g_lfm3]
+    lea     r9, [rel g_ctx]
+    mov     rax, [r8 + LFM3_ST_N_FULL_LAYERS]
+    shl     rax, 1                      ; 2 * n_full_layers (K + V)
+    imul    rax, [r9 + CTX_N_KV_HEADS]  ; n_slices = 2 * n_full_layers * n_kv_heads
+    imul    rax, rdi                    ; n_slices * n_tokens
+    imul    rax, LFM3_KV_Q8_WORDS_PER_HD * 4 ; * 136 bytes per token-head
+    add     rax, [r8 + LFM3_ST_CONV_STATE_BYTES]
+    add     rax, [r8 + LFM3_ST_SWA_KV_BYTES]
+    ret
+
+; ============================================================================
+; int64 lfm3_vk_export_snapshot(void *dst [rdi], uint64 n_tokens [rsi]) -> rax
+; int64 lfm3_vk_import_snapshot(const void *src [rdi], uint64 n_tokens [rsi]) -> rax
+; Copies [conv_state | swa_kv | full_kv(0..n_tokens)] between GPU VRAM and
+; host RAM via the persistent 4 MiB DMA transfer buffer. Returns 0 or -1.
+; ============================================================================
+lfm3_vk_export_snapshot:
+    xor     edx, edx                    ; dir = 0 (GPU -> RAM)
+    jmp     lfm3_vk_snapshot_common
+
+lfm3_vk_import_snapshot:
+    mov     edx, 1                      ; dir = 1 (RAM -> GPU)
+
+lfm3_vk_snapshot_common:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Stack layout (6 pushes = 48B + ret 8B = 56B -> need 1608B so 1664 % 16 == 0):
+    ;   [rsp + 0..31]     : VkCommandBufferBeginInfo (32B)
+    ;   [rsp + 32..55]    : single VkBufferCopy (24B) for conv/swa
+    ;   [rsp + 56..63]    : n_slices (uint64)
+    ;   [rsp + 64..71]    : slice_bytes (uint64 = n_tokens * 136)
+    ;   [rsp + 72..79]    : head_stride_bytes (uint64 = max_seq * 136)
+    ;   [rsp + 80..87]    : cur_slice (uint64)
+    ;   [rsp + 88..95]    : cur_slice_off (uint64)
+    ;   [rsp + 96..103]   : batch_bytes (uint64)
+    ;   [rsp + 104..111]  : batch_count (uint64)
+    ;   [rsp + 112..1647] : VkBufferCopy[64] (64 * 24 = 1536B)
+    sub     rsp, 1656                   ; 48 + 8 + 1656 = 1712 (1712 % 16 == 0!)
+    cld
+
+    lea     rbx, [rel g_lfm3]
+    lea     rbp, [rel g_ctx]
+    mov     r12, rdi                    ; host_ptr (cursor)
+    mov     r13, rsi                    ; n_tokens
+    mov     r14d, edx                   ; dir (0=export, 1=import)
+
+    cmp     r13, [rbp + CTX_MAX_SEQ]
+    ja      .snap_err
+    mov     rax, [rbx + LFM3_ST_XFER_MAP]
+    test    rax, rax
+    jz      .snap_err
+
+    ; --- 1. Transfer conv_state (arena_buf <-> host_ptr) ---
+    mov     r15, [rbx + LFM3_ST_CONV_STATE_BYTES]
+    test    r15, r15
+    jz      .snap_swa
+    cmp     r15, LFM3_XFER_BUF_BYTES
+    ja      .snap_err
+
+    test    r14d, r14d
+    jz      .conv_exp
+    ; Import conv_state: memcpy host_ptr -> xfer_map, then GPU copy xfer -> arena
+    mov     rdi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rsi, r12
+    mov     rcx, r15
+    rep     movsb
+    mov     qword [rsp + 32 + VK_BUF_COPY_SRC_OFF], 0
+    mov     eax, [rbx + LFM3_ST_OFF_CONV_STATE]
+    shl     rax, 2
+    mov     [rsp + 32 + VK_BUF_COPY_DST_OFF], rax
+    mov     [rsp + 32 + VK_BUF_COPY_COPY_SIZE], r15
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_XFER_BUF]
+    mov     rdx, [rbx + LFM3_ST_ARENA_BUF]
+    mov     ecx, 1
+    lea     r8, [rsp + 32]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    add     r12, r15
+    jmp     .snap_swa
+
+.conv_exp:
+    mov     eax, [rbx + LFM3_ST_OFF_CONV_STATE]
+    shl     rax, 2
+    mov     [rsp + 32 + VK_BUF_COPY_SRC_OFF], rax
+    mov     qword [rsp + 32 + VK_BUF_COPY_DST_OFF], 0
+    mov     [rsp + 32 + VK_BUF_COPY_COPY_SIZE], r15
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_ARENA_BUF]
+    mov     rdx, [rbx + LFM3_ST_XFER_BUF]
+    mov     ecx, 1
+    lea     r8, [rsp + 32]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    mov     rdi, r12
+    mov     rsi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rcx, r15
+    rep     movsb
+    add     r12, r15
+
+.snap_swa:
+    ; --- 2. Transfer swa_kv (kv_buf[swa_base] <-> host_ptr) ---
+    mov     r15, [rbx + LFM3_ST_SWA_KV_BYTES]
+    test    r15, r15
+    jz      .snap_full
+    cmp     r15, LFM3_XFER_BUF_BYTES
+    ja      .snap_err
+
+    test    r14d, r14d
+    jz      .swa_exp
+    mov     rdi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rsi, r12
+    mov     rcx, r15
+    rep     movsb
+    mov     qword [rsp + 32 + VK_BUF_COPY_SRC_OFF], 0
+    mov     eax, [rbx + LFM3_ST_SWA_KV_BASE_W]
+    shl     rax, 2
+    mov     [rsp + 32 + VK_BUF_COPY_DST_OFF], rax
+    mov     [rsp + 32 + VK_BUF_COPY_COPY_SIZE], r15
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_XFER_BUF]
+    mov     rdx, [rbx + LFM3_ST_KV_BUF]
+    mov     ecx, 1
+    lea     r8, [rsp + 32]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    add     r12, r15
+    jmp     .snap_full
+
+.swa_exp:
+    mov     eax, [rbx + LFM3_ST_SWA_KV_BASE_W]
+    shl     rax, 2
+    mov     [rsp + 32 + VK_BUF_COPY_SRC_OFF], rax
+    mov     qword [rsp + 32 + VK_BUF_COPY_DST_OFF], 0
+    mov     [rsp + 32 + VK_BUF_COPY_COPY_SIZE], r15
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_KV_BUF]
+    mov     rdx, [rbx + LFM3_ST_XFER_BUF]
+    mov     ecx, 1
+    lea     r8, [rsp + 32]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    mov     rdi, r12
+    mov     rsi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rcx, r15
+    rep     movsb
+    add     r12, r15
+
+.snap_full:
+    ; --- 3. Batched transfer of all full-KV slices (2 * n_full_layers * n_kv_heads) ---
+    test    r13, r13
+    jz      .snap_ok
+    mov     rax, [rbx + LFM3_ST_N_FULL_LAYERS]
+    shl     rax, 1
+    imul    rax, [rbp + CTX_N_KV_HEADS]
+    test    rax, rax
+    jz      .snap_ok
+    mov     [rsp + 56], rax             ; n_slices
+
+    mov     rax, r13
+    imul    rax, LFM3_KV_Q8_WORDS_PER_HD * 4
+    mov     [rsp + 64], rax             ; slice_bytes = n_tokens * 136
+
+    mov     rax, [rbp + CTX_MAX_SEQ]
+    imul    rax, LFM3_KV_Q8_WORDS_PER_HD * 4
+    mov     [rsp + 72], rax             ; head_stride_bytes = max_seq * 136
+
+    mov     qword [rsp + 80], 0         ; cur_slice = 0
+    mov     qword [rsp + 88], 0         ; cur_slice_off = 0
+
+.snap_batch_lp:
+    mov     rax, [rsp + 80]
+    cmp     rax, [rsp + 56]
+    jae     .snap_ok
+
+    mov     qword [rsp + 96], 0         ; batch_bytes = 0
+    mov     qword [rsp + 104], 0        ; batch_count = 0
+
+.snap_pack_lp:
+    mov     rax, [rsp + 80]             ; cur_slice
+    cmp     rax, [rsp + 56]
+    jae     .snap_flush
+    mov     rcx, [rsp + 104]            ; batch_count
+    cmp     rcx, 64
+    jae     .snap_flush
+    mov     rdx, LFM3_XFER_BUF_BYTES
+    sub     rdx, [rsp + 96]             ; xfer_rem
+    jz      .snap_flush
+
+    mov     r8, [rsp + 64]              ; slice_bytes
+    sub     r8, [rsp + 88]              ; slice_rem = slice_bytes - cur_slice_off
+    cmp     r8, rdx
+    jbe     .snap_chk_ok
+    mov     r8, rdx                     ; chunk = min(slice_rem, xfer_rem)
+.snap_chk_ok:
+    ; kv_off = cur_slice * head_stride_bytes + cur_slice_off
+    ; (since full_kv is contiguous [layer][K/V][head][pos], slice index is flat!)
+    mov     r9, rax
+    imul    r9, [rsp + 72]
+    add     r9, [rsp + 88]              ; kv_off
+    mov     r10, [rsp + 96]             ; xfer_off
+
+    ; Store VkBufferCopy at [rsp + 112 + batch_count * 24]
+    imul    r11, rcx, 24
+    lea     r11, [rsp + 112 + r11]
+    test    r14d, r14d
+    jz      .pack_exp
+    ; Import: src=xfer_off, dst=kv_off
+    mov     [r11 + VK_BUF_COPY_SRC_OFF], r10
+    mov     [r11 + VK_BUF_COPY_DST_OFF], r9
+    jmp     .pack_sz
+.pack_exp:
+    ; Export: src=kv_off, dst=xfer_off
+    mov     [r11 + VK_BUF_COPY_SRC_OFF], r9
+    mov     [r11 + VK_BUF_COPY_DST_OFF], r10
+.pack_sz:
+    mov     [r11 + VK_BUF_COPY_COPY_SIZE], r8
+
+    add     [rsp + 96], r8              ; batch_bytes += chunk
+    inc     qword [rsp + 104]           ; batch_count++
+    add     [rsp + 88], r8              ; cur_slice_off += chunk
+    mov     r9, [rsp + 88]
+    cmp     r9, [rsp + 64]
+    jb      .snap_pack_lp
+    mov     qword [rsp + 88], 0
+    inc     qword [rsp + 80]
+    jmp     .snap_pack_lp
+
+.snap_flush:
+    mov     r15, [rsp + 96]             ; batch_bytes
+    test    r15, r15
+    jz      .snap_ok
+
+    test    r14d, r14d
+    jz      .flush_exp
+    ; Import: memcpy host_ptr -> xfer_map, then vkCmdCopyBuffer(xfer -> kv)
+    mov     rdi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rsi, r12
+    mov     rcx, r15
+    rep     movsb
+
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_XFER_BUF]
+    mov     rdx, [rbx + LFM3_ST_KV_BUF]
+    mov     ecx, [rsp + 104]
+    lea     r8, [rsp + 112]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    add     r12, r15
+    jmp     .snap_batch_lp
+
+.flush_exp:
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .snap_err
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_KV_BUF]
+    mov     rdx, [rbx + LFM3_ST_XFER_BUF]
+    mov     ecx, [rsp + 104]
+    lea     r8, [rsp + 112]
+    call    vkCmdCopyBuffer wrt ..plt
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .snap_err
+    mov     rdi, r12
+    mov     rsi, [rbx + LFM3_ST_XFER_MAP]
+    mov     rcx, r15
+    rep     movsb
+    add     r12, r15
+    jmp     .snap_batch_lp
+
+.snap_ok:
+    xor     eax, eax
+    jmp     .snap_ret
+.snap_err:
+    mov     rax, -1
+.snap_ret:
+    add     rsp, 1656
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ; int64 lfm3_vk_init(void)
 ; Initializes Vulkan 1.3 device, 4 SSBOs (weights, arena, readback, kv_buf),
 ; validates maxStorageBufferRange + 64-bit overflows, uploads weights & RoPE
@@ -1580,6 +1934,26 @@ lfm3_vk_init:
     mov     rcx, VK_WHOLE_SIZE
     xor     r8d, r8d
     lea     r9,  [rbx + LFM3_ST_TOK_STAGE_MAP]
+    call    vkMapMemory wrt ..plt
+    test    eax, eax
+    jnz     .err_bufs
+
+    ; Persistent 4 MiB DMA transfer buffer for RAM prefix-cache snapshots
+    mov     rdi, LFM3_XFER_BUF_BYTES
+    mov     esi, VK_BUF_USAGE_XFER
+    mov     edx, VK_MEMORY_HOST_VIS_COH
+    lea     rcx, [rbx + LFM3_ST_XFER_BUF]
+    lea     r8,  [rbx + LFM3_ST_XFER_MEM]
+    call    vk_create_buffer_and_mem
+    test    rax, rax
+    jnz     .err_bufs
+
+    mov     rdi, [rbx + LFM3_ST_DEVICE]
+    mov     rsi, [rbx + LFM3_ST_XFER_MEM]
+    xor     edx, edx
+    mov     rcx, VK_WHOLE_SIZE
+    xor     r8d, r8d
+    lea     r9,  [rbx + LFM3_ST_XFER_MAP]
     call    vkMapMemory wrt ..plt
     test    eax, eax
     jnz     .err_bufs
@@ -3632,6 +4006,21 @@ lfm3_vk_free:
     jz      .free_rb_buf
     mov     rdi, r12
     call    vkUnmapMemory wrt ..plt
+.free_xfer_buf:
+    mov     rsi, [rbx + LFM3_ST_XFER_BUF]
+    test    rsi, rsi
+    jz      .free_xfer_mem
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkDestroyBuffer wrt ..plt
+.free_xfer_mem:
+    mov     rsi, [rbx + LFM3_ST_XFER_MEM]
+    test    rsi, rsi
+    jz      .free_rb_buf
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkFreeMemory wrt ..plt
+
 .free_rb_buf:
     mov     rsi, [rbx + LFM3_ST_READBACK_BUF]
     test    rsi, rsi
