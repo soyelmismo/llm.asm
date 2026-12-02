@@ -8,6 +8,7 @@ bits 64
 default rel
 
 %include "train_constants.inc"
+%include "isa.inc"
 
 extern fast_expf_avx2
 extern fast_expf_scalar
@@ -133,7 +134,7 @@ dot_8w:
     cmp     rax, rdx
     jae     .red
     vmovups ymm1, [rdi + rax]
-    vfmadd231ps ymm0, ymm1, [rsi + rax]
+    VFMADD231PS ymm0, ymm1, [rsi + rax], ymm1
     add     rax, 32
     jmp     .lp
 .red:
@@ -146,14 +147,14 @@ dot_8w:
 ; Internal helper: void saxpy_8w(float *dst, const float *src, uint64 n, float alpha)
 ; rdi=dst, rsi=src, rdx=n (multiple of 8), xmm0=alpha
 saxpy_8w:
-    vbroadcastss ymm0, xmm0
+    VBROADCASTSS_R ymm0, xmm0
     xor     eax, eax
     shl     rdx, 2
 .lp:
     cmp     rax, rdx
     jae     .done
     vmovups ymm1, [rdi + rax]
-    vfmadd231ps ymm1, ymm0, [rsi + rax]
+    VFMADD231PS ymm1, ymm0, [rsi + rax], ymm2
     vmovups [rdi + rax], ymm1
     add     rax, 32
     jmp     .lp
@@ -233,7 +234,7 @@ rmsnorm_fwd_worker:
     cmp     rcx, rbx
     jae     .ss_red
     vmovups ymm1, [rdi + rcx]
-    vfmadd231ps ymm0, ymm1, ymm1
+    VFMADD231PS ymm0, ymm1, ymm1, ymm1
     add     rcx, 32
     jmp     .ss_lp
 .ss_red:
@@ -247,7 +248,12 @@ rmsnorm_fwd_worker:
     vsqrtss xmm0, xmm0, xmm0            ; rms
     vdivss  xmm0, xmm7, xmm0            ; inv_rms = 1 / rms
     vmovss  [r9 + r12*4], xmm0
+%if AVX1
+    vshufps xmm2, xmm0, xmm0, 0
+    vinsertf128 ymm2, ymm2, xmm2, 1
+%else
     vbroadcastss ymm2, xmm0
+%endif
 
     xor     ecx, ecx
 .sc_lp:
@@ -353,7 +359,7 @@ rmsnorm_bwd_dx_worker:
     jae     .dot_red
     vmovups ymm1, [rsi + rcx]           ; dy
     vmulps  ymm1, ymm1, [r15 + rcx]     ; dy * w
-    vfmadd231ps ymm0, ymm1, [rdi + rcx] ; += (dy * w) * x
+    VFMADD231PS ymm0, ymm1, [rdi + rcx], ymm1 ; += (dy * w) * x
     add     rcx, 32
     jmp     .dot_lp
 .dot_red:
@@ -367,8 +373,13 @@ rmsnorm_bwd_dx_worker:
     vmulss  xmm3, xmm2, xmm2            ; r^2
     vmulss  xmm0, xmm0, xmm3            ; dot * r^2
     vmulss  xmm0, xmm0, xmm6            ; c = dot * r^2 / D
-    vbroadcastss ymm2, xmm2             ; r
+    VBROADCASTSS_R ymm2, xmm2           ; r
+%if AVX1
+    vshufps xmm3, xmm0, xmm0, 0         ; c
+    vinsertf128 ymm3, ymm3, xmm3, 1
+%else
     vbroadcastss ymm3, xmm0             ; c
+%endif
 
     xor     ecx, ecx
 .dx_lp:
@@ -376,7 +387,7 @@ rmsnorm_bwd_dx_worker:
     jae     .tok_next
     vmovups ymm0, [rsi + rcx]           ; dy
     vmulps  ymm0, ymm0, [r15 + rcx]     ; dy * w
-    vfnmadd231ps ymm0, ymm3, [rdi + rcx]; dy * w - c * x
+    VFNMADD231PS ymm0, ymm3, [rdi + rcx], ymm1 ; dy * w - c * x
     vmulps  ymm0, ymm0, ymm2            ; r * (dy * w - c * x)
     vmovups [rdx + rcx], ymm0
     add     rcx, 32
@@ -445,7 +456,7 @@ rmsnorm_bwd_dw_worker:
     vbroadcastss ymm1, [r15 + rcx*4]    ; inv_rms[n]
     vmovups ymm2, [rdi]                 ; dy[n, d..d+7]
     vmulps  ymm2, ymm2, [rsi]           ; dy * x
-    vfmadd231ps ymm0, ymm2, ymm1        ; += dy * x * inv_rms[n]
+    VFMADD231PS ymm0, ymm2, ymm1, ymm2  ; += dy * x * inv_rms[n]
     add     rdi, rbx
     add     rsi, rbx
     inc     rcx
@@ -559,9 +570,9 @@ rope_batch_worker:
     vmovups ymm2, [rsi + rax]           ; cos
     vmovups ymm3, [rdx + rax]           ; sin
     vmulps  ymm4, ymm0, ymm2            ; x1 * cos
-    vfnmadd231ps ymm4, ymm1, ymm3       ; x1 * cos - x2 * sin
+    VFNMADD231PS ymm4, ymm1, ymm3, ymm6 ; x1 * cos - x2 * sin
     vmulps  ymm5, ymm1, ymm2            ; x2 * cos
-    vfmadd231ps ymm5, ymm0, ymm3        ; x2 * cos + x1 * sin
+    VFMADD231PS ymm5, ymm0, ymm3, ymm0  ; x2 * cos + x1 * sin
     vmovups [rdi + rax], ymm4
     vmovups [rbx + rax], ymm5
     add     rax, 32
@@ -575,9 +586,9 @@ rope_batch_worker:
     vmovups ymm2, [rsi + rax]           ; cos
     vmovups ymm3, [rdx + rax]           ; sin
     vmulps  ymm4, ymm0, ymm2            ; dy1 * cos
-    vfmadd231ps ymm4, ymm1, ymm3        ; dy1 * cos + dy2 * sin
+    VFMADD231PS ymm4, ymm1, ymm3, ymm6  ; dy1 * cos + dy2 * sin
     vmulps  ymm5, ymm1, ymm2            ; dy2 * cos
-    vfnmadd231ps ymm5, ymm0, ymm3       ; dy2 * cos - dy1 * sin
+    VFNMADD231PS ymm5, ymm0, ymm3, ymm0 ; dy2 * cos - dy1 * sin
     vmovups [rdi + rax], ymm4
     vmovups [rbx + rax], ymm5
     add     rax, 32
@@ -1028,7 +1039,12 @@ mha_bwd_worker:
     cmp     r8, r12
     ja      .p2_ds
     vmovss  xmm0, [r15 + r8*4]
+%if AVX1
+    vmulss  xmm0, xmm0, [r14 + r8*4]
+    vaddss  xmm2, xmm2, xmm0
+%else
     vfmadd231ss xmm2, xmm0, [r14 + r8*4]
+%endif
     inc     r8
     jmp     .p2_dot
 
@@ -1155,8 +1171,13 @@ swiglu_fwd_worker:
     shl     rax, 5                      ; off1 = b1 * 32
     mov     r13, rax
 
+%if AVX1
+    vbroadcastss ymm8,  [rel ki_abs_mask]
+    vbroadcastss ymm9,  [rel ki_sign_mask]
+%else
     vpbroadcastd ymm8,  [rel ki_abs_mask]
     vpbroadcastd ymm9,  [rel ki_sign_mask]
+%endif
     vbroadcastss ymm10, [rel kf_one]
 
 .lp:
@@ -1230,8 +1251,13 @@ swiglu_bwd_worker:
     shl     rax, 5
     mov     r13, rax                    ; off1
 
+%if AVX1
+    vbroadcastss ymm8,  [rel ki_abs_mask]
+    vbroadcastss ymm9,  [rel ki_sign_mask]
+%else
     vpbroadcastd ymm8,  [rel ki_abs_mask]
     vpbroadcastd ymm9,  [rel ki_sign_mask]
+%endif
     vbroadcastss ymm10, [rel kf_one]
 
 .lp:
@@ -1262,7 +1288,7 @@ swiglu_bwd_worker:
     vmovups [r9 + r12], ymm4
 
     ; d_gate = d_act * u * sig * (1.0 + g * oms)
-    vfmadd213ps ymm3, ymm6, ymm10       ; 1.0 + g * (1 - sig)
+    VFMADD213PS ymm3, ymm6, ymm10       ; 1.0 + g * (1 - sig)
     vmulps  ymm3, ymm3, ymm2            ; d_silu = sig * (1 + g*(1-sig))
     vmulps  ymm3, ymm3, ymm7            ; u * d_silu
     vmulps  ymm3, ymm3, ymm11           ; d_act * u * d_silu
@@ -1392,7 +1418,7 @@ ce_worker:
     inc     rcx
     jmp     .max_lp
 .max_done:
-    vbroadcastss ymm6, xmm6
+    VBROADCASTSS_R ymm6, xmm6
     vxorps  ymm7, ymm7, ymm7            ; sum_exp accumulator
     xor     ecx, ecx
 .exp8_lp:
@@ -1443,7 +1469,12 @@ ce_worker:
 
     vmovss  xmm1, [rsp + 16]            ; inv_N
     vdivss  xmm0, xmm1, [rsp + 36]      ; scale = inv_N / sum_exp
+%if AVX1
+    vshufps xmm2, xmm0, xmm0, 0
+    vinsertf128 ymm2, ymm2, xmm2, 1
+%else
     vbroadcastss ymm2, xmm0
+%endif
     xor     ecx, ecx
 .sc8_lp:
     lea     rax, [rcx + 8]
@@ -1540,8 +1571,15 @@ grad_norm_worker:
     ja      .red_v
     vcvtps2pd ymm2, [r8 + r10*4]
     vcvtps2pd ymm3, [r8 + r10*4 + 16]
+%if AVX1
+    vmulpd  ymm2, ymm2, ymm2
+    vmulpd  ymm3, ymm3, ymm3
+    vaddpd  ymm0, ymm0, ymm2
+    vaddpd  ymm1, ymm1, ymm3
+%else
     vfmadd231pd ymm0, ymm2, ymm2
     vfmadd231pd ymm1, ymm3, ymm3
+%endif
     add     r10, 8
     jmp     .lp8
 .red_v:
@@ -1553,7 +1591,7 @@ grad_norm_worker:
     cmp     r10, r11
     jae     .store
     vcvtss2sd xmm1, xmm1, [r8 + r10*4]
-    vfmadd231sd xmm0, xmm1, xmm1
+    VFMADD231SD xmm0, xmm1, xmm1, xmm1
     inc     r10
     jmp     .lp1
 .store:
@@ -1683,12 +1721,12 @@ adamw_worker:
     vmulps  ymm0, ymm0, ymm8
     ; m = beta1 * m + (1 - beta1) * g
     vmulps  ymm2, ymm2, ymm11
-    vfmadd231ps ymm2, ymm12, ymm1
+    VFMADD231PS ymm2, ymm12, ymm1, ymm4
     vmovups [r10 + r12*4], ymm2
     ; v = beta2 * v + (1 - beta2) * g * g
     vmulps  ymm4, ymm1, ymm1            ; g^2
     vmulps  ymm3, ymm3, ymm13
-    vfmadd231ps ymm3, ymm14, ymm4
+    VFMADD231PS ymm3, ymm14, ymm4, ymm4
     vmovups [r11 + r12*4], ymm3
     ; denom = sqrt(v * inv_bc2) + eps
     vmulps  ymm5, ymm3, ymm10
@@ -1696,7 +1734,7 @@ adamw_worker:
     vaddps  ymm5, ymm5, ymm15
     ; p -= step_size * (m / denom)
     vdivps  ymm6, ymm2, ymm5
-    vfnmadd231ps ymm0, ymm9, ymm6
+    VFNMADD231PS ymm0, ymm9, ymm6, ymm6
     vmovups [r8 + r12*4], ymm0
 
     add     r12, 8
@@ -1712,17 +1750,32 @@ adamw_worker:
 
     vmulss  xmm0, xmm0, xmm8
     vmulss  xmm2, xmm2, xmm11
+%if AVX1
+    vmulss  xmm4, xmm12, xmm1
+    vaddss  xmm2, xmm2, xmm4
+%else
     vfmadd231ss xmm2, xmm12, xmm1
+%endif
     vmovss  [r10 + r12*4], xmm2
     vmulss  xmm4, xmm1, xmm1
     vmulss  xmm3, xmm3, xmm13
+%if AVX1
+    vmulss  xmm4, xmm14, xmm4
+    vaddss  xmm3, xmm3, xmm4
+%else
     vfmadd231ss xmm3, xmm14, xmm4
+%endif
     vmovss  [r11 + r12*4], xmm3
     vmulss  xmm5, xmm3, xmm10
     vsqrtss xmm5, xmm5, xmm5
     vaddss  xmm5, xmm5, xmm15
     vdivss  xmm6, xmm2, xmm5
+%if AVX1
+    vmulss  xmm6, xmm9, xmm6
+    vsubss  xmm0, xmm0, xmm6
+%else
     vfnmadd231ss xmm0, xmm9, xmm6
+%endif
     vmovss  [r8 + r12*4], xmm0
 
     inc     r12

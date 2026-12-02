@@ -26,6 +26,7 @@ bits 64
 default rel
 
 %include "train_constants.inc"
+%include "isa.inc"
 
 %define SPIN_LIMIT_FAST     200000
 %define SPIN_LIMIT_CONTEND  128
@@ -803,6 +804,44 @@ sgemm_worker:
     vmovups ymm12, [r12]                ; B[k, j..j+7]
     vmovups ymm13, [r12 + 32]           ; B[k, j+8..j+15]
 
+%if AVX1
+    ; Ivy Bridge AVX1 6x16 micro-kernel: zero spills, dual-issue Port 0 (vmulps) + Port 1 (vaddps)
+    vbroadcastss ymm14, [r8]            ; A[i+0, k]
+    vmulps       ymm15, ymm14, ymm12
+    vmulps       ymm14, ymm14, ymm13
+    vaddps       ymm0,  ymm0,  ymm15
+    vbroadcastss ymm15, [r8 + r9]       ; A[i+1, k]
+    vaddps       ymm1,  ymm1,  ymm14
+
+    vmulps       ymm14, ymm15, ymm12
+    vmulps       ymm15, ymm15, ymm13
+    vaddps       ymm2,  ymm2,  ymm14
+    vbroadcastss ymm14, [r8 + rdx]      ; A[i+2, k]
+    vaddps       ymm3,  ymm3,  ymm15
+
+    vmulps       ymm15, ymm14, ymm12
+    vmulps       ymm14, ymm14, ymm13
+    vaddps       ymm4,  ymm4,  ymm15
+    vbroadcastss ymm15, [rax]           ; A[i+3, k]
+    vaddps       ymm5,  ymm5,  ymm14
+
+    vmulps       ymm14, ymm15, ymm12
+    vmulps       ymm15, ymm15, ymm13
+    vaddps       ymm6,  ymm6,  ymm14
+    vbroadcastss ymm14, [rax + r9]      ; A[i+4, k]
+    vaddps       ymm7,  ymm7,  ymm15
+
+    vmulps       ymm15, ymm14, ymm12
+    vmulps       ymm14, ymm14, ymm13
+    vaddps       ymm8,  ymm8,  ymm15
+    vbroadcastss ymm15, [rax + rdx]     ; A[i+5, k]
+    vaddps       ymm9,  ymm9,  ymm14
+
+    vmulps       ymm14, ymm15, ymm12
+    vmulps       ymm15, ymm15, ymm13
+    vaddps       ymm10, ymm10, ymm14
+    vaddps       ymm11, ymm11, ymm15
+%else
     vbroadcastss ymm14, [r8]            ; A[i+0, k]
     vfmadd231ps  ymm0,  ymm14, ymm12
     vfmadd231ps  ymm1,  ymm14, ymm13
@@ -826,6 +865,7 @@ sgemm_worker:
     vbroadcastss ymm15, [rax + rdx]     ; A[i+5, k]
     vfmadd231ps  ymm10, ymm15, ymm12
     vfmadd231ps  ymm11, ymm15, ymm13
+%endif
 
     add     r8,  r11
     add     rax, r11
@@ -917,7 +957,12 @@ sgemm_worker:
     jz      .edge_c8_st
 .edge_c8_klp:
     vbroadcastss ymm1, [rdi]
+%if AVX1
+    vmulps       ymm1, ymm1, [rsi]
+    vaddps       ymm0, ymm0, ymm1
+%else
     vfmadd231ps  ymm0, ymm1, [rsi]
+%endif
     add     rdi, r11
     add     rsi, r13
     dec     rcx
@@ -944,7 +989,12 @@ sgemm_worker:
     jz      .edge_c1_st
 .edge_c1_klp:
     vmovss  xmm1, [rdi]
+%if AVX1
+    vmulss  xmm1, xmm1, [rsi]
+    vaddss  xmm0, xmm0, xmm1
+%else
     vfmadd231ss xmm0, xmm1, [rsi]
+%endif
     add     rdi, r11
     add     rsi, r13
     dec     rcx

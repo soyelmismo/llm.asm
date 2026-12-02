@@ -35,12 +35,52 @@ extern model_init
 extern g_model_err
 extern model_free
 extern transformer_forward
+%ifndef VULKAN
+%define VULKAN 0
+%endif
+%if VULKAN
+extern vk_engine_init
+extern vk_transformer_forward
+extern vk_engine_free
+%endif
 
 ; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
 %if AVX1
+%if F16C
+CPU_NEED_ECX equ 0x38080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28) | F16C(29)
+%else
 CPU_NEED_ECX equ 0x18080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28)
+%endif
 %else
 CPU_NEED_ECX equ 0x38001000             ; FMA(12) | OSXSAVE(27) | AVX(28) | F16C(29)
+%endif
+
+%if VULKAN
+%macro FWD_CALL 0
+    cmp     dword [rel opt_gpu], 0
+    je      %%cpu_fwd
+    xor     ecx, ecx
+    test    edx, edx
+    jz      %%vk_go
+    cmp     qword [rel opt_dump_logits], 0
+    jne     %%vk_copy
+    vxorps  xmm0, xmm0, xmm0
+    vucomiss xmm0, [rel opt_temp]
+    jae     %%vk_go
+%%vk_copy:
+    mov     ecx, 1
+%%vk_go:
+    call    vk_transformer_forward
+    mov     [rel g_vk_last_tok], eax
+    jmp     %%fwd_done
+%%cpu_fwd:
+    call    transformer_forward
+%%fwd_done:
+%endmacro
+%else
+%macro FWD_CALL 0
+    call    transformer_forward
+%endmacro
 %endif
 
 section .text
@@ -101,6 +141,10 @@ _start:
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
     mov     qword [rel opt_rng], 42
+%if VULKAN
+    mov     dword [rel opt_gpu], 1
+    mov     dword [rel g_vk_last_tok], 0
+%endif
 
     ; Parse argv[1 .. argc-1]
     mov     rbx, 1
@@ -286,9 +330,20 @@ _start:
     lea     rsi, [rel flg_chat]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_cpu
     mov     dword [rel opt_chat], 1
     jmp     .arg_next
+
+.chk_cpu:
+%if VULKAN
+    mov     rdi, r14
+    lea     rsi, [rel flg_cpu]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     dword [rel opt_gpu], 0
+    jmp     .arg_next
+%endif
 
 .chk_help:
     mov     rdi, r14
@@ -317,10 +372,21 @@ _start:
     test    rax, rax
     js      .err_model
 
+%if VULKAN
+    cmp     dword [rel opt_gpu], 0
+    je      .init_cpu_tp
+    call    vk_engine_init
+    test    rax, rax
+    js      .err_vulkan
+    mov     qword [rel opt_threads], 0
+    jmp     .backend_ready
+.init_cpu_tp:
+%endif
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
     mov     [rel opt_threads], rax
+.backend_ready:
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -537,7 +603,15 @@ _start:
     jmp     .chat_loop
 
 .shutdown:
+%if VULKAN
+    cmp     dword [rel opt_gpu], 0
+    je      .shut_cpu
+    call    vk_engine_free
+    jmp     .shut_model
+.shut_cpu:
+%endif
     call    tp_shutdown
+.shut_model:
     call    model_free
     xor     edi, edi
     call    sys_exit_group
@@ -548,6 +622,16 @@ _start:
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
+
+%if VULKAN
+.err_vulkan:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_vk]
+    call    write_cstr
+    call    model_free
+    mov     edi, 1
+    call    sys_exit_group
+%endif
 
 .err_model:
     mov     edi, 2
@@ -639,7 +723,7 @@ run_tokens:
     xor     edx, edx
     cmp     rax, r12
     sete    dl                          ; compute_logits = (i == n_prompt - 1)
-    call    transformer_forward
+    FWD_CALL
     inc     rbx
     inc     r13
     jmp     .prefill_lp
@@ -705,7 +789,7 @@ run_tokens:
     mov     rdi, r14
     mov     rsi, r13
     mov     edx, 1                      ; compute_logits = 1
-    call    transformer_forward
+    FWD_CALL
     inc     r13
 
     call    pick_next_token
@@ -735,7 +819,7 @@ run_tokens:
     mov     rdi, r14
     mov     rsi, r13
     xor     edx, edx
-    call    transformer_forward
+    FWD_CALL
     inc     r13
 
 .close_eot:
@@ -747,12 +831,12 @@ run_tokens:
     mov     edi, TOK_IM_END
     mov     rsi, r13
     xor     edx, edx
-    call    transformer_forward
+    FWD_CALL
     inc     r13
     mov     edi, TOK_NL
     mov     rsi, r13
     xor     edx, edx
-    call    transformer_forward
+    FWD_CALL
     inc     r13
 .save_chat_pos:
     mov     [rel g_chat_pos], r13
@@ -934,6 +1018,18 @@ read_stdin_line:
 ; Greedy argmax when opt_temp <= 0.0f, else temperature + top-p sampling.
 ; ----------------------------------------------------------------------------
 pick_next_token:
+%if VULKAN
+    cmp     dword [rel opt_gpu], 0
+    je      .pick_cpu
+    cmp     qword [rel opt_dump_logits], 0
+    jne     .pick_cpu
+    vxorps  xmm0, xmm0, xmm0
+    vucomiss xmm0, [rel opt_temp]
+    jb      .pick_cpu
+    mov     eax, [rel g_vk_last_tok]
+    ret
+.pick_cpu:
+%endif
     lea     rax, [rel g_ctx]
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
@@ -1002,6 +1098,10 @@ flg_temp:       db "--temp", 0
 flg_topp:       db "--topp", 0
 flg_seed:       db "--seed", 0
 flg_dump:       db "--dump-logits", 0
+%if VULKAN
+flg_cpu:        db "--cpu", 0
+msg_err_vk:     db "error: Vulkan GPU initialization failed (pass --cpu to run on CPU)", 10, 0
+%endif
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_h:          db "-h", 0
@@ -1039,7 +1139,11 @@ msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 %if AVX1
+%if F16C
+msg_err_cpu:    db "error: CPU lacks AVX, F16C, SSSE3 or SSE4.1 support", 10, 0
+%else
 msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
+%endif
 %else
 msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
 %endif
@@ -1074,6 +1178,10 @@ opt_threads:      resq 1
 opt_ctx_len:      resq 1
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
+%if VULKAN
+opt_gpu:        resd 1
+g_vk_last_tok:  resd 1
+%endif
 opt_rng:          resq 1
 g_chat_pos:       resq 1
 opt_temp:         resd 1

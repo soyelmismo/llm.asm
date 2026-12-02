@@ -15,6 +15,7 @@ bits 64
 default rel
 
 %include "train_constants.inc"
+%include "isa.inc"
 
 %define SYS_ioctl           16
 %define TCGETS              0x5401
@@ -1382,7 +1383,11 @@ u_block_empty:  db 0xE2, 0x96, 0x91, 0          ; ░
 ; Labels
 s_title_1:      db 27, "[1;96masm-gpt-train", 27, "[0m", 0
 s_title_2:      db " ", 0xE2, 0x94, 0x82, " ", 27, "[1;97m100% Pure x86-64 Assembly", 27, "[0m", 0
+%if AVX1
+s_title_3_txt:  db " (Zero libc, AVX1)", 0
+%else
 s_title_3_txt:  db " (Zero libc, AVX2+FMA)", 0
+%endif
 s_sep:          db " ", 0xE2, 0x94, 0x82, " ", 0
 s_cfg_l:        db "L=", 0
 s_cfg_d:        db " D=", 0

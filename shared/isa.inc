@@ -1,10 +1,11 @@
 ; ============================================================================
-; isa.inc — ISA selection helpers (AVX2+FMA+F16C default, AVX1 fallback)
+; isa.inc — ISA selection helpers (AVX2+FMA+F16C default, AVX1/Ivy Bridge fallback)
 ;
-;   AVX1=0 (default): unchanged code paths, AVX2 + FMA + F16C.
-;   AVX1=1          : AVX (256-bit float) + VEX-128 SSSE3/SSE4.1 integer only.
-;                     No FMA, no F16C, no AVX2. Targets Sandy Bridge / Ivy Bridge
-;                     (Xeon E5-26xx v1/v2). Tested on Sandy Bridge only.
+;   AVX1=0 (default): unchanged code paths, AVX2 + FMA + F16C (F16C defaults to 1).
+;   AVX1=1, F16C=0  : AVX (256-bit float) + VEX-128 SSSE3/SSE4.1 integer only.
+;                     No FMA, no F16C, no AVX2. Targets Sandy Bridge.
+;   AVX1=1, F16C=1  : AVX (256-bit float) + hardware F16C + VEX-128 SSSE3/SSE4.1.
+;                     No FMA, no AVX2. Targets Ivy Bridge (e.g. Core i5-3470).
 ;
 ; FMA helpers: with AVX1=1 a fused a*b+c becomes a separate multiply and add
 ; (two roundings instead of one). 231-forms need an explicit scratch register.
@@ -15,6 +16,14 @@
 
 %ifndef AVX1
 %define AVX1 0
+%endif
+
+%ifndef F16C
+%if AVX1
+%define F16C 0
+%else
+%define F16C 1
+%endif
 %endif
 
 ; dst = dst + a * b            (scratch = tmp, may alias a)
@@ -44,6 +53,38 @@
     vaddps  %1, %1, %3
 %else
     vfmadd213ps %1, %2, %3
+%endif
+%endmacro
+
+; Scalar single variants
+; dst = dst + a * b            (scratch = tmp, may alias a)
+%macro VFMADD231SS 4
+%if AVX1
+    vmulss  %4, %2, %3
+    vaddss  %1, %1, %4
+%else
+    vfmadd231ss %1, %2, %3
+%endif
+%endmacro
+
+; dst = dst - a * b            (scratch = tmp, may alias a)
+%macro VFNMADD231SS 4
+%if AVX1
+    vmulss  %4, %2, %3
+    vsubss  %1, %1, %4
+%else
+    vfnmadd231ss %1, %2, %3
+%endif
+%endmacro
+
+; Packed double variant (256-bit / 128-bit)
+; dst = dst + a * b            (scratch = tmp, may alias a)
+%macro VFMADD231PD 4
+%if AVX1
+    vmulpd  %4, %2, %3
+    vaddpd  %1, %1, %4
+%else
+    vfmadd231pd %1, %2, %3
 %endif
 %endmacro
 
@@ -94,12 +135,12 @@
 %endmacro
 
 ; fp16 -> fp32 of 4 halves in the low 64 bits of %1 (in place).
-; F16C when AVX1=0, exact software path when AVX1=1.  %2 = xmm scratch.
+; Hardware F16C when F16C!=0, exact software path when F16C==0.  %2 = xmm scratch.
 %macro CVTPH2PS4 2
-%if AVX1
-    CVTPH2PS_SW %1, %2
-%else
+%if F16C
     vcvtph2ps %1, %1
+%else
+    CVTPH2PS_SW %1, %2
 %endif
 %endmacro
 

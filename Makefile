@@ -1,3 +1,5 @@
+.DELETE_ON_ERROR:
+
 # --- Cross-platform toolchain detection ---
 # Linux  : GNU binutils (ld, objcopy) supports all ELF and linker-script flags natively.
 # macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
@@ -31,6 +33,13 @@ BUILD   := build
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
+# F16C: hardware vcvtph2ps (Ivy Bridge / Haswell+). Defaults to 1 when AVX1=0, 0 when AVX1=1.
+# Pass AVX1=1 F16C=1 for Intel Ivy Bridge (e.g. Core i5-3470).
+ifeq ($(AVX1),1)
+F16C    ?= 0
+else
+F16C    ?= 1
+endif
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -52,11 +61,11 @@ RAM     ?= 2G
 CMDLINE ?=
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_f16c_$(F16C)_sse2_$(SSE2)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -85,7 +94,7 @@ OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -DSSE2=$(SSE2) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
@@ -104,7 +113,7 @@ OS_OBJS := \
 P3_DIR       := 03-minigpt-train
 TRAIN_BUILD  := $(BUILD)/train
 TRAIN_TARGET := $(BUILD)/asm-gpt-train
-TRAIN_AFLAGS := -f elf64 -I$(SHARED_DIR)/ -I$(P3_DIR)/
+TRAIN_AFLAGS := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P3_DIR)/
 
 TRAIN_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -198,9 +207,12 @@ os-iso: $(OS_ELF)
 ifeq ($(SSE2),1)
 isa-check: need-isa $(OS_ELF)
 	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
+else ifeq ($(F16C),1)
+isa-check: need-isa $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
+	python3 scripts/check_isa.py --profile ivybridge $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
 else
-isa-check: need-isa $(TARGET) $(OS_ELF)
-	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF)
+isa-check: need-isa $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
+	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
 endif
 
 .PHONY: need-isa
@@ -216,7 +228,7 @@ os-run: $(OS_ELF)
 $(TRAIN_BUILD):
 	mkdir -p $(TRAIN_BUILD)
 
-$(TRAIN_BUILD)/%.o: $(P3_DIR)/%.asm $(P3_DIR)/train_constants.inc $(SHARED_DIR)/constants.inc | $(TRAIN_BUILD)
+$(TRAIN_BUILD)/%.o: $(P3_DIR)/%.asm $(P3_DIR)/train_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(TRAIN_BUILD)
 	$(NASM) $(TRAIN_AFLAGS) $< -o $@
 
 $(TRAIN_TARGET): $(TRAIN_OBJS)
@@ -224,11 +236,7 @@ $(TRAIN_TARGET): $(TRAIN_OBJS)
 
 train: $(TRAIN_TARGET)
 
-# Phase 3 has its own AVX2 + FMA kernels; an AVX1 math.o would make a mixed, untested trainer
-$(TRAIN_TARGET): | avx1-guard
-.PHONY: avx1-guard
-avx1-guard:
-	@test "$(AVX1)" != 1 || { echo "Phase 3 (train) has no AVX1 build; build it without AVX1=1" >&2; exit 2; }
+# Phase 3 supports both AVX2+FMA (AVX1=0) and Ivy/Sandy Bridge (AVX1=1)
 
 train-check: $(TRAIN_TARGET)
 	ls -la $(TRAIN_TARGET)
@@ -246,3 +254,91 @@ export-check: $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
+
+# --- Phase 1 Vulkan GPU Target (Pure x86-64 NASM + SPIR-V ASM, libvulkan.so.1 only, zero libc) ---
+SPIRV_AS    := spirv-as
+SPIRV_VAL   := spirv-val
+SHADER_SRC_DIR := $(P1_DIR)/shaders
+SHADER_OUT_DIR := $(BUILD)/shaders
+VK_SHADERS  := dequant_embed rmsnorm q8_gemv qk_norm_rope_kv gqa_attn swiglu argmax
+VK_SPVS     := $(patsubst %,$(SHADER_OUT_DIR)/%.spv,$(VK_SHADERS))
+VK_TARGET   := $(BUILD)/asm-llm-vk
+VK_AFLAGS   := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -DVULKAN=1 -I$(SHARED_DIR)/ -I$(P1_DIR)/ -I$(SHADER_OUT_DIR)/
+VK_LDFLAGS  := --dynamic-linker /lib64/ld-linux-x86-64.so.2 --gc-sections -s -z noexecstack
+
+$(SHADER_OUT_DIR):
+	mkdir -p $(SHADER_OUT_DIR)
+
+$(SHADER_OUT_DIR)/%.spv: $(SHADER_SRC_DIR)/%.spvasm | $(SHADER_OUT_DIR)
+	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(BUILD)/vulkan.o: $(P1_DIR)/vulkan.asm $(P1_DIR)/vulkan_constants.inc $(SHARED_DIR)/constants.inc $(VK_SPVS) $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(VK_AFLAGS) $< -o $@
+
+$(BUILD)/main_vk.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(VK_AFLAGS) $< -o $@
+
+$(VK_TARGET): $(P1_SHARED_OBJS) $(BUILD)/vulkan.o $(BUILD)/main_vk.o
+	$(LD) $(VK_LDFLAGS) $(P1_SHARED_OBJS) $(BUILD)/vulkan.o $(BUILD)/main_vk.o -lvulkan -o $@
+
+.PHONY: inference-vk vk-check
+inference-vk: $(VK_TARGET)
+
+vk-check: $(VK_TARGET)
+	ls -la $(VK_TARGET)
+	file $(VK_TARGET)
+	readelf -d $(VK_TARGET) | grep NEEDED || true
+ifeq ($(AVX1),1)
+ifeq ($(F16C),1)
+	python3 scripts/check_isa.py --profile ivybridge $(VK_TARGET)
+else
+	python3 scripts/check_isa.py --profile avx1 $(VK_TARGET)
+endif
+endif
+
+# --- Phase 7: LFM3-1.7B-Looped 256K Vulkan GPU Engine (Pure x86-64 NASM + SPIR-V ASM, libvulkan.so.1 only, zero libc) ---
+P7_DIR           := 07-lfm3-vulkan
+LFM3_BUILD       := $(BUILD)/lfm3
+LFM3_SHADER_SRC  := $(P7_DIR)/shaders
+LFM3_SHADER_OUT  := $(LFM3_BUILD)/shaders
+LFM3_SHADERS     := lfm3_embed_q4 lfm3_rmsnorm lfm3_q4_gemv lfm3_short_conv lfm3_qk_norm_rope_kvq8 lfm3_gqa_attn_q8 lfm3_swiglu lfm3_argmax
+LFM3_SPVS        := $(patsubst %,$(LFM3_SHADER_OUT)/%.spv,$(LFM3_SHADERS))
+LFM3_TARGET      := $(BUILD)/asm-lfm3-vk
+LFM3_AFLAGS      := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P7_DIR)/ -I$(LFM3_SHADER_OUT)/
+
+$(LFM3_BUILD):
+	mkdir -p $(LFM3_BUILD)
+
+$(LFM3_SHADER_OUT):
+	mkdir -p $(LFM3_SHADER_OUT)
+
+$(LFM3_SHADER_OUT)/%.spv: $(LFM3_SHADER_SRC)/%.spvasm | $(LFM3_SHADER_OUT)
+	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(LFM3_BUILD)/lfm3_vulkan.o: $(P7_DIR)/lfm3_vulkan.asm $(P7_DIR)/lfm3_constants.inc $(SHARED_DIR)/constants.inc $(LFM3_SPVS) $(FAST_Q8_STAMP) | $(LFM3_BUILD)
+	$(NASM) $(LFM3_AFLAGS) $< -o $@
+
+$(LFM3_BUILD)/main.o: $(P7_DIR)/main.asm $(P7_DIR)/lfm3_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(LFM3_BUILD)
+	$(NASM) $(LFM3_AFLAGS) $< -o $@
+
+$(LFM3_TARGET): $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(LFM3_BUILD)/lfm3_vulkan.o $(LFM3_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(LFM3_BUILD)/lfm3_vulkan.o $(LFM3_BUILD)/main.o -lvulkan -o $@
+
+.PHONY: lfm3-vk lfm3-check
+lfm3-vk: $(LFM3_TARGET)
+
+lfm3-check: $(LFM3_TARGET)
+	ls -la $(LFM3_TARGET)
+	file $(LFM3_TARGET)
+	readelf -d $(LFM3_TARGET) | grep NEEDED || true
+ifeq ($(AVX1),1)
+ifeq ($(F16C),1)
+	python3 scripts/check_isa.py --profile ivybridge $(LFM3_TARGET)
+else
+	python3 scripts/check_isa.py --profile avx1 $(LFM3_TARGET)
+endif
+endif

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Scan a built binary for instruction forms outside a baseline ISA profile.
 
-Usage: python3 scripts/check_isa.py [--profile avx1|sse2] build/asm-llm [build/asm-llm-os.elf ...]
+Usage: python3 scripts/check_isa.py [--profile avx1|ivybridge|sse2] build/asm-llm [build/asm-llm-os.elf ...]
 
 --profile avx1 (default): the AVX1 (Sandy Bridge) build, `make AVX1=1`.
+--profile ivybridge     : AVX1 + F16C + RDRAND + FSGSBASE (Ivy Bridge), allows
+                          vcvtph2ps, vcvtps2ph, rdrand, and rd/wr fs/gs base
+                          in addition to everything in avx1; still rejects FMA,
+                          AVX2, AVX-512, and BMI1/BMI2.
 --profile sse2          : the x86-64 baseline build, `make SSE2=1 os`. Every VEX form, SSE3 and
                           later (SSSE3, SSE4.x, popcnt, crc32), XSAVE/XGETBV, BMI/ADX and
                           FMA/F16C are rejected; only SSE2 and older remain.
 
-avx1 profile: flags the forms listed below, not every possible extension:
-  - FMA and F16C;
+avx1 / ivybridge profiles: flag the forms listed below, not every possible extension:
+  - FMA (and F16C/RDRAND/FSGSBASE in avx1; allowed in ivybridge);
   - AVX2: 256-bit integer ops (vp* on ymm, vmovntdqa / vmpsadbw on ymm),
     vpbroadcast*, register-source vbroadcastss/sd, lane-crossing permutes,
     gathers, variable shifts, masked moves, vpblendd;
-  - AVX-512: any zmm or mask (k0..k7) register;
-  - BMI1/BMI2/LZCNT and other post-Sandy-Bridge scalar extensions
-    (movbe, rdrand, rdseed, adcx/adox, rd/wr fs/gs base, invpcid, clflushopt, clwb).
+  - AVX-512: any zmm, xmm16..31/ymm16..31, mask (k0..k7) register, or EVEX decorator;
+  - BMI1/BMI2/LZCNT and other post-Ivy-Bridge scalar extensions
+    (movbe, rdseed, adcx/adox, invpcid, clflushopt, clwb).
 sse2 profile: a deny list over the mnemonics, so any v* instruction fails.
 Exit status 1 if anything is found.
 """
@@ -26,16 +30,21 @@ import sys
 
 AVX1_YMM_VP_OK = {"vpermilps", "vpermilpd", "vperm2f128", "vptest"}
 AVX2_ON_YMM = {"vmovntdqa", "vmpsadbw"}
+IVYBRIDGE_INSNS = {
+    "vcvtph2ps", "vcvtps2ph",
+    "rdrand", "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase",
+}
 ALWAYS_BAD = re.compile(
     r"^(vfn?m(add|sub)(sub)?\d{3}[ps][sd]|vfmaddsub\d{3}p[sd]|vfmsubadd\d{3}p[sd]"
-    r"|vcvtph2ps|vcvtps2ph"
     r"|vpbroadcast[bwdq]|vbroadcasti128|vinserti128|vextracti128|vperm2i128"
     r"|vpermd|vpermq|vpermps|vpermpd|vp?gather\w+|vpmaskmov[dq]"
     r"|vps[lr]lv[dq]|vpsravd|vpblendd"
     r"|andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|tzcnt"
-    r"|movbe|rdrand|rdseed|adcx|adox|rd[fg]sbase|wr[fg]sbase|invpcid|clflushopt|clwb)$"
+    r"|movbe|rdseed|adcx|adox|invpcid|clflushopt|clwb)$"
 )
-AVX512_REG = re.compile(r"\b(zmm\d+|k[0-7])\b")
+AVX512_REG = re.compile(
+    r"\b(zmm\d+|[xy]mm(?:1[6-9]|2\d|3[01])|k[0-7])\b|\{(?:1to\d+|z|sae|r[nduz]-sae)\}"
+)
 
 # sse2 profile: everything newer than SSE2, by mnemonic
 SSE2_DENY = re.compile(
@@ -70,11 +79,11 @@ def scan(path, profile="avx1"):
         if not m:
             continue
         addr, mnem, ops = m.groups()
+        # a prefix may be the first token: the instruction is the next one
+        while mnem in PREFIXES and ops:
+            mnem, _, ops = ops.partition(" ")
+            ops = ops.strip()
         if profile == "sse2":
-            # a prefix may be the first token: the instruction is the next one
-            while mnem in PREFIXES and ops:
-                mnem, _, ops = ops.partition(" ")
-                ops = ops.strip()
             if mnem == "(bad)":  # the 32-bit entry stub, decoded as 64-bit
                 continue
             count += 1
@@ -83,9 +92,11 @@ def scan(path, profile="avx1"):
             continue
         reason = None
         if ALWAYS_BAD.match(mnem):
-            reason = "FMA/F16C/AVX2/BMI or later"
+            reason = "FMA/AVX2/BMI or later"
+        elif profile == "avx1" and mnem in IVYBRIDGE_INSNS:
+            reason = "Ivy Bridge (F16C/RDRAND/FSGSBASE)"
         elif AVX512_REG.search(ops):
-            reason = "AVX-512 register"
+            reason = "AVX-512 register/decorator"
         elif "ymm" in ops and (mnem in AVX2_ON_YMM or (mnem.startswith("vp") and mnem not in AVX1_YMM_VP_OK)):
             reason = "AVX2 256-bit integer"
         elif mnem in ("vbroadcastss", "vbroadcastsd") and re.search(r",\s*xmm\d+\s*$", ops):
@@ -99,8 +110,8 @@ def main():
     args = sys.argv[1:]
     profile = "avx1"
     if args[:1] == ["--profile"]:
-        if len(args) < 2 or args[1] not in ("avx1", "sse2"):
-            sys.exit("usage: check_isa.py [--profile avx1|sse2] binary...")
+        if len(args) < 2 or args[1] not in ("avx1", "ivybridge", "sse2"):
+            sys.exit("usage: check_isa.py [--profile avx1|ivybridge|sse2] binary...")
         profile = args[1]
         args = args[2:]
     paths = args or ["build/asm-llm"]
@@ -110,8 +121,9 @@ def main():
             found, count = scan(p, "sse2")
             print(f"{p}: {count} instructions, {len(found)} beyond SSE2")
         else:
-            found = scan(p)
-            print(f"{p}: {len(found)} non-AVX1 instruction(s)")
+            found = scan(p, profile)
+            label = "non-Ivy-Bridge" if profile == "ivybridge" else "non-AVX1"
+            print(f"{p}: {len(found)} {label} instruction(s)")
         bad += found
     for b in bad[:200]:
         print("  " + b)

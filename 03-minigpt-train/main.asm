@@ -15,6 +15,22 @@ bits 64
 default rel
 
 %include "train_constants.inc"
+%include "isa.inc"
+
+%ifndef F16C
+%define F16C 0
+%endif
+
+; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
+%if AVX1
+%if F16C
+CPU_NEED_ECX equ 0x38080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28) | F16C(29)
+%else
+CPU_NEED_ECX equ 0x18080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28)
+%endif
+%else
+CPU_NEED_ECX equ 0x18001000             ; FMA(12) | OSXSAVE(27) | AVX(28)
+%endif
 
 extern g_trn
 extern sys_openat_ro
@@ -65,6 +81,35 @@ _start:
     mov     r12, [rsp]                  ; argc
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16
+
+    ; Require the build's instruction sets with YMM state enabled by the OS
+    ;   default: AVX2 + FMA      AVX1=1: AVX + SSSE3 + SSE4.1 (+ F16C if F16C=1)
+    xor     eax, eax
+    cpuid
+%if AVX1
+    test    eax, eax                    ; leaf 1 needed
+    jz      .err_cpu
+%else
+    cmp     eax, 7                      ; leaf 7 needed for AVX2
+    jb      .err_cpu
+%endif
+    mov     eax, 1
+    cpuid
+    and     ecx, CPU_NEED_ECX
+    cmp     ecx, CPU_NEED_ECX
+    jne     .err_cpu
+    xor     ecx, ecx
+    xgetbv                              ; XCR0: SSE(1) | AVX(2) state
+    and     eax, 6
+    cmp     eax, 6
+    jne     .err_cpu
+%if AVX1 == 0
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, 0x20                   ; AVX2(5)
+    jz      .err_cpu
+%endif
 
     ; Initialize default configuration in g_trn and CLI opts
     lea     rbp, [rel g_trn]
@@ -767,6 +812,13 @@ _start:
     lea     rsi, [rel msg_err_shape]
     call    write_cstr
     mov     edi, 7
+    call    sys_exit_group
+
+.err_cpu:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_cpu]
+    call    write_cstr
+    mov     edi, 8
     call    sys_exit_group
 
 ; ============================================================================
@@ -1866,7 +1918,11 @@ dbg_f_lrs:         db "lrs.bin", 0
 dbg_f_final_w:     db "final_weights.bin", 0
 
 msg_nl:            db 10
+%if AVX1
+msg_hdr_1:         db "[asm-gpt-train] Pure x86-64 Mini-GPT (FP32 AVX1, zero libc) | L=", 0
+%else
 msg_hdr_1:         db "[asm-gpt-train] Pure x86-64 Mini-GPT (FP32 AVX2+FMA, zero libc) | L=", 0
+%endif
 msg_hdr_d:         db " D=", 0
 msg_hdr_h:         db " H=", 0
 msg_hdr_ff:        db " FF=", 0
@@ -1906,9 +1962,22 @@ msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
 msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
+%if AVX1
+%if F16C
+msg_err_cpu:       db "error: CPU lacks AVX, F16C, SSSE3 or SSE4.1 support", 10, 0
+%else
+msg_err_cpu:       db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
+%endif
+%else
+msg_err_cpu:       db "error: CPU lacks AVX2 or FMA support", 10, 0
+%endif
 
 msg_usage:
+%if AVX1
+    db "asm-gpt-train (100% pure x86-64 AVX1 Mini-GPT trainer & sampler, zero libc)", 10
+%else
     db "asm-gpt-train (100% pure x86-64 AVX2/FMA Mini-GPT trainer & sampler, zero libc)", 10
+%endif
     db "Usage: asm-gpt-train --data <file> [options]", 10
     db '       asm-gpt-train --load <ckpt> --sample-only --prompt "ROMEO:\n" [options]', 10
     db "  --data <path>         Dataset text file (auto 90%/10% train/val split)", 10
