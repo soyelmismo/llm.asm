@@ -288,14 +288,15 @@ VK_PHYS_DEV_PROPS_MAX_SSBO_RANGE    equ 324
 %define VK_BUF_COPY_DST_OFF                 8
 %define VK_BUF_COPY_COPY_SIZE               16
 
-; --- Engine Configuration & 10 Compute Pipeline Indices ---
+; --- Engine Configuration & 17 Compute Pipeline Indices ---
 %define LFM3_STAGING_CHUNK_BYTES            67108864    ; 64 MiB
 %define LFM3_PUSH_CONST_SIZE                64
-%define LFM3_NUM_PIPELINES                  10
+%define LFM3_NUM_PIPELINES                  17
 %define LFM3_NUM_BINDINGS                   4
 %define LFM3_MAX_PHYS_DEVS                  16
 %define LFM3_MAX_QUEUE_FAMS                 32
 LFM3_GQA_MAX_SPLITS                 equ 32
+LFM3_BATCH_MAX                      equ 64
 
 %define LPIPE_EMBED_Q4                      0
 %define LPIPE_RMSNORM                       1
@@ -307,6 +308,13 @@ LFM3_GQA_MAX_SPLITS                 equ 32
 %define LPIPE_ARGMAX                        7
 %define LPIPE_GQA_SPLITK                    8
 %define LPIPE_GQA_REDUCE                    9
+%define LPIPE_Q4_GEMM_BATCH                 10
+%define LPIPE_RMSNORM_BATCH                 11
+%define LPIPE_SHORT_CONV_BATCH              12
+%define LPIPE_GQA_ATTN_BATCH                13
+%define LPIPE_EMBED_Q4_BATCH                14
+%define LPIPE_SWIGLU_BATCH                  15
+%define LPIPE_QK_NORM_ROPE_BATCH            16
 
 ; --- Push Constant Layouts (64 bytes = 16 dwords) ---
 ; lfm3_embed_q4.spv (LocalSize 64,1,1)
@@ -399,6 +407,23 @@ LFM3_GQA_MAX_SPLITS                 equ 32
 %define PC_RED_N_SPLITS                     12
 %define PC_RED_HEAD_DIM                     16
 
+; Batched prefill push-constant extensions (shared offsets + batch strides)
+%define PC_BEM_DST_STRIDE                   20
+%define PC_BRMS_SRC_STRIDE                  24
+%define PC_BRMS_DST_STRIDE                  28
+%define PC_BGEMM_B                          28
+%define PC_BGEMM_X_STRIDE                   32
+%define PC_BGEMM_OUT_STRIDE                 36
+%define PC_BCONV_B                          20
+%define PC_BCONV_BCX_STRIDE                 24
+%define PC_BCONV_OUT_STRIDE                 28
+%define PC_BQK_Q_STRIDE                     56
+%define PC_BQK_KV_STRIDE                    60
+%define PC_BATT_Q_STRIDE                    44
+%define PC_BATT_GATE_STRIDE                 48
+%define PC_BATT_OUT_STRIDE                  52
+%define PC_BSWI_STRIDE                      12
+
 ; --- Persistent LFM3 Engine State Struct (g_lfm3 in .bss) ---
 %define LFM3_ST_INSTANCE                    0           ; VkInstance (8B)
 %define LFM3_ST_PHYS_DEV                    8           ; VkPhysicalDevice (8B)
@@ -411,69 +436,81 @@ LFM3_GQA_MAX_SPLITS                 equ 32
 %define LFM3_ST_DESC_POOL                   64          ; VkDescriptorPool (8B)
 %define LFM3_ST_DESC_SET                    72          ; VkDescriptorSet (8B)
 %define LFM3_ST_PIPE_LAYOUT                 80          ; VkPipelineLayout (8B)
-%define LFM3_ST_PIPELINES                   88          ; VkPipeline[10] (80B -> 88..167)
+%define LFM3_ST_PIPELINES                   88          ; VkPipeline[17] (136B -> 88..223)
 
-; 4 GPU Storage Buffers + DeviceMemory + persistent readback ptr
-%define LFM3_ST_WEIGHTS_BUF                 168
-%define LFM3_ST_WEIGHTS_MEM                 176
-%define LFM3_ST_ARENA_BUF                   184
-%define LFM3_ST_ARENA_MEM                   192
-%define LFM3_ST_READBACK_BUF                200
-%define LFM3_ST_READBACK_MEM                208
-%define LFM3_ST_READBACK_MAP                216
-%define LFM3_ST_KV_BUF                      224
-%define LFM3_ST_KV_MEM                      232
+; 4 GPU Storage Buffers + tok_stage_buf + DeviceMemory + mapped ptrs
+%define LFM3_ST_WEIGHTS_BUF                 224
+%define LFM3_ST_WEIGHTS_MEM                 232
+%define LFM3_ST_ARENA_BUF                   240
+%define LFM3_ST_ARENA_MEM                   248
+%define LFM3_ST_READBACK_BUF                256
+%define LFM3_ST_READBACK_MEM                264
+%define LFM3_ST_READBACK_MAP                272
+%define LFM3_ST_KV_BUF                      280
+%define LFM3_ST_KV_MEM                      288
+%define LFM3_ST_TOK_STAGE_BUF               296
+%define LFM3_ST_TOK_STAGE_MEM               304
+%define LFM3_ST_TOK_STAGE_MAP               312
 
 ; Buffer sizes in bytes (64-bit)
-%define LFM3_ST_WEIGHTS_SIZE                240
-%define LFM3_ST_ARENA_SIZE                  248
-%define LFM3_ST_READBACK_SIZE               256
-%define LFM3_ST_KV_SIZE                     264
+%define LFM3_ST_WEIGHTS_SIZE                320
+%define LFM3_ST_ARENA_SIZE                  328
+%define LFM3_ST_READBACK_SIZE               336
+%define LFM3_ST_KV_SIZE                     344
 
 ; Model metadata & host pointers beyond g_ctx
-%define LFM3_ST_LAYER_TBL_PTR               272         ; const LayerDesc* in mmap
-%define LFM3_ST_CONV_KERNEL                 280         ; uint64
-%define LFM3_ST_SLIDING_WIN                 288         ; uint64
-%define LFM3_ST_N_CONV_LAYERS               296         ; uint64
-%define LFM3_ST_N_SWA_LAYERS                304         ; uint64
-%define LFM3_ST_N_FULL_LAYERS               312         ; uint64
-%define LFM3_ST_BOS_ID                      320         ; uint64
-%define LFM3_ST_ROPE_THETA_FULL             328         ; float32
-%define LFM3_ST_ROPE_THETA_SWA              332         ; float32
-%define LFM3_ST_PARTIAL_ROT_FULL            336         ; float32
-%define LFM3_ST_ATT_SCALE                   340         ; float32
-%define LFM3_ST_QF_IDX                      344         ; uint32
-%define LFM3_ST_GQA_RATIO                   348         ; uint32
-%define LFM3_ST_FINAL_NORM_W                352         ; uint32 word off in weights_buf
-%define LFM3_ST_Q4_DIM_STRIDE_W             356         ; uint32 Q4 row stride words for K=dim
-%define LFM3_ST_Q4_QDIM_STRIDE_W            360         ; uint32 Q4 row stride words for K=q_dim
-%define LFM3_ST_Q4_HID_STRIDE_W             364         ; uint32 Q4 row stride words for K=hidden_dim
+%define LFM3_ST_LAYER_TBL_PTR               352         ; const LayerDesc* in mmap
+%define LFM3_ST_CONV_KERNEL                 360         ; uint64
+%define LFM3_ST_SLIDING_WIN                 368         ; uint64
+%define LFM3_ST_N_CONV_LAYERS               376         ; uint64
+%define LFM3_ST_N_SWA_LAYERS                384         ; uint64
+%define LFM3_ST_N_FULL_LAYERS               392         ; uint64
+%define LFM3_ST_BOS_ID                      400         ; uint64
+%define LFM3_ST_ROPE_THETA_FULL             408         ; float32
+%define LFM3_ST_ROPE_THETA_SWA              412         ; float32
+%define LFM3_ST_PARTIAL_ROT_FULL            416         ; float32
+%define LFM3_ST_ATT_SCALE                   420         ; float32
+%define LFM3_ST_QF_IDX                      424         ; uint32
+%define LFM3_ST_GQA_RATIO                   428         ; uint32
+%define LFM3_ST_FINAL_NORM_W                432         ; uint32 word off in weights_buf
+%define LFM3_ST_Q4_DIM_STRIDE_W             436         ; uint32 Q4 row stride words for K=dim
+%define LFM3_ST_Q4_QDIM_STRIDE_W            440         ; uint32 Q4 row stride words for K=q_dim
+%define LFM3_ST_Q4_HID_STRIDE_W             444         ; uint32 Q4 row stride words for K=hidden_dim
 
 ; Arena float offsets (byte_off >> 2, uint32 each)
-%define LFM3_ST_OFF_X                       368
-%define LFM3_ST_OFF_XB                      372
-%define LFM3_ST_OFF_OP_OUT                  376
-%define LFM3_ST_OFF_Q                       380
-%define LFM3_ST_OFF_K                       384
-%define LFM3_ST_OFF_V                       388
-%define LFM3_ST_OFF_ATTN_GATE               392
-%define LFM3_ST_OFF_BCX                     396
-%define LFM3_ST_OFF_ATT_OUT                 400
-%define LFM3_ST_OFF_GATE                    404
-%define LFM3_ST_OFF_UP                      408
-%define LFM3_ST_OFF_LOGITS                  412
-%define LFM3_ST_OFF_INV_FULL                416
-%define LFM3_ST_OFF_INV_SWA                 420
-%define LFM3_ST_OFF_CONV_STATE              424
-%define LFM3_ST_OFF_SPLIT_SCRATCH           428         ; float off for FlashDecoding split-K scratch
-%define LFM3_ST_CONV_STATE_BYTES            432         ; uint64 total conv_state bytes
-%define LFM3_ST_CONV_SLOT_FLOATS            440         ; uint32 dim * (conv_kernel - 1)
+%define LFM3_ST_OFF_X                       448
+%define LFM3_ST_OFF_XB                      452
+%define LFM3_ST_OFF_OP_OUT                  456
+%define LFM3_ST_OFF_Q                       460
+%define LFM3_ST_OFF_K                       464
+%define LFM3_ST_OFF_V                       468
+%define LFM3_ST_OFF_ATTN_GATE               472
+%define LFM3_ST_OFF_BCX                     476
+%define LFM3_ST_OFF_ATT_OUT                 480
+%define LFM3_ST_OFF_GATE                    484
+%define LFM3_ST_OFF_UP                      488
+%define LFM3_ST_OFF_LOGITS                  492
+%define LFM3_ST_OFF_INV_FULL                496
+%define LFM3_ST_OFF_INV_SWA                 500
+%define LFM3_ST_OFF_CONV_STATE              504
+%define LFM3_ST_OFF_SPLIT_SCRATCH           508
+%define LFM3_ST_OFF_BATCH_TOK_IDS           512
+%define LFM3_ST_OFF_BATCH_X                 516
+%define LFM3_ST_OFF_BATCH_XB                520
+%define LFM3_ST_OFF_BATCH_OP_OUT            524
+%define LFM3_ST_OFF_BATCH_QKVG              528
+%define LFM3_ST_OFF_BATCH_BCX               532
+%define LFM3_ST_OFF_BATCH_ATT_OUT           536
+%define LFM3_ST_OFF_BATCH_GATE_UP           540
+
+%define LFM3_ST_CONV_STATE_BYTES            544         ; uint64 total conv_state bytes
+%define LFM3_ST_CONV_SLOT_FLOATS            552         ; uint32 dim * (conv_kernel - 1)
 
 ; KV-cache word strides & SWA base offset (in uint32 words of kv_buf)
-%define LFM3_ST_FULL_KV_LAYER_W             444         ; uint32: 2 * n_kv_heads * max_seq * 34
-%define LFM3_ST_SWA_KV_BASE_W               448         ; uint32: n_full_layers * FULL_KV_LAYER_W
-%define LFM3_ST_SWA_KV_LAYER_W              452         ; uint32: 2 * n_kv_heads * sliding_win * 34
+%define LFM3_ST_FULL_KV_LAYER_W             556         ; uint32: 2 * n_kv_heads * max_seq * 34
+%define LFM3_ST_SWA_KV_BASE_W               560         ; uint32: n_full_layers * FULL_KV_LAYER_W
+%define LFM3_ST_SWA_KV_LAYER_W              564         ; uint32: 2 * n_kv_heads * sliding_win * 34
 
-; Cached VkPhysicalDeviceMemoryProperties (520B at offset 456 -> 456..975)
-%define LFM3_ST_MEM_PROPS                   456
-%define LFM3_ST_TOTAL_SIZE                  976
+; Cached VkPhysicalDeviceMemoryProperties (520B at offset 568 -> 568..1087)
+%define LFM3_ST_MEM_PROPS                   568
+%define LFM3_ST_TOTAL_SIZE                  1088

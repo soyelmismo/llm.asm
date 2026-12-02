@@ -17,6 +17,7 @@ extern lfm3_model_free
 extern lfm3_vk_init
 extern lfm3_vk_reset_state
 extern lfm3_vk_forward
+extern lfm3_vk_prefill_batch
 extern lfm3_vk_free
 
 extern sys_openat_wr
@@ -745,17 +746,49 @@ _start:
     mov     rax, [rel g_chat_i]
     cmp     rax, r12
     jae     .pf_done
-    mov     edi, [r13 + rax*4]          ; token_id
-    mov     rsi, rbx                    ; pos = start_pos + i
-    xor     edx, edx                    ; compute_logits = 0
-    xor     ecx, ecx                    ; copy_logits = 0
-    inc     rax
-    mov     [rel g_chat_i], rax
-    cmp     rax, r12
-    jne     .pf_call
-    mov     edx, 1                      ; final prompt token -> compute_logits = 1
-    mov     ecx, r15d
-.pf_call:
+    mov     r8, r12
+    sub     r8, rax                     ; remaining tokens
+    cmp     r8, LFM3_BATCH_MAX
+    jbe     .pf_chunk_ok
+    mov     r8d, LFM3_BATCH_MAX
+.pf_chunk_ok:
+    ; Last chunk? compute_logits_last = (i + chunk == r12) ? 1 : 0
+    xor     ecx, ecx
+    xor     r9d, r9d
+    lea     rdx, [rax + r8]
+    cmp     rdx, r12
+    jne     .pf_do_chunk
+    mov     ecx, 1
+    mov     r9d, r15d
+.pf_do_chunk:
+    mov     [rel g_chat_i], rdx
+    cmp     r8, 1
+    je      .pf_single
+    lea     rdi, [r13 + rax*4]          ; tokens ptr
+    mov     rsi, r8                     ; count (2..64)
+    mov     rdx, rbx                    ; start_pos
+    ; ecx = compute_logits_last
+    mov     r8d, r9d                    ; copy_logits_to_cpu
+    push    r8
+    push    rcx
+    mov     rcx, [rsp]                  ; keep stack 16B aligned (2 pushes = 16B)
+    pop     rcx
+    pop     r8
+    push    rsi                         ; save chunk count (paired with sub rsp, 8)
+    sub     rsp, 8
+    call    lfm3_vk_prefill_batch
+    add     rsp, 8
+    pop     rsi
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    mov     r14d, eax
+    add     rbx, rsi
+    jmp     .pf_lp
+.pf_single:
+    mov     edi, [r13 + rax*4]
+    mov     rsi, rbx
+    mov     edx, ecx
+    mov     ecx, r9d
     call    lfm3_vk_forward
     cmp     eax, 0xFFFFFFFF
     je      .err_vk_fwd
@@ -865,26 +898,55 @@ _start:
     call    sys_clock_ns
     mov     [rel t_prefill_start], rax
 
+    ; Fill g_bench_toks[0..63] with deterministic synthetic tokens
+    xor     ecx, ecx
+    lea     r14, [rel g_bench_toks]
+.bench_fill:
+    cmp     ecx, LFM3_BATCH_MAX
+    jae     .bench_fill_done
+    lea     eax, [ecx + 10]
+    mov     [r14 + rcx*4], eax
+    inc     ecx
+    jmp     .bench_fill
+.bench_fill_done:
     mov     qword [rel g_chat_i], 0
 .bench_lp:
     mov     r13, [rel g_chat_i]
     cmp     r13, r12
     jae     .bench_done
-    ; Synthetic token id: (pos % 1000) + 10
-    mov     rax, rbx
-    xor     edx, edx
-    mov     ecx, 1000
-    div     rcx
-    lea     edi, [rdx + 10]
-    mov     rsi, rbx                    ; pos = start_pos + i
-    xor     edx, edx
+    mov     r8, r12
+    sub     r8, r13
+    cmp     r8, LFM3_BATCH_MAX
+    jbe     .bench_chunk_ok
+    mov     r8d, LFM3_BATCH_MAX
+.bench_chunk_ok:
     xor     ecx, ecx
-    inc     r13
-    mov     [rel g_chat_i], r13
-    cmp     r13, r12
-    jne     .bench_call
-    mov     edx, 1                      ; compute logits on final token
-.bench_call:
+    lea     rax, [r13 + r8]
+    cmp     rax, r12
+    jne     .bench_call_chunk
+    mov     ecx, 1                      ; compute logits on final chunk
+.bench_call_chunk:
+    mov     [rel g_chat_i], rax
+    cmp     r8, 1
+    je      .bench_single
+    mov     rdi, r14                    ; g_bench_toks
+    mov     rsi, r8                     ; count (2..64)
+    mov     rdx, rbx                    ; start_pos
+    xor     r8d, r8d                    ; copy_logits_to_cpu = 0
+    push    rsi
+    sub     rsp, 8
+    call    lfm3_vk_prefill_batch
+    add     rsp, 8
+    pop     rsi
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    add     rbx, rsi
+    jmp     .bench_lp
+.bench_single:
+    mov     edi, [r14]
+    mov     rsi, rbx
+    mov     edx, ecx
+    xor     ecx, ecx
     call    lfm3_vk_forward
     cmp     eax, 0xFFFFFFFF
     je      .err_vk_fwd
@@ -976,20 +1038,47 @@ _start:
     mov     rax, [rel g_chat_i]
     cmp     rax, r12
     jae     .chat_gen
-    cmp     rbx, [rbp + CTX_MAX_SEQ]
-    jae     .chat_ctx_full
-
+    mov     rdx, [rbp + CTX_MAX_SEQ]
+    sub     rdx, rbx
+    jbe     .chat_ctx_full
+    mov     r8, r12
+    sub     r8, rax
+    cmp     r8, rdx
+    ja      .chat_ctx_full
+    cmp     r8, LFM3_BATCH_MAX
+    jbe     .chat_chunk_ok
+    mov     r8d, LFM3_BATCH_MAX
+.chat_chunk_ok:
+    xor     ecx, ecx
+    xor     r9d, r9d
+    lea     rdx, [rax + r8]
+    cmp     rdx, r12
+    jne     .chat_do_chunk
+    mov     ecx, 1
+    mov     r9d, r15d
+.chat_do_chunk:
+    mov     [rel g_chat_i], rdx
+    cmp     r8, 1
+    je      .chat_single
+    lea     rdi, [r13 + rax*4]
+    mov     rsi, r8
+    mov     rdx, rbx
+    mov     r8d, r9d
+    push    rsi
+    sub     rsp, 8
+    call    lfm3_vk_prefill_batch
+    add     rsp, 8
+    pop     rsi
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    mov     r14d, eax
+    add     rbx, rsi
+    jmp     .chat_pf_lp
+.chat_single:
     mov     edi, [r13 + rax*4]
     mov     rsi, rbx
-    xor     edx, edx
-    xor     ecx, ecx
-    inc     rax
-    mov     [rel g_chat_i], rax
-    cmp     rax, r12
-    jne     .chat_pf_call
-    mov     edx, 1
-    mov     ecx, r15d
-.chat_pf_call:
+    mov     edx, ecx
+    mov     ecx, r9d
     call    lfm3_vk_forward
     cmp     eax, 0xFFFFFFFF
     je      .err_vk_fwd
@@ -1198,3 +1287,5 @@ opt_temp:           resd 1
 opt_topp:           resd 1
 alignb 16
 g_line_buf:         resb 4096
+alignb 16
+g_bench_toks:       resd LFM3_BATCH_MAX

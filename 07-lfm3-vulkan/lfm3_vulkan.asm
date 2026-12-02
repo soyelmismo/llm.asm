@@ -86,6 +86,7 @@ global lfm3_model_free
 global lfm3_vk_init
 global lfm3_vk_reset_state
 global lfm3_vk_forward
+global lfm3_vk_prefill_batch
 global lfm3_vk_free
 
 %macro ALIGN64 1
@@ -1251,7 +1252,54 @@ lfm3_vk_init:
     mov     rax, [rbp + CTX_N_HEADS]
     imul    rax, LFM3_GQA_MAX_SPLITS * 130 * 4
     add     r12, rax
-    ALIGN64 r12                         ; r12 = arena_size (64-bit)
+    ALIGN64 r12
+
+    ; Save conv_state & split_scratch float offsets (validated below via arena_size)
+    mov     rax, r13
+    shr     rax, 2
+    mov     [rbx + LFM3_ST_OFF_CONV_STATE], eax
+    mov     rax, r14
+    shr     rax, 2
+    mov     [rbx + LFM3_ST_OFF_SPLIT_SCRATCH], eax
+
+    ; Batched prefill arena buffers (B <= LFM3_BATCH_MAX = 64, 64B aligned)
+    %macro ALLOC_BATCH_F32 2
+        mov     rax, r12
+        shr     rax, 2
+        mov     [rbx + %1], eax
+        mov     rax, %2
+        shl     rax, 2
+        add     r12, rax
+        ALIGN64 r12
+    %endmacro
+
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_TOK_IDS, LFM3_BATCH_MAX
+    mov     rcx, [rbp + CTX_DIM]
+    imul    rcx, LFM3_BATCH_MAX
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_X, rcx
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_XB, rcx
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_OP_OUT, rcx
+
+    mov     rcx, [rbp + CTX_Q_DIM]
+    mov     rax, [rbp + CTX_KV_DIM]
+    lea     rcx, [rcx + rax*2]
+    add     rcx, [rbp + CTX_N_HEADS]    ; qkvg_dim
+    imul    rcx, LFM3_BATCH_MAX
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_QKVG, rcx
+
+    mov     rcx, [rbp + CTX_DIM]
+    lea     rcx, [rcx + rcx*2]          ; 3 * dim
+    imul    rcx, LFM3_BATCH_MAX
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_BCX, rcx
+
+    mov     rcx, [rbp + CTX_Q_DIM]
+    imul    rcx, LFM3_BATCH_MAX
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_ATT_OUT, rcx
+
+    mov     rcx, [rbp + CTX_HIDDEN_DIM]
+    shl     rcx, 1                      ; 2 * hidden_dim
+    imul    rcx, LFM3_BATCH_MAX
+    ALLOC_BATCH_F32 LFM3_ST_OFF_BATCH_GATE_UP, rcx
 
     ; Validate arena_size > 0, (arena_size >> 2) <= 0xFFFFFFFF, <= maxStorageBufferRange
     test    r12, r12
@@ -1262,12 +1310,6 @@ lfm3_vk_init:
     ja      .err_bufs
     cmp     r12, [rsp + 1024]
     ja      .err_bufs
-    mov     rax, r13
-    shr     rax, 2
-    mov     [rbx + LFM3_ST_OFF_CONV_STATE], eax
-    mov     rax, r14
-    shr     rax, 2
-    mov     [rbx + LFM3_ST_OFF_SPLIT_SCRATCH], eax
     mov     [rbx + LFM3_ST_ARENA_SIZE], r12
 
     ; weights_size = file_size - off_embed = CTX_MMAP_BASE + CTX_MMAP_SIZE - CTX_EMB_PTR
@@ -1387,6 +1429,26 @@ lfm3_vk_init:
     lea     r8,  [rbx + LFM3_ST_KV_MEM]
     call    vk_create_buffer_and_mem
     test    rax, rax
+    jnz     .err_bufs
+
+    ; Persistent 256B staging buffer for batched token IDs (HOST_VISIBLE | HOST_COHERENT)
+    mov     rdi, LFM3_BATCH_MAX * 4
+    mov     esi, VK_BUF_USAGE_STAGING
+    mov     edx, VK_MEMORY_HOST_VIS_COH
+    lea     rcx, [rbx + LFM3_ST_TOK_STAGE_BUF]
+    lea     r8,  [rbx + LFM3_ST_TOK_STAGE_MEM]
+    call    vk_create_buffer_and_mem
+    test    rax, rax
+    jnz     .err_bufs
+
+    mov     rdi, [rbx + LFM3_ST_DEVICE]
+    mov     rsi, [rbx + LFM3_ST_TOK_STAGE_MEM]
+    xor     edx, edx
+    mov     rcx, VK_WHOLE_SIZE
+    xor     r8d, r8d
+    lea     r9,  [rbx + LFM3_ST_TOK_STAGE_MAP]
+    call    vkMapMemory wrt ..plt
+    test    eax, eax
     jnz     .err_bufs
 
     ; --- 10. Upload weights (64 MiB chunks) + inv_freq_full + inv_freq_swa ---
@@ -2172,7 +2234,7 @@ lfm3_vk_forward:
     jmp     .gqa_done_barrier
 
 .gqa_splitk:
-    ; FlashDecoding 2-Stage Split-K: n_splits = 16 (<=1024) or 32 (>1024)
+    ; FlashDecoding 2-Stage Split-K: 16 (<=1024), 32 (>1024)
     mov     r15d, 16
     cmp     rax, 1024
     jbe     .splits_ok
@@ -2556,6 +2618,787 @@ lfm3_vk_forward:
     ret
 
 ; ============================================================================
+; uint32 lfm3_vk_prefill_batch(const uint32 *tokens [rdi], uint64 count [rsi],
+;                              uint64 start_pos [rdx], int compute_logits_last [ecx],
+;                              int copy_logits_to_cpu [r8d])
+; Processes count (1..64) tokens in one batched command buffer.
+; Returns argmax token_id if compute_logits_last && !copy_logits_to_cpu,
+; 0 otherwise, or 0xFFFFFFFF (-1) on invalid bounds / Vulkan error.
+; ============================================================================
+lfm3_vk_prefill_batch:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 200                    ; 6 pushes(48) + 200 + ret(8) = 256 (16B aligned)
+    cld
+
+    ; Stack layout:
+    ;   [rsp + 0..15]   = stack args for vkCmdBindDescriptorSets
+    ;   [rsp + 16..79]  = 64B push-constant buffer
+    ;   [rsp + 80..111] = VkCommandBufferBeginInfo (32B) / VkBufferCopy (24B)
+    ;   [rsp + 112]     = count (u64, B)
+    ;   [rsp + 120]     = start_pos (u64)
+    ;   [rsp + 128]     = compute_logits_last (u64)
+    ;   [rsp + 136]     = copy_logits_to_cpu (u64)
+    ;   [rsp + 144]     = layer_idx l (u64)
+    ;   [rsp + 152]     = k_cache_w_off (u32),  [rsp + 156] = v_cache_w_off (u32)
+    ;   [rsp + 160]     = cache_len (u32),      [rsp + 164] = is_swa (u32)
+    ;   [rsp + 168]     = inv_freq_off (u32),   [rsp + 172] = qkvg_dim (u32)
+    ;   [rsp + 176]     = gemm_gy = (count + 7) >> 3 (u32)
+
+    lea     rbx, [rel g_lfm3]
+    lea     rbp, [rel g_ctx]
+
+    ; Validate 1 <= count <= LFM3_BATCH_MAX and start_pos + count <= max_seq (no u64 wrap)
+    test    rsi, rsi
+    jz      .b_err
+    cmp     rsi, LFM3_BATCH_MAX
+    ja      .b_err
+    mov     rax, [rbp + CTX_MAX_SEQ]
+    cmp     rdx, rax
+    jae     .b_err
+    sub     rax, rdx
+    cmp     rsi, rax
+    ja      .b_err
+
+    mov     [rsp + 112], rsi            ; count
+    mov     [rsp + 120], rdx            ; start_pos
+    mov     eax, ecx
+    mov     [rsp + 128], rax            ; compute_logits_last
+    mov     eax, r8d
+    mov     [rsp + 136], rax            ; copy_logits_to_cpu
+
+    mov     rax, rsi
+    add     rax, 7
+    shr     rax, 3
+    mov     [rsp + 176], eax            ; gemm_gy = (count + 7) / 8
+
+    mov     eax, [rbp + CTX_Q_DIM]
+    mov     ecx, [rbp + CTX_KV_DIM]
+    lea     eax, [rax + rcx*2]
+    add     eax, [rbp + CTX_N_HEADS]
+    mov     [rsp + 172], eax            ; qkvg_dim
+
+    ; Copy count * 4 bytes of token IDs -> tok_stage_map
+    mov     r12, rdi                    ; save tokens ptr
+    mov     rdi, [rbx + LFM3_ST_TOK_STAGE_MAP]
+    mov     rsi, r12
+    mov     rcx, [rsp + 112]
+    shl     rcx, 2
+    rep     movsb
+
+    ; --- 1. vkBeginCommandBuffer ---
+    ZERO_MEM rsp + 80, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + 80 + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + 80 + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    lea     rsi, [rsp + 80]
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .b_err
+
+    ; --- 2. Upload token IDs: tok_stage_buf -> arena_buf + batch_tok_ids*4 ---
+    mov     qword [rsp + 80 + VK_BUF_COPY_SRC_OFF], 0
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_TOK_IDS]
+    shl     rax, 2
+    mov     [rsp + 80 + VK_BUF_COPY_DST_OFF], rax
+    mov     rax, [rsp + 112]
+    shl     rax, 2
+    mov     [rsp + 80 + VK_BUF_COPY_COPY_SIZE], rax
+
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_TOK_STAGE_BUF]
+    mov     rdx, [rbx + LFM3_ST_ARENA_BUF]
+    mov     ecx, 1
+    lea     r8,  [rsp + 80]
+    call    vkCmdCopyBuffer wrt ..plt
+
+    mov     edi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_TRANSFER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_READ_BIT
+    call    vk_emit_barrier
+
+    ; --- 3. Bind Descriptor Set 0 once ---
+    mov     qword [rsp + 0], 0
+    mov     qword [rsp + 8], 0
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     esi, VK_PIPELINE_BIND_POINT_COMPUTE
+    mov     rdx, [rbx + LFM3_ST_PIPE_LAYOUT]
+    xor     ecx, ecx
+    mov     r8d, 1
+    lea     r9,  [rbx + LFM3_ST_DESC_SET]
+    call    vkCmdBindDescriptorSets wrt ..plt
+
+    ; --- 4. lfm3_embed_q4_batch: dispatch(dim/64, count, 1) ---
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_TOK_IDS]
+    mov     [rsp + 16 + PC_EMB_TOKEN_ID], eax
+    mov     edx, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_EMB_DIM], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_EMB_ROW_STRIDE_W], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_EMB_DST_OFF], eax
+    mov     dword [rsp + 16 + PC_EMB_W_WORD_OFF], 0
+    mov     [rsp + 16 + PC_BEM_DST_STRIDE], edx
+
+    shr     edx, 6                      ; dim / 64
+    mov     ecx, [rsp + 112]            ; count
+    mov     edi, LPIPE_EMBED_Q4_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; --- 5. Layer Loop (l = 0 .. n_layers - 1) ---
+    mov     qword [rsp + 144], 0
+.b_layer_lp:
+    mov     r12, [rsp + 144]
+    cmp     r12, [rbp + CTX_N_LAYERS]
+    jae     .b_layers_done
+
+    mov     r14, r12
+    shl     r14, 6
+    add     r14, [rbx + LFM3_ST_LAYER_TBL_PTR]
+
+    ; 5a. Pre-op RMSNorm batch: batch_x -> batch_xb (add_res=0)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_RMS_SRC_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_RMS_DST_OFF], eax
+    mov     eax, [r14 + LDESC_W_OP_NORM]
+    mov     [rsp + 16 + PC_RMS_W_WORD_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_RMS_DIM], eax
+    mov     [rsp + 16 + PC_BRMS_SRC_STRIDE], eax
+    mov     [rsp + 16 + PC_BRMS_DST_STRIDE], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_RMS_EPS], eax
+    mov     dword [rsp + 16 + PC_RMS_ADD_RESIDUAL], 0
+
+    mov     edi, LPIPE_RMSNORM_BATCH
+    lea     rsi, [rsp + 16]
+    mov     edx, [rsp + 112]            ; count
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    mov     eax, [r14 + LDESC_TYPE]
+    cmp     eax, LFM3_LAYER_CONV
+    jne     .b_op_attn
+
+    ; === Conv Layer Batch ===
+    ; 1) Q4 GEMM batch: batch_xb -> batch_bcx (K=dim, N=3*dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_OP_A]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_BCX]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], eax
+    lea     edx, [rax + rax*2]          ; 3 * dim
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]            ; (count + 7) / 8
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 2) Short Conv batch: batch_bcx, conv_state[slot], w_op_b -> batch_op_out
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_BCX]
+    mov     [rsp + 16 + PC_CONV_BCX_OFF], eax
+    mov     eax, [r14 + LDESC_CACHE_SLOT]
+    imul    eax, [rbx + LFM3_ST_CONV_SLOT_FLOATS]
+    add     eax, [rbx + LFM3_ST_OFF_CONV_STATE]
+    mov     [rsp + 16 + PC_CONV_STATE_OFF], eax
+    mov     eax, [r14 + LDESC_W_OP_B]
+    mov     [rsp + 16 + PC_CONV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_OP_OUT]
+    mov     [rsp + 16 + PC_CONV_OUT_OFF], eax
+    mov     edx, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_CONV_DIM], edx
+    mov     [rsp + 16 + PC_BCONV_OUT_STRIDE], edx
+    lea     eax, [rdx + rdx*2]
+    mov     [rsp + 16 + PC_BCONV_BCX_STRIDE], eax
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BCONV_B], eax
+
+    shr     edx, 6                      ; dim / 64
+    mov     edi, LPIPE_SHORT_CONV_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 3) Q4 GEMM batch: batch_op_out -> batch_xb (K=dim, N=dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_OP_C]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_OP_OUT]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     edx, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], edx
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+    jmp     .b_post_op_norm
+
+.b_op_attn:
+    cmp     eax, LFM3_LAYER_SWA
+    je      .b_swa_cfg
+    mov     ecx, [rbx + LFM3_ST_FULL_KV_LAYER_W]
+    mov     eax, [r14 + LDESC_CACHE_SLOT]
+    imul    eax, ecx
+    mov     [rsp + 152], eax            ; k_cache_w_off
+    shr     ecx, 1
+    add     eax, ecx
+    mov     [rsp + 156], eax            ; v_cache_w_off
+    mov     eax, [rbp + CTX_MAX_SEQ]
+    mov     [rsp + 160], eax            ; cache_len
+    mov     dword [rsp + 164], 0        ; is_swa = 0
+    mov     eax, [rbx + LFM3_ST_OFF_INV_FULL]
+    mov     [rsp + 168], eax
+    jmp     .b_attn_qkvg
+
+.b_swa_cfg:
+    mov     ecx, [rbx + LFM3_ST_SWA_KV_LAYER_W]
+    mov     eax, [r14 + LDESC_CACHE_SLOT]
+    imul    eax, ecx
+    add     eax, [rbx + LFM3_ST_SWA_KV_BASE_W]
+    mov     [rsp + 152], eax
+    shr     ecx, 1
+    add     eax, ecx
+    mov     [rsp + 156], eax
+    mov     eax, [rbx + LFM3_ST_SLIDING_WIN]
+    mov     [rsp + 160], eax
+    mov     dword [rsp + 164], 1
+    mov     eax, [rbx + LFM3_ST_OFF_INV_SWA]
+    mov     [rsp + 168], eax
+
+.b_attn_qkvg:
+    ; 1) QKV+Gate Q4 GEMM batch: batch_xb -> batch_qkvg (K=dim, N=qkvg_dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_OP_A]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_QKVG]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], eax
+    mov     edx, [rsp + 172]            ; qkvg_dim
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 2) lfm3_qk_norm_rope_kvq8_batch: dispatch(n_heads + n_kv_heads, count, 1)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_QKVG]
+    mov     [rsp + 16 + PC_QK_Q_OFF], eax
+    add     eax, [rbp + CTX_Q_DIM]
+    mov     [rsp + 16 + PC_QK_K_OFF], eax
+    add     eax, [rbp + CTX_KV_DIM]
+    mov     [rsp + 16 + PC_QK_V_OFF], eax
+    mov     eax, [r14 + LDESC_W_OP_B]
+    mov     [rsp + 16 + PC_QK_W_Q_NORM], eax
+    mov     eax, [r14 + LDESC_W_OP_C]
+    mov     [rsp + 16 + PC_QK_W_K_NORM], eax
+    mov     eax, [rsp + 168]
+    mov     [rsp + 16 + PC_QK_INV_FREQ_OFF], eax
+    mov     eax, [rsp + 152]
+    mov     [rsp + 16 + PC_QK_K_CACHE_W_OFF], eax
+    mov     eax, [rsp + 156]
+    mov     [rsp + 16 + PC_QK_V_CACHE_W_OFF], eax
+    mov     edx, [rbp + CTX_N_HEADS]
+    mov     [rsp + 16 + PC_QK_N_HEADS], edx
+    add     edx, [rbp + CTX_N_KV_HEADS] ; group_x
+    mov     eax, [rbp + CTX_HEAD_DIM]
+    mov     [rsp + 16 + PC_QK_HEAD_DIM], eax
+    mov     eax, [rsp + 120]            ; start_pos
+    mov     [rsp + 16 + PC_QK_POS], eax
+    mov     eax, [rsp + 160]
+    mov     [rsp + 16 + PC_QK_CACHE_LEN], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_QK_EPS], eax
+    mov     eax, [rsp + 164]
+    mov     [rsp + 16 + PC_QK_IS_SWA], eax
+    mov     eax, [rsp + 172]            ; qkvg_dim
+    mov     [rsp + 16 + PC_BQK_Q_STRIDE], eax
+    mov     [rsp + 16 + PC_BQK_KV_STRIDE], eax
+
+    mov     ecx, [rsp + 112]            ; group_y = count
+    mov     edi, LPIPE_QK_NORM_ROPE_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 3) lfm3_gqa_attn_batch_q8: dispatch(n_heads, count, 1)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_QKVG]
+    mov     [rsp + 16 + PC_ATT_Q_OFF], eax
+    mov     ecx, [rbp + CTX_Q_DIM]
+    add     eax, ecx
+    add     eax, [rbp + CTX_KV_DIM]
+    add     eax, [rbp + CTX_KV_DIM]     ; gate_off = q + q_dim + 2*kv_dim
+    mov     [rsp + 16 + PC_ATT_GATE_OFF], eax
+    mov     eax, [rsp + 152]
+    mov     [rsp + 16 + PC_ATT_K_CACHE_W_OFF], eax
+    mov     eax, [rsp + 156]
+    mov     [rsp + 16 + PC_ATT_V_CACHE_W_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_ATT_OUT]
+    mov     [rsp + 16 + PC_ATT_OUT_OFF], eax
+    mov     eax, [rbp + CTX_HEAD_DIM]
+    mov     [rsp + 16 + PC_ATT_HEAD_DIM], eax
+    mov     eax, [rsp + 160]
+    mov     [rsp + 16 + PC_ATT_CACHE_LEN], eax
+    mov     eax, [rsp + 120]            ; start_pos
+    mov     [rsp + 16 + PC_ATT_POS], eax
+    mov     eax, [rbx + LFM3_ST_GQA_RATIO]
+    mov     [rsp + 16 + PC_ATT_GQA_RATIO], eax
+    mov     eax, [rbx + LFM3_ST_ATT_SCALE]
+    mov     [rsp + 16 + PC_ATT_SCALE], eax
+    mov     eax, [rsp + 164]
+    mov     [rsp + 16 + PC_ATT_IS_SWA], eax
+    mov     eax, [rsp + 172]            ; qkvg_dim
+    mov     [rsp + 16 + PC_BATT_Q_STRIDE], eax
+    mov     [rsp + 16 + PC_BATT_GATE_STRIDE], eax
+    mov     [rsp + 16 + PC_BATT_OUT_STRIDE], ecx ; q_dim
+
+    mov     edx, [rbp + CTX_N_HEADS]
+    mov     ecx, [rsp + 112]
+    mov     edi, LPIPE_GQA_ATTN_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 4) O-proj Q4 GEMM batch: batch_att_out -> batch_xb (K=q_dim, N=dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_OP_D]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_ATT_OUT]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_Q_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], eax
+    mov     edx, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_QDIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+.b_post_op_norm:
+    ; Sandwich Post-Op RMSNorm + Residual batch: batch_x += rmsnorm(batch_xb)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_RMS_SRC_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_RMS_DST_OFF], eax
+    mov     eax, [r14 + LDESC_W_POST_OP_NORM]
+    mov     [rsp + 16 + PC_RMS_W_WORD_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_RMS_DIM], eax
+    mov     [rsp + 16 + PC_BRMS_SRC_STRIDE], eax
+    mov     [rsp + 16 + PC_BRMS_DST_STRIDE], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_RMS_EPS], eax
+    mov     dword [rsp + 16 + PC_RMS_ADD_RESIDUAL], 1
+
+    mov     edi, LPIPE_RMSNORM_BATCH
+    lea     rsi, [rsp + 16]
+    mov     edx, [rsp + 112]
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; === FFN Batch ===
+    ; 1) FFN RMSNorm batch: batch_x -> batch_xb
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_RMS_SRC_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_RMS_DST_OFF], eax
+    mov     eax, [r14 + LDESC_W_FFN_NORM]
+    mov     [rsp + 16 + PC_RMS_W_WORD_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_RMS_DIM], eax
+    mov     [rsp + 16 + PC_BRMS_SRC_STRIDE], eax
+    mov     [rsp + 16 + PC_BRMS_DST_STRIDE], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_RMS_EPS], eax
+    mov     dword [rsp + 16 + PC_RMS_ADD_RESIDUAL], 0
+
+    mov     edi, LPIPE_RMSNORM_BATCH
+    lea     rsi, [rsp + 16]
+    mov     edx, [rsp + 112]
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 2) Gate+Up Q4 GEMM batch: batch_xb -> batch_gate_up (K=dim, N=2*hidden_dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_FFN_GATE_UP]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_GATE_UP]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], eax
+    mov     edx, [rbp + CTX_HIDDEN_DIM]
+    add     edx, edx                    ; 2 * hidden_dim
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 3) lfm3_swiglu_batch: dispatch(hidden_dim/64, count, 1)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_GATE_UP]
+    mov     [rsp + 16 + PC_SWI_GATE_OFF], eax
+    mov     edx, [rbp + CTX_HIDDEN_DIM]
+    add     eax, edx
+    mov     [rsp + 16 + PC_SWI_UP_OFF], eax
+    mov     [rsp + 16 + PC_SWI_HIDDEN_DIM], edx
+    lea     eax, [rdx + rdx]
+    mov     [rsp + 16 + PC_BSWI_STRIDE], eax
+
+    shr     edx, 6                      ; hidden_dim / 64
+    mov     ecx, [rsp + 112]
+    mov     edi, LPIPE_SWIGLU_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 4) Down Q4 GEMM batch: batch_gate_up -> batch_xb (K=hidden_dim, N=dim, x_stride=2*hidden_dim)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [r14 + LDESC_W_FFN_DOWN]
+    mov     [rsp + 16 + PC_GEMV_W_WORD_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_GATE_UP]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_HIDDEN_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    add     eax, eax
+    mov     [rsp + 16 + PC_BGEMM_X_STRIDE], eax
+    mov     edx, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     [rsp + 16 + PC_BGEMM_OUT_STRIDE], edx
+    mov     eax, [rbx + LFM3_ST_Q4_HID_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+    mov     eax, [rsp + 112]
+    mov     [rsp + 16 + PC_BGEMM_B], eax
+
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 176]
+    mov     edi, LPIPE_Q4_GEMM_BATCH
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe_2d
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; 5) Sandwich Post-FFN RMSNorm + Residual batch: batch_x += rmsnorm(batch_xb)
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_XB]
+    mov     [rsp + 16 + PC_RMS_SRC_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_RMS_DST_OFF], eax
+    mov     eax, [r14 + LDESC_W_POST_FFN_NORM]
+    mov     [rsp + 16 + PC_RMS_W_WORD_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_RMS_DIM], eax
+    mov     [rsp + 16 + PC_BRMS_SRC_STRIDE], eax
+    mov     [rsp + 16 + PC_BRMS_DST_STRIDE], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_RMS_EPS], eax
+    mov     dword [rsp + 16 + PC_RMS_ADD_RESIDUAL], 1
+
+    mov     edi, LPIPE_RMSNORM_BATCH
+    lea     rsi, [rsp + 16]
+    mov     edx, [rsp + 112]
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    inc     qword [rsp + 144]
+    jmp     .b_layer_lp
+
+.b_layers_done:
+    cmp     qword [rsp + 128], 0
+    je      .b_submit
+
+    ; --- 6. Final RMSNorm on last token: batch_x + (count-1)*dim -> xb ---
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rsp + 112]
+    dec     eax
+    imul    eax, [rbp + CTX_DIM]
+    add     eax, [rbx + LFM3_ST_OFF_BATCH_X]
+    mov     [rsp + 16 + PC_RMS_SRC_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_XB]
+    mov     [rsp + 16 + PC_RMS_DST_OFF], eax
+    mov     eax, [rbx + LFM3_ST_FINAL_NORM_W]
+    mov     [rsp + 16 + PC_RMS_W_WORD_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_RMS_DIM], eax
+    mov     eax, [rbp + CTX_RMS_EPS]
+    mov     [rsp + 16 + PC_RMS_EPS], eax
+    mov     dword [rsp + 16 + PC_RMS_ADD_RESIDUAL], 0
+
+    mov     edi, LPIPE_RMSNORM
+    lea     rsi, [rsp + 16]
+    mov     edx, 1
+    call    vk_dispatch_pipe
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    call    vk_emit_barrier
+
+    ; --- 7. Tied LM-head GEMV: xb -> logits ---
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     dword [rsp + 16 + PC_GEMV_W_WORD_OFF], 0
+    mov     eax, [rbx + LFM3_ST_OFF_XB]
+    mov     [rsp + 16 + PC_GEMV_X_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_LOGITS]
+    mov     [rsp + 16 + PC_GEMV_Y_OFF], eax
+    mov     eax, [rbp + CTX_DIM]
+    mov     [rsp + 16 + PC_GEMV_K], eax
+    mov     edx, [rbp + CTX_VOCAB_SIZE]
+    mov     [rsp + 16 + PC_GEMV_N], edx
+    mov     eax, [rbx + LFM3_ST_Q4_DIM_STRIDE_W]
+    mov     [rsp + 16 + PC_GEMV_ROW_STRIDE_W], eax
+    mov     dword [rsp + 16 + PC_GEMV_ADD_RESIDUAL], 0
+
+    add     edx, 3
+    shr     edx, 2
+    mov     edi, LPIPE_Q4_GEMV
+    lea     rsi, [rsp + 16]
+    call    vk_dispatch_pipe
+
+    cmp     qword [rsp + 136], 0
+    je      .b_do_argmax
+
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_TRANSFER_READ_BIT
+    call    vk_emit_barrier
+
+    mov     eax, [rbx + LFM3_ST_OFF_LOGITS]
+    shl     rax, 2
+    mov     [rsp + 80 + VK_BUF_COPY_SRC_OFF], rax
+    mov     qword [rsp + 80 + VK_BUF_COPY_DST_OFF], 0
+    mov     rax, [rbp + CTX_VOCAB_SIZE]
+    shl     rax, 2
+    mov     [rsp + 80 + VK_BUF_COPY_COPY_SIZE], rax
+
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_ARENA_BUF]
+    mov     rdx, [rbx + LFM3_ST_READBACK_BUF]
+    mov     ecx, 1
+    lea     r8,  [rsp + 80]
+    call    vkCmdCopyBuffer wrt ..plt
+    jmp     .b_submit
+
+.b_do_argmax:
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_READ_BIT
+    call    vk_emit_barrier
+
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_LOGITS]
+    mov     [rsp + 16 + PC_ARG_LOGITS_OFF], eax
+    mov     eax, [rbp + CTX_VOCAB_SIZE]
+    mov     [rsp + 16 + PC_ARG_VOCAB_SIZE], eax
+
+    mov     edi, LPIPE_ARGMAX
+    lea     rsi, [rsp + 16]
+    mov     edx, 1
+    call    vk_dispatch_pipe
+
+.b_submit:
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .b_err
+
+    cmp     qword [rsp + 128], 0
+    je      .b_ret_zero
+    cmp     qword [rsp + 136], 0
+    je      .b_ret_argmax
+
+    mov     rdi, [rbp + CTX_BUF_LOGITS]
+    mov     rsi, [rbx + LFM3_ST_READBACK_MAP]
+    mov     rcx, [rbp + CTX_VOCAB_SIZE]
+    shl     rcx, 2
+    rep     movsb
+.b_ret_zero:
+    xor     eax, eax
+    jmp     .b_ret
+
+.b_ret_argmax:
+    mov     rax, [rbx + LFM3_ST_READBACK_MAP]
+    mov     eax, [rax]
+    jmp     .b_ret
+
+.b_err:
+    mov     eax, 0xFFFFFFFF
+
+.b_ret:
+    add     rsp, 200
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ; void lfm3_vk_free(void)
 ; ============================================================================
 lfm3_vk_free:
@@ -2619,6 +3462,29 @@ lfm3_vk_free:
     call    vkDestroyBuffer wrt ..plt
 .free_kv_mem:
     mov     rsi, [rbx + LFM3_ST_KV_MEM]
+    test    rsi, rsi
+    jz      .free_tok_stage
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkFreeMemory wrt ..plt
+
+.free_tok_stage:
+    cmp     qword [rbx + LFM3_ST_TOK_STAGE_MAP], 0
+    je      .free_ts_buf
+    mov     rsi, [rbx + LFM3_ST_TOK_STAGE_MEM]
+    test    rsi, rsi
+    jz      .free_ts_buf
+    mov     rdi, r12
+    call    vkUnmapMemory wrt ..plt
+.free_ts_buf:
+    mov     rsi, [rbx + LFM3_ST_TOK_STAGE_BUF]
+    test    rsi, rsi
+    jz      .free_ts_mem
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkDestroyBuffer wrt ..plt
+.free_ts_mem:
+    mov     rsi, [rbx + LFM3_ST_TOK_STAGE_MEM]
     test    rsi, rsi
     jz      .free_readback
     mov     rdi, r12
@@ -2776,18 +3642,60 @@ spv_gqa_reduce:
     incbin "lfm3_gqa_reduce.spv"
 spv_gqa_reduce_end:
 
+align 4
+spv_q4_gemm_batch:
+    incbin "lfm3_q4_gemm_batch.spv"
+spv_q4_gemm_batch_end:
+
+align 4
+spv_rmsnorm_batch:
+    incbin "lfm3_rmsnorm_batch.spv"
+spv_rmsnorm_batch_end:
+
+align 4
+spv_short_conv_batch:
+    incbin "lfm3_short_conv_batch.spv"
+spv_short_conv_batch_end:
+
+align 4
+spv_gqa_attn_batch:
+    incbin "lfm3_gqa_attn_batch_q8.spv"
+spv_gqa_attn_batch_end:
+
+align 4
+spv_embed_q4_batch:
+    incbin "lfm3_embed_q4_batch.spv"
+spv_embed_q4_batch_end:
+
+align 4
+spv_swiglu_batch:
+    incbin "lfm3_swiglu_batch.spv"
+spv_swiglu_batch_end:
+
+align 4
+spv_qk_norm_rope_batch:
+    incbin "lfm3_qk_norm_rope_kvq8_batch.spv"
+spv_qk_norm_rope_batch_end:
+
 align 8
 lfm3_spv_table:
-    dq spv_embed_q4          - lfm3_spv_table, spv_embed_q4_end          - spv_embed_q4
-    dq spv_rmsnorm           - lfm3_spv_table, spv_rmsnorm_end           - spv_rmsnorm
-    dq spv_q4_gemv           - lfm3_spv_table, spv_q4_gemv_end           - spv_q4_gemv
-    dq spv_short_conv        - lfm3_spv_table, spv_short_conv_end        - spv_short_conv
-    dq spv_qk_norm_rope_kvq8 - lfm3_spv_table, spv_qk_norm_rope_kvq8_end - spv_qk_norm_rope_kvq8
-    dq spv_gqa_attn_q8       - lfm3_spv_table, spv_gqa_attn_q8_end       - spv_gqa_attn_q8
-    dq spv_swiglu            - lfm3_spv_table, spv_swiglu_end            - spv_swiglu
-    dq spv_argmax            - lfm3_spv_table, spv_argmax_end            - spv_argmax
-    dq spv_gqa_splitk        - lfm3_spv_table, spv_gqa_splitk_end        - spv_gqa_splitk
-    dq spv_gqa_reduce        - lfm3_spv_table, spv_gqa_reduce_end        - spv_gqa_reduce
+    dq spv_embed_q4           - lfm3_spv_table, spv_embed_q4_end           - spv_embed_q4
+    dq spv_rmsnorm            - lfm3_spv_table, spv_rmsnorm_end            - spv_rmsnorm
+    dq spv_q4_gemv            - lfm3_spv_table, spv_q4_gemv_end            - spv_q4_gemv
+    dq spv_short_conv         - lfm3_spv_table, spv_short_conv_end         - spv_short_conv
+    dq spv_qk_norm_rope_kvq8  - lfm3_spv_table, spv_qk_norm_rope_kvq8_end  - spv_qk_norm_rope_kvq8
+    dq spv_gqa_attn_q8        - lfm3_spv_table, spv_gqa_attn_q8_end        - spv_gqa_attn_q8
+    dq spv_swiglu             - lfm3_spv_table, spv_swiglu_end             - spv_swiglu
+    dq spv_argmax             - lfm3_spv_table, spv_argmax_end             - spv_argmax
+    dq spv_gqa_splitk         - lfm3_spv_table, spv_gqa_splitk_end         - spv_gqa_splitk
+    dq spv_gqa_reduce         - lfm3_spv_table, spv_gqa_reduce_end         - spv_gqa_reduce
+    dq spv_q4_gemm_batch      - lfm3_spv_table, spv_q4_gemm_batch_end      - spv_q4_gemm_batch
+    dq spv_rmsnorm_batch      - lfm3_spv_table, spv_rmsnorm_batch_end      - spv_rmsnorm_batch
+    dq spv_short_conv_batch   - lfm3_spv_table, spv_short_conv_batch_end   - spv_short_conv_batch
+    dq spv_gqa_attn_batch     - lfm3_spv_table, spv_gqa_attn_batch_end     - spv_gqa_attn_batch
+    dq spv_embed_q4_batch     - lfm3_spv_table, spv_embed_q4_batch_end     - spv_embed_q4_batch
+    dq spv_swiglu_batch       - lfm3_spv_table, spv_swiglu_batch_end       - spv_swiglu_batch
+    dq spv_qk_norm_rope_batch - lfm3_spv_table, spv_qk_norm_rope_batch_end - spv_qk_norm_rope_batch
 
 section .bss
 alignb 64
