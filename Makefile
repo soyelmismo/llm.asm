@@ -303,7 +303,7 @@ P7_DIR           := 07-lfm3-vulkan
 LFM3_BUILD       := $(BUILD)/lfm3
 LFM3_SHADER_SRC  := $(P7_DIR)/shaders
 LFM3_SHADER_OUT  := $(LFM3_BUILD)/shaders
-LFM3_SHADERS     := lfm3_embed_q4 lfm3_rmsnorm lfm3_q4_gemv lfm3_short_conv lfm3_qk_norm_rope_kvq8 lfm3_gqa_attn_q8 lfm3_swiglu lfm3_argmax
+LFM3_SHADERS     := lfm3_embed_q4 lfm3_rmsnorm lfm3_q4_gemv lfm3_short_conv lfm3_qk_norm_rope_kvq8 lfm3_gqa_attn_q8 lfm3_swiglu lfm3_argmax lfm3_gqa_attn_splitk lfm3_gqa_reduce lfm3_q4_gemm_batch lfm3_rmsnorm_batch lfm3_short_conv_batch lfm3_gqa_attn_batch_q8 lfm3_embed_q4_batch lfm3_swiglu_batch lfm3_qk_norm_rope_kvq8_batch
 LFM3_SPVS        := $(patsubst %,$(LFM3_SHADER_OUT)/%.spv,$(LFM3_SHADERS))
 LFM3_TARGET      := $(BUILD)/asm-lfm3-vk
 LFM3_AFLAGS      := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P7_DIR)/ -I$(LFM3_SHADER_OUT)/

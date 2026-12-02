@@ -749,13 +749,18 @@ vk_emit_barrier:
 ;                                 uint32 group_x [edx])
 ; ============================================================================
 vk_dispatch_pipe:
+    mov     ecx, 1
+vk_dispatch_pipe_2d:
     push    rbx
     push    r12
-    push    r13                         ; 3 pushes(24) + ret(8) = 32 (16B aligned)
+    push    r13
+    push    r14
+    sub     rsp, 8                      ; 4 pushes(32) + 8 + ret(8) = 48 (16B aligned)
 
     lea     rbx, [rel g_lfm3]
     mov     r12, rsi
-    mov     r13d, edx
+    mov     r13d, edx                   ; group_x
+    mov     r14d, ecx                   ; group_y
 
     mov     eax, edi
     mov     rdx, [rbx + LFM3_ST_PIPELINES + rax*8]
@@ -773,10 +778,12 @@ vk_dispatch_pipe:
 
     mov     rdi, [rbx + LFM3_ST_CMD_BUF]
     mov     esi, r13d
-    mov     edx, 1
+    mov     edx, r14d
     mov     ecx, 1
     call    vkCmdDispatch wrt ..plt
 
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -980,20 +987,32 @@ lfm3_vk_init:
     mov     rdx, rsp
     call    vkGetPhysicalDeviceQueueFamilyProperties wrt ..plt
 
+    ; Prefer dedicated Async Compute MEC ring (COMPUTE && !GRAPHICS); fallback to first COMPUTE
     mov     r8d, [rsp + 768]
     xor     ecx, ecx
+    mov     edx, -1                     ; fallback compute queue family
     mov     rax, rsp
 .qf_lp:
     cmp     ecx, r8d
-    jae     .err_qf
-    test    dword [rax + VK_QFP_QUEUE_FLAGS], VK_QUEUE_COMPUTE_BIT
-    jz      .qf_next
+    jae     .qf_done_scan
     cmp     dword [rax + VK_QFP_QUEUE_COUNT], 0
-    ja      .qf_found
+    je      .qf_next
+    mov     r9d, [rax + VK_QFP_QUEUE_FLAGS]
+    test    r9d, VK_QUEUE_COMPUTE_BIT
+    jz      .qf_next
+    test    r9d, VK_QUEUE_GRAPHICS_BIT
+    jz      .qf_found                   ; dedicated async compute MEC queue!
+    cmp     edx, -1
+    jne     .qf_next
+    mov     edx, ecx                    ; record fallback compute+graphics queue
 .qf_next:
     add     rax, VK_QFP_SIZE
     inc     ecx
     jmp     .qf_lp
+.qf_done_scan:
+    cmp     edx, -1
+    je      .err_qf
+    mov     ecx, edx
 .qf_found:
     mov     [rbx + LFM3_ST_QF_IDX], ecx
 
@@ -1002,9 +1021,20 @@ lfm3_vk_init:
     lea     rsi, [rbx + LFM3_ST_MEM_PROPS]
     call    vkGetPhysicalDeviceMemoryProperties wrt ..plt
 
-    ; --- 6. Logical device & queue ---
-    ZERO_MEM rsp, 128
+    ; --- 6. Logical device & queue (VK_KHR_global_priority: REALTIME -> HIGH -> default) ---
+    ; [rsp + 0..39]    = VkDeviceQueueCreateInfo (40B)
+    ; [rsp + 48..119]  = VkDeviceCreateInfo (72B)
+    ; [rsp + 120..143] = VkDeviceQueueGlobalPriorityCreateInfoKHR (24B)
+    ; [rsp + 144..151] = const char *ext_names[1]
+    ZERO_MEM rsp, 160
+    mov     dword [rsp + 120 + VK_DEV_Q_PRIO_CI_STYPE], VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR
+    mov     dword [rsp + 120 + VK_DEV_Q_PRIO_CI_PRIORITY], VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR
+    lea     rax, [rel lfm3_ext_global_priority]
+    mov     [rsp + 144], rax
+
     mov     dword [rsp + VK_DEV_QUEUE_CI_STYPE], VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+    lea     rax, [rsp + 120]
+    mov     [rsp + VK_DEV_QUEUE_CI_PNEXT], rax
     mov     eax, [rbx + LFM3_ST_QF_IDX]
     mov     [rsp + VK_DEV_QUEUE_CI_QF_IDX], eax
     mov     dword [rsp + VK_DEV_QUEUE_CI_COUNT], 1
@@ -1014,7 +1044,33 @@ lfm3_vk_init:
     mov     dword [rsp + 48 + VK_DEV_CI_STYPE], VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
     mov     dword [rsp + 48 + VK_DEV_CI_QCI_COUNT], 1
     mov     [rsp + 48 + VK_DEV_CI_P_QCI], rsp
+    mov     dword [rsp + 48 + VK_DEV_CI_EXT_COUNT], 1
+    lea     rax, [rsp + 144]
+    mov     [rsp + 48 + VK_DEV_CI_PP_EXT_NAMES], rax
 
+    ; Attempt 1: REALTIME (1024)
+    mov     rdi, [rbx + LFM3_ST_PHYS_DEV]
+    lea     rsi, [rsp + 48]
+    xor     edx, edx
+    lea     rcx, [rbx + LFM3_ST_DEVICE]
+    call    vkCreateDevice wrt ..plt
+    test    eax, eax
+    jz      .dev_ok
+
+    ; Attempt 2: HIGH (512)
+    mov     dword [rsp + 120 + VK_DEV_Q_PRIO_CI_PRIORITY], VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR
+    mov     rdi, [rbx + LFM3_ST_PHYS_DEV]
+    lea     rsi, [rsp + 48]
+    xor     edx, edx
+    lea     rcx, [rbx + LFM3_ST_DEVICE]
+    call    vkCreateDevice wrt ..plt
+    test    eax, eax
+    jz      .dev_ok
+
+    ; Attempt 3: universal fallback without VK_KHR_global_priority
+    mov     qword [rsp + VK_DEV_QUEUE_CI_PNEXT], 0
+    mov     dword [rsp + 48 + VK_DEV_CI_EXT_COUNT], 0
+    mov     qword [rsp + 48 + VK_DEV_CI_PP_EXT_NAMES], 0
     mov     rdi, [rbx + LFM3_ST_PHYS_DEV]
     lea     rsi, [rsp + 48]
     xor     edx, edx
@@ -1022,6 +1078,7 @@ lfm3_vk_init:
     call    vkCreateDevice wrt ..plt
     test    eax, eax
     jnz     .err_dev
+.dev_ok:
 
     mov     rdi, [rbx + LFM3_ST_DEVICE]
     mov     esi, [rbx + LFM3_ST_QF_IDX]
@@ -1187,6 +1244,13 @@ lfm3_vk_init:
     shl     rax, 2                      ; total conv_state bytes
     mov     [rbx + LFM3_ST_CONV_STATE_BYTES], rax
     add     r12, rax
+    ALIGN64 r12
+
+    ; split_scratch: n_heads * LFM3_GQA_MAX_SPLITS * 130 * 4 bytes (64B aligned)
+    mov     r14, r12                    ; split_scratch byte offset (64-bit)
+    mov     rax, [rbp + CTX_N_HEADS]
+    imul    rax, LFM3_GQA_MAX_SPLITS * 130 * 4
+    add     r12, rax
     ALIGN64 r12                         ; r12 = arena_size (64-bit)
 
     ; Validate arena_size > 0, (arena_size >> 2) <= 0xFFFFFFFF, <= maxStorageBufferRange
@@ -1201,6 +1265,9 @@ lfm3_vk_init:
     mov     rax, r13
     shr     rax, 2
     mov     [rbx + LFM3_ST_OFF_CONV_STATE], eax
+    mov     rax, r14
+    shr     rax, 2
+    mov     [rbx + LFM3_ST_OFF_SPLIT_SCRATCH], eax
     mov     [rbx + LFM3_ST_ARENA_SIZE], r12
 
     ; weights_size = file_size - off_embed = CTX_MMAP_BASE + CTX_MMAP_SIZE - CTX_EMB_PTR
@@ -2060,7 +2127,20 @@ lfm3_vk_forward:
     mov     ecx, VK_ACCESS_SHADER_RW_BITS
     call    vk_emit_barrier
 
-    ; 3) lfm3_gqa_attn_q8 (with fused sigmoid attn_gate)
+    ; 3) GQA Attention: single-pass if n_steps <= 128, else 2-stage FlashDecoding Split-K
+    mov     rax, [rsp + 120]            ; pos
+    inc     rax                         ; pos + 1
+    cmp     dword [rsp + 164], 0        ; is_swa != 0?
+    je      .gqa_steps_ok
+    mov     rcx, [rbx + LFM3_ST_SLIDING_WIN]
+    cmp     rax, rcx
+    jbe     .gqa_steps_ok
+    mov     rax, rcx                    ; clamp SWA n_steps = sliding_window (256)
+.gqa_steps_ok:
+    cmp     rax, 128
+    ja      .gqa_splitk
+
+    ; Fast path (n_steps <= 128): single-pass lfm3_gqa_attn_q8
     ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
     mov     eax, [rbx + LFM3_ST_OFF_Q]
     mov     [rsp + 16 + PC_ATT_Q_OFF], eax
@@ -2084,16 +2164,78 @@ lfm3_vk_forward:
     mov     [rsp + 16 + PC_ATT_SCALE], eax
     mov     eax, [rsp + 164]
     mov     [rsp + 16 + PC_ATT_IS_SWA], eax
-    mov     edx, [rbp + CTX_N_HEADS]    ; gx = n_heads
+    mov     edx, [rbp + CTX_N_HEADS]
 
     mov     edi, LPIPE_GQA_ATTN_Q8
     lea     rsi, [rsp + 16]
-    call    vk_dispatch_pipe            ; edx = n_heads
+    call    vk_dispatch_pipe
+    jmp     .gqa_done_barrier
+
+.gqa_splitk:
+    ; FlashDecoding 2-Stage Split-K: n_splits = 16 (<=1024) or 32 (>1024)
+    mov     r15d, 16
+    cmp     rax, 1024
+    jbe     .splits_ok
+    mov     r15d, LFM3_GQA_MAX_SPLITS   ; 32
+.splits_ok:
+    ; Stage 1: lfm3_gqa_attn_splitk (dispatch(n_kv_heads, n_splits, 1))
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_Q]
+    mov     [rsp + 16 + PC_SPLK_Q_OFF], eax
+    mov     eax, [rsp + 152]
+    mov     [rsp + 16 + PC_SPLK_K_CACHE_W_OFF], eax
+    mov     eax, [rsp + 156]
+    mov     [rsp + 16 + PC_SPLK_V_CACHE_W_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_SPLIT_SCRATCH]
+    mov     [rsp + 16 + PC_SPLK_SCRATCH_OFF], eax
+    mov     eax, [rbp + CTX_HEAD_DIM]
+    mov     [rsp + 16 + PC_SPLK_HEAD_DIM], eax
+    mov     eax, [rsp + 160]
+    mov     [rsp + 16 + PC_SPLK_CACHE_LEN], eax
+    mov     eax, [rsp + 120]
+    mov     [rsp + 16 + PC_SPLK_POS], eax
+    mov     eax, [rbx + LFM3_ST_GQA_RATIO]
+    mov     [rsp + 16 + PC_SPLK_GQA_RATIO], eax
+    mov     eax, [rbx + LFM3_ST_ATT_SCALE]
+    mov     [rsp + 16 + PC_SPLK_SCALE], eax
+    mov     eax, [rsp + 164]
+    mov     [rsp + 16 + PC_SPLK_IS_SWA], eax
+    mov     [rsp + 16 + PC_SPLK_N_SPLITS], r15d
+
+    mov     edi, LPIPE_GQA_SPLITK
+    lea     rsi, [rsp + 16]
+    mov     edx, [rbp + CTX_N_KV_HEADS] ; group_x = n_kv_heads
+    mov     ecx, r15d                   ; group_y = n_splits
+    call    vk_dispatch_pipe_2d
 
     mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
     mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
     mov     edx, VK_ACCESS_SHADER_WRITE_BIT
-    mov     ecx, VK_ACCESS_SHADER_RW_BITS
+    mov     ecx, VK_ACCESS_SHADER_READ_BIT
+    call    vk_emit_barrier
+
+    ; Stage 2: lfm3_gqa_reduce (dispatch(n_heads, 1, 1))
+    ZERO_MEM rsp + 16, LFM3_PUSH_CONST_SIZE
+    mov     eax, [rbx + LFM3_ST_OFF_SPLIT_SCRATCH]
+    mov     [rsp + 16 + PC_RED_SCRATCH_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_ATT_OUT]
+    mov     [rsp + 16 + PC_RED_OUT_OFF], eax
+    mov     eax, [rbx + LFM3_ST_OFF_ATTN_GATE]
+    mov     [rsp + 16 + PC_RED_GATE_OFF], eax
+    mov     [rsp + 16 + PC_RED_N_SPLITS], r15d
+    mov     eax, [rbp + CTX_HEAD_DIM]
+    mov     [rsp + 16 + PC_RED_HEAD_DIM], eax
+
+    mov     edi, LPIPE_GQA_REDUCE
+    lea     rsi, [rsp + 16]
+    mov     edx, [rbp + CTX_N_HEADS]
+    call    vk_dispatch_pipe
+
+.gqa_done_barrier:
+    mov     edi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     ecx, VK_ACCESS_SHADER_READ_BIT
     call    vk_emit_barrier
 
     ; 4) q4_gemv(w_op_d, att_out -> xb, K=q_dim, N=dim, add_res=0)
@@ -2581,7 +2723,8 @@ section .rodata
 align 16
 lfm3_d_sign:    dq 0x8000000000000000, 0
 lfm3_f_one:     dd 1.0
-lfm3_entry_main: db "main", 0
+lfm3_entry_main:          db "main", 0
+lfm3_ext_global_priority: db "VK_KHR_global_priority", 0
 
 align 4
 spv_embed_q4:
@@ -2623,6 +2766,16 @@ spv_argmax:
     incbin "lfm3_argmax.spv"
 spv_argmax_end:
 
+align 4
+spv_gqa_splitk:
+    incbin "lfm3_gqa_attn_splitk.spv"
+spv_gqa_splitk_end:
+
+align 4
+spv_gqa_reduce:
+    incbin "lfm3_gqa_reduce.spv"
+spv_gqa_reduce_end:
+
 align 8
 lfm3_spv_table:
     dq spv_embed_q4          - lfm3_spv_table, spv_embed_q4_end          - spv_embed_q4
@@ -2633,6 +2786,8 @@ lfm3_spv_table:
     dq spv_gqa_attn_q8       - lfm3_spv_table, spv_gqa_attn_q8_end       - spv_gqa_attn_q8
     dq spv_swiglu            - lfm3_spv_table, spv_swiglu_end            - spv_swiglu
     dq spv_argmax            - lfm3_spv_table, spv_argmax_end            - spv_argmax
+    dq spv_gqa_splitk        - lfm3_spv_table, spv_gqa_splitk_end        - spv_gqa_splitk
+    dq spv_gqa_reduce        - lfm3_spv_table, spv_gqa_reduce_end        - spv_gqa_reduce
 
 section .bss
 alignb 64

@@ -26,7 +26,6 @@ extern sys_clock_ns
 extern sys_exit_group
 extern str_len
 extern str_eq
-extern parse_u64
 extern parse_f32
 extern write_cstr
 extern write_u64
@@ -150,6 +149,38 @@ build_lfm3_prompt:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ============================================================================
+; Internal: uint64 parse_u64_strict(const char *s [rdi]) -> rax, CF=0 ok / CF=1 err
+; Requires >= 1 ASCII digit '0'..'9', rejects any non-digit char, checks u64 overflow.
+; ============================================================================
+parse_u64_strict:
+    xor     eax, eax
+    mov     r8, rdi
+    mov     r10d, 10
+    movzx   ecx, byte [r8]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .err
+.lp:
+    mul     r10                         ; rdx:rax = rax * 10
+    test    rdx, rdx
+    jnz     .err
+    add     rax, rcx
+    jc      .err
+    inc     r8
+    movzx   ecx, byte [r8]
+    test    ecx, ecx
+    jz      .ok
+    sub     ecx, '0'
+    cmp     ecx, 9
+    jbe     .lp
+.err:
+    stc
+    ret
+.ok:
+    clc
     ret
 
 ; ============================================================================
@@ -436,6 +467,7 @@ _start:
     mov     dword [rel opt_topp], 0x3F733333 ; 0.95f
     mov     qword [rel opt_rng], 42
     mov     qword [rel opt_prefill_bench], 0
+    mov     qword [rel opt_start_pos], 0
 
     ; --- 3. Parse argv[1..argc-1] ---
     mov     rbx, 1
@@ -479,7 +511,8 @@ _start:
     cmp     rbx, r12
     jae     .err_usage
     mov     rdi, [r13 + rbx*8]
-    call    parse_u64
+    call    parse_u64_strict
+    jc      .err_usage
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
@@ -493,7 +526,8 @@ _start:
     cmp     rbx, r12
     jae     .err_usage
     mov     rdi, [r13 + rbx*8]
-    call    parse_u64
+    call    parse_u64_strict
+    jc      .err_usage
     mov     [rel opt_ctx_len], rax
     jmp     .arg_next
 
@@ -579,7 +613,8 @@ _start:
     cmp     rbx, r12
     jae     .err_usage
     mov     rdi, [r13 + rbx*8]
-    call    parse_u64
+    call    parse_u64_strict
+    jc      .err_usage
     mov     [rel opt_rng], rax
     jmp     .arg_next
 
@@ -588,13 +623,29 @@ _start:
     lea     rsi, [rel flg_prefill_bench]
     call    str_eq
     test    eax, eax
+    jz      .chk_start_pos
+    inc     rbx
+    cmp     rbx, r12
+    jae     .err_usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64_strict
+    jc      .err_usage
+    mov     [rel opt_prefill_bench], rax
+    jmp     .arg_next
+
+.chk_start_pos:
+    mov     rdi, r14
+    lea     rsi, [rel flg_start_pos]
+    call    str_eq
+    test    eax, eax
     jz      .arg_next
     inc     rbx
     cmp     rbx, r12
     jae     .err_usage
     mov     rdi, [r13 + rbx*8]
-    call    parse_u64
-    mov     [rel opt_prefill_bench], rax
+    call    parse_u64_strict
+    jc      .err_usage
+    mov     [rel opt_start_pos], rax
 
 .arg_next:
     inc     rbx
@@ -664,10 +715,15 @@ _start:
 .do_prefill:
     test    r12, r12
     jz      .clean_exit
-    cmp     r12, [rbp + CTX_MAX_SEQ]
-    jbe     .pf_len_ok
-    mov     r12, [rbp + CTX_MAX_SEQ]
-.pf_len_ok:
+    ; Validate start_pos < max_seq and start_pos + prompt_len <= max_seq
+    mov     rbx, [rel opt_start_pos]
+    mov     rax, [rbp + CTX_MAX_SEQ]
+    cmp     rbx, rax
+    jae     .err_start_pos
+    sub     rax, rbx                    ; remaining = max_seq - start_pos
+    cmp     r12, rax
+    ja      .err_start_pos
+
     ; Determine if logits must be copied to CPU (dump_logits != 0 or temp > 0)
     xor     r15d, r15d                  ; copy_logits_to_cpu
     cmp     qword [rel opt_dump_logits], 0
@@ -683,16 +739,18 @@ _start:
     mov     [rel t_prefill_start], rax
 
     mov     r13, [rbp + CTX_BUF_PROMPT]
-    xor     rbx, rbx                    ; pos = 0
+    mov     qword [rel g_chat_i], 0     ; prompt index i = 0
     xor     r14d, r14d                  ; last_tok
 .pf_lp:
-    cmp     rbx, r12
+    mov     rax, [rel g_chat_i]
+    cmp     rax, r12
     jae     .pf_done
-    mov     edi, [r13 + rbx*4]          ; token_id
-    mov     rsi, rbx                    ; pos
+    mov     edi, [r13 + rax*4]          ; token_id
+    mov     rsi, rbx                    ; pos = start_pos + i
     xor     edx, edx                    ; compute_logits = 0
     xor     ecx, ecx                    ; copy_logits = 0
-    lea     rax, [rbx + 1]
+    inc     rax
+    mov     [rel g_chat_i], rax
     cmp     rax, r12
     jne     .pf_call
     mov     edx, 1                      ; final prompt token -> compute_logits = 1
@@ -796,16 +854,21 @@ _start:
 ; --prefill-bench <N>: benchmark N synthetic tokens directly on GPU
 ; ============================================================================
 .run_prefill_bench:
-    cmp     r12, [rbp + CTX_MAX_SEQ]
-    jbe     .bench_len_ok
-    mov     r12, [rbp + CTX_MAX_SEQ]
-.bench_len_ok:
+    mov     rbx, [rel opt_start_pos]
+    mov     rax, [rbp + CTX_MAX_SEQ]
+    cmp     rbx, rax
+    jae     .err_start_pos
+    sub     rax, rbx                    ; remaining = max_seq - start_pos
+    cmp     r12, rax
+    ja      .err_start_pos
+
     call    sys_clock_ns
     mov     [rel t_prefill_start], rax
 
-    xor     rbx, rbx
+    mov     qword [rel g_chat_i], 0
 .bench_lp:
-    cmp     rbx, r12
+    mov     r13, [rel g_chat_i]
+    cmp     r13, r12
     jae     .bench_done
     ; Synthetic token id: (pos % 1000) + 10
     mov     rax, rbx
@@ -813,11 +876,12 @@ _start:
     mov     ecx, 1000
     div     rcx
     lea     edi, [rdx + 10]
-    mov     rsi, rbx
+    mov     rsi, rbx                    ; pos = start_pos + i
     xor     edx, edx
     xor     ecx, ecx
-    lea     rax, [rbx + 1]
-    cmp     rax, r12
+    inc     r13
+    mov     [rel g_chat_i], r13
+    cmp     r13, r12
     jne     .bench_call
     mov     edx, 1                      ; compute logits on final token
 .bench_call:
@@ -1034,6 +1098,15 @@ _start:
     mov     edi, 1
     call    sys_exit_group
 
+.err_start_pos:
+    mov     edi, 2
+    lea     rsi, [rel s_err_start_pos]
+    call    write_cstr
+    call    lfm3_vk_free
+    call    lfm3_model_free
+    mov     edi, 1
+    call    sys_exit_group
+
 .err_vk_fwd:
     mov     edi, 2
     lea     rsi, [rel s_err_vk_fwd]
@@ -1070,6 +1143,7 @@ flg_temp:           db "--temp", 0
 flg_topp:           db "--topp", 0
 flg_seed:           db "--seed", 0
 flg_prefill_bench:  db "--prefill-bench", 0
+flg_start_pos:      db "--start-pos", 0
 
 s_def_prompt:   db "Hello!", 0
 s_user_nl:      db "user", 10, 0
@@ -1093,10 +1167,11 @@ s_err_cpu:      db "error: CPU lacks required AVX1/F16C/OSXSAVE support", 10, 0
 s_err_model:    db "error: failed to load .lfm3bin model", 10, 0
 s_err_vk_init:  db "error: Vulkan 1.3 engine initialization failed", 10, 0
 s_err_tokens:   db "error: invalid or out-of-range token ID in --tokens", 10, 0
+s_err_start_pos: db "error: --start-pos exceeds context window", 10, 0
 s_err_vk_fwd:   db "error: Vulkan forward pass failed", 10, 0
 s_usage:        db "usage: asm-lfm3 -m <model.lfm3bin> [-p <prompt>] [-n <max_tok>] [--ctx <len>]", 10
                 db "       [--chat] [--raw] [--tokens <csv>] [--dump-logits <path>]", 10
-                db "       [--temp <f>] [--topp <f>] [--seed <u>] [--prefill-bench <N>]", 10, 0
+                db "       [--temp <f>] [--topp <f>] [--seed <u>] [--prefill-bench <N>] [--start-pos <N>]", 10, 0
 
 ; ============================================================================
 ; Uninitialized CLI state & line buffer (.bss)
@@ -1111,6 +1186,7 @@ opt_tokens_csv:     resq 1
 opt_dump_logits:    resq 1
 opt_rng:            resq 1
 opt_prefill_bench:  resq 1
+opt_start_pos:      resq 1
 t_prefill_start:    resq 1
 t_prefill_ns:       resq 1
 t_decode_start:     resq 1
