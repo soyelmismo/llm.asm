@@ -16,6 +16,8 @@ extern lfm3_model_init
 extern lfm3_model_free
 extern lfm3_vk_init
 extern lfm3_vk_reset_state
+extern lfm3_vk_save_state
+extern lfm3_vk_load_state
 extern lfm3_vk_forward
 extern lfm3_vk_prefill_batch
 extern lfm3_vk_free
@@ -258,9 +260,10 @@ parse_tokens_csv:
 ; ============================================================================
 select_next_token:
     push    rbx                         ; 1 push(8) + ret(8) = 16 (16B aligned)
-    xorps   xmm0, xmm0
-    ucomiss xmm0, [rel opt_temp]
-    jae     .greedy
+    movss   xmm0, [rel opt_temp]
+    xorps   xmm1, xmm1
+    ucomiss xmm0, xmm1
+    jbe     .greedy                     ; catches NaN (CF=1,ZF=1) and temp <= 0.0f
 
     lea     rbx, [rel g_ctx]
     mov     rdi, [rbx + CTX_BUF_LOGITS]
@@ -356,6 +359,42 @@ read_stdin_line:
     mov     rax, r14
 .ret:
     pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; ============================================================================
+; Internal: int64 read_stdin_exact(void *buf [rdi], uint64 len [rsi])
+; Reads exactly len bytes from stdin (fd 0), retrying on EINTR (-4).
+; Returns 0 on success, -1 on EOF or read error.
+; ============================================================================
+read_stdin_exact:
+    push    r12
+    push    r13
+    mov     r12, rdi                    ; ptr
+    mov     r13, rsi                    ; remaining
+.lp:
+    test    r13, r13
+    jz      .ok
+    mov     eax, SYS_read
+    xor     edi, edi                    ; fd = 0
+    mov     rsi, r12
+    mov     rdx, r13
+    syscall
+    cmp     rax, -4                     ; EINTR
+    je      .lp
+    test    rax, rax
+    jle     .err
+    add     r12, rax
+    sub     r13, rax
+    jmp     .lp
+.ok:
+    xor     eax, eax
+    pop     r13
+    pop     r12
+    ret
+.err:
+    mov     rax, -1
     pop     r13
     pop     r12
     ret
@@ -461,6 +500,7 @@ _start:
     mov     qword [rel opt_max_tok], 128
     mov     qword [rel opt_ctx_len], LFM3_DEFAULT_CTX
     mov     dword [rel opt_chat], 0
+    mov     dword [rel opt_serve_stdio], 0
     mov     dword [rel opt_raw], 0
     mov     qword [rel opt_tokens_csv], 0
     mov     qword [rel opt_dump_logits], 0
@@ -537,8 +577,17 @@ _start:
     lea     rsi, [rel flg_chat]
     call    str_eq
     test    eax, eax
-    jz      .chk_raw
+    jz      .chk_serve_stdio
     mov     dword [rel opt_chat], 1
+    jmp     .arg_next
+
+.chk_serve_stdio:
+    mov     rdi, r14
+    lea     rsi, [rel flg_serve_stdio]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_raw
+    mov     dword [rel opt_serve_stdio], 1
     jmp     .arg_next
 
 .chk_raw:
@@ -674,6 +723,8 @@ _start:
     test    r12, r12
     jnz     .run_prefill_bench
 
+    cmp     dword [rel opt_serve_stdio], 0
+    jne     .run_serve_stdio
     cmp     dword [rel opt_chat], 0
     jne     .run_chat
 
@@ -1147,6 +1198,559 @@ _start:
     jmp     .chat_lp
 
 ; ============================================================================
+; --serve-stdio: binary framed stdin/stdout daemon protocol v2 with exact
+;                KV + SWA + Conv prefix caching (2 VRAM checkpoint slots).
+; Frame in (28 bytes):
+;   u32 magic (0x334D464C = "LFM3", 0 = exit)
+;   u32 n_segments (<= 65536)
+;   u32 max_tok
+;   u32 temp_bits (IEEE-754 f32, sanitized)
+;   u32 topp_bits (IEEE-754 f32, sanitized)
+;   u32 seed (0 = default)
+;   u32 ckpt_hint_segs (prefix segment boundary for slot 0, 0 = none)
+; Followed by n_segments x (u32 seg_type, u32 seg_val):
+;   seg_type=0: literal token ID (seg_val < vocab_size)
+;   seg_type=1: UTF-8 text chunk (seg_val <= 8192 bytes, followed by seg_val bytes)
+; Frame out:
+;   Ready banner on startup: u32 0x334D464C, u32 2
+;   Per request (12 bytes):
+;     u32 status (0=OK, 1=ERR_PROMPT), u32 n_prompt, u32 n_cached
+;     If status==0:
+;       repeated: u32 tok_id, u32 byte_len, byte[byte_len]
+;       end:      u32 0xFFFFFFFF, u32 finish_reason (0=stop, 1=length, 2=ctx_full)
+; ============================================================================
+.run_serve_stdio:
+    ; Initialize prefix-cache tracking state
+    mov     qword [rel g_cached_len], 0
+    mov     qword [rel g_ckpt0_len], 0
+    mov     qword [rel g_ckpt1_len], 0
+
+    ; Send ready banner (protocol v2)
+    mov     dword [rel g_serve_resp], 0x334D464C
+    mov     dword [rel g_serve_resp + 4], 2
+    mov     edi, 1
+    lea     rsi, [rel g_serve_resp]
+    mov     edx, 8
+    call    sys_write_all
+    test    rax, rax
+    js      .clean_exit
+
+.serve_lp:
+    lea     rdi, [rel g_serve_hdr]
+    mov     esi, 28
+    call    read_stdin_exact
+    test    rax, rax
+    js      .clean_exit
+
+    mov     eax, [rel g_serve_hdr]      ; magic
+    test    eax, eax
+    jz      .clean_exit
+    cmp     eax, 0x334D464C
+    jne     .clean_exit
+
+    mov     eax, [rel g_serve_hdr + 4]  ; n_segments
+    cmp     eax, 65536
+    ja      .clean_exit
+    mov     [rel g_serve_nseg], eax
+
+    mov     eax, [rel g_serve_hdr + 8]  ; max_tok
+    test    eax, eax
+    jnz     .serve_max_ok
+    mov     eax, 1
+.serve_max_ok:
+    mov     [rel opt_max_tok], rax
+
+    ; Sanitize temp_bits: negative, NaN, or Inf -> 0.0f
+    mov     eax, [rel g_serve_hdr + 12]
+    test    eax, 0x80000000
+    jnz     .serve_temp_zero
+    mov     ecx, eax
+    and     ecx, 0x7FFFFFFF
+    cmp     ecx, 0x7F800000
+    jb      .serve_temp_ok
+.serve_temp_zero:
+    xor     eax, eax
+.serve_temp_ok:
+    mov     [rel opt_temp], eax
+
+    ; Sanitize topp_bits: <= 0.0f, > 1.0f, NaN, or Inf -> 1.0f (0x3F800000)
+    mov     eax, [rel g_serve_hdr + 16]
+    test    eax, 0x80000000
+    jnz     .serve_topp_one
+    test    eax, eax
+    jz      .serve_topp_one
+    cmp     eax, 0x3F800000
+    jbe     .serve_topp_ok
+.serve_topp_one:
+    mov     eax, 0x3F800000
+.serve_topp_ok:
+    mov     [rel opt_topp], eax
+
+    mov     eax, [rel g_serve_hdr + 20] ; seed
+    test    eax, eax
+    jnz     .serve_seed_ok
+    mov     rax, 0x9E3779B97F4A7C15
+.serve_seed_ok:
+    mov     [rel opt_rng], rax
+
+    mov     eax, [rel g_serve_hdr + 24] ; ckpt_hint_segs
+    mov     [rel g_serve_hint_segs], eax
+    mov     qword [rel g_serve_hint_toks], 0
+
+    ; Effective max prompt tokens = min(LFM3_MAX_PROMPT_TOKS, CTX_MAX_SEQ)
+    mov     rax, [rbp + CTX_MAX_SEQ]
+    cmp     rax, LFM3_MAX_PROMPT_TOKS
+    jbe     .serve_lim_ok
+    mov     rax, LFM3_MAX_PROMPT_TOKS
+.serve_lim_ok:
+    mov     [rel g_serve_lim], rax
+
+    xor     r12, r12                    ; n_prompt = 0
+    xor     r13d, r13d                  ; seg_idx = 0
+    xor     r14d, r14d                  ; bad_req = 0
+
+.serve_seg_lp:
+    cmp     r13d, [rel g_serve_nseg]
+    jae     .serve_seg_done
+
+    lea     rdi, [rel g_serve_seg]
+    mov     esi, 8
+    call    read_stdin_exact
+    test    rax, rax
+    js      .clean_exit
+
+    mov     eax, [rel g_serve_seg]      ; seg_type
+    mov     ebx, [rel g_serve_seg + 4]  ; seg_val
+
+    test    eax, eax
+    jz      .serve_seg_tok
+    cmp     eax, 1
+    je      .serve_seg_txt
+    jmp     .clean_exit
+
+.serve_seg_tok:
+    cmp     rbx, [rbp + CTX_VOCAB_SIZE]
+    jae     .serve_seg_bad
+    cmp     r12, [rel g_serve_lim]
+    jae     .serve_seg_bad
+    test    r14d, r14d
+    jnz     .serve_seg_next
+    mov     rax, [rbp + CTX_BUF_PROMPT]
+    mov     [rax + r12*4], ebx
+    inc     r12
+    jmp     .serve_seg_next
+
+.serve_seg_txt:
+    cmp     rbx, 8192
+    ja      .clean_exit
+    test    rbx, rbx
+    jz      .serve_seg_next
+    lea     rdi, [rel g_seg_buf]
+    mov     rsi, rbx
+    call    read_stdin_exact
+    test    rax, rax
+    js      .clean_exit
+    test    r14d, r14d
+    jnz     .serve_seg_next
+    ; Encode into g_seg_toks[8192] first so tok_encode_bpe never silently truncates
+    lea     rdi, [rel g_seg_buf]
+    mov     rsi, rbx
+    lea     rdx, [rel g_seg_toks]
+    mov     ecx, 8192
+    call    tok_encode_bpe
+    mov     rcx, [rel g_serve_lim]
+    sub     rcx, r12
+    cmp     rax, rcx
+    ja      .serve_seg_bad
+    ; Copy rax dwords from g_seg_toks to CTX_BUF_PROMPT + r12*4
+    test    rax, rax
+    jz      .serve_seg_next
+    lea     rsi, [rel g_seg_toks]
+    mov     rdi, [rbp + CTX_BUF_PROMPT]
+    lea     rdi, [rdi + r12*4]
+    mov     rcx, rax
+    rep     movsd
+    add     r12, rax
+    jmp     .serve_seg_next
+
+.serve_seg_bad:
+    mov     r14d, 1
+.serve_seg_next:
+    inc     r13d
+    ; Record exact token count at ckpt_hint_segs boundary
+    cmp     r13d, [rel g_serve_hint_segs]
+    jne     .serve_seg_lp
+    test    r14d, r14d
+    jnz     .serve_seg_lp
+    mov     [rel g_serve_hint_toks], r12
+    jmp     .serve_seg_lp
+
+.serve_seg_done:
+    test    r14d, r14d
+    jnz     .serve_prompt_err
+    test    r12, r12
+    jz      .serve_prompt_err
+    cmp     r12, [rbp + CTX_MAX_SEQ]
+    jae     .serve_prompt_err
+
+    ; --- Compute longest common prefix (lcp) with g_cached_toks[0..g_cached_len) ---
+    ; Cap lcp to n_prompt - 1 so at least 1 token always runs with compute_logits=1
+    mov     r8, r12
+    dec     r8                          ; max_lcp = n_prompt - 1
+    mov     rcx, [rel g_cached_len]
+    cmp     rcx, r8
+    jbe     .lcp_cap_ok
+    mov     rcx, r8
+.lcp_cap_ok:
+    mov     rsi, [rbp + CTX_BUF_PROMPT]
+    lea     rdi, [rel g_cached_toks]
+    xor     rax, rax                    ; lcp = 0
+.lcp_lp:
+    cmp     rax, rcx
+    jae     .lcp_done
+    mov     edx, [rsi + rax*4]
+    cmp     edx, [rdi + rax*4]
+    jne     .lcp_done
+    inc     rax
+    jmp     .lcp_lp
+.lcp_done:
+    ; Select highest valid prefix state <= lcp:
+    ;   best_mode: 0=reset, 1=load slot 0, 2=load slot 1, 3=live (no copy)
+    xor     rbx, rbx                    ; best_pos = 0
+    xor     r13d, r13d                  ; best_mode = 0
+
+    mov     rcx, [rel g_ckpt0_len]
+    test    rcx, rcx
+    jz      .chk_ckpt1
+    cmp     rcx, rax
+    ja      .chk_ckpt1
+    mov     rbx, rcx
+    mov     r13d, 1
+
+.chk_ckpt1:
+    mov     rcx, [rel g_ckpt1_len]
+    test    rcx, rcx
+    jz      .chk_live
+    cmp     rcx, rax
+    ja      .chk_live
+    cmp     rcx, rbx
+    jbe     .chk_live
+    mov     rbx, rcx
+    mov     r13d, 2
+
+.chk_live:
+    mov     rcx, [rel g_cached_len]
+    test    rcx, rcx
+    jz      .apply_cache
+    cmp     rcx, rax
+    ja      .apply_cache
+    cmp     rcx, rbx
+    jbe     .apply_cache
+    mov     rbx, rcx
+    mov     r13d, 3
+
+.apply_cache:
+    cmp     r13d, 3
+    je      .cache_ready
+    cmp     r13d, 2
+    je      .do_load_1
+    cmp     r13d, 1
+    je      .do_load_0
+
+    ; Mode 0: full reset
+    call    lfm3_vk_reset_state
+    test    rax, rax
+    jnz     .err_vk_fwd
+    mov     qword [rel g_ckpt0_len], 0
+    mov     qword [rel g_ckpt1_len], 0
+    mov     qword [rel g_cached_len], 0
+    xor     rbx, rbx
+    jmp     .cache_ready
+
+.do_load_0:
+    xor     edi, edi
+    call    lfm3_vk_load_state
+    test    rax, rax
+    jnz     .err_vk_fwd
+    jmp     .cache_ready
+
+.do_load_1:
+    mov     edi, 1
+    call    lfm3_vk_load_state
+    test    rax, rax
+    jnz     .err_vk_fwd
+
+.cache_ready:
+    ; Invalidate any checkpoint strictly beyond start_pos (rbx)
+    cmp     [rel g_ckpt0_len], rbx
+    jbe     .inv_ck1
+    mov     qword [rel g_ckpt0_len], 0
+.inv_ck1:
+    cmp     [rel g_ckpt1_len], rbx
+    jbe     .copy_cached_toks
+    mov     qword [rel g_ckpt1_len], 0
+
+.copy_cached_toks:
+    ; Mirror new prompt tokens [rbx..r12) into g_cached_toks[rbx..r12)
+    mov     rcx, r12
+    sub     rcx, rbx
+    mov     rsi, [rbp + CTX_BUF_PROMPT]
+    lea     rsi, [rsi + rbx*4]
+    lea     rdi, [rel g_cached_toks]
+    lea     rdi, [rdi + rbx*4]
+    rep     movsd
+    mov     [rel g_cached_len], rbx
+
+    ; Send OK response header (12 bytes): [status=0, n_prompt, n_cached=rbx]
+    mov     dword [rel g_serve_resp], 0
+    mov     [rel g_serve_resp + 4], r12d
+    mov     [rel g_serve_resp + 8], ebx
+    mov     edi, 1
+    lea     rsi, [rel g_serve_resp]
+    mov     edx, 12
+    call    sys_write_all
+    test    rax, rax
+    js      .clean_exit
+
+    ; Determine CPU sampling flag (r15d = 1 iff opt_temp > 0.0f)
+    xor     r15d, r15d
+    movss   xmm0, [rel opt_temp]
+    xorps   xmm1, xmm1
+    ucomiss xmm0, xmm1
+    jbe     .serve_pf_plan
+    mov     r15d, 1
+
+.serve_pf_plan:
+    ; Check if we should save Slot 0 at g_serve_hint_toks during prefill
+    mov     rax, [rel g_serve_hint_toks]
+    cmp     rax, rbx
+    jbe     .serve_pf_no_hint
+    cmp     rax, r12
+    jae     .serve_pf_no_hint
+    mov     [rel g_serve_pf_stop], rax
+    jmp     .serve_pf_init
+.serve_pf_no_hint:
+    mov     qword [rel g_serve_pf_stop], 0
+
+.serve_pf_init:
+    mov     r13, [rbp + CTX_BUF_PROMPT]
+    mov     [rel g_chat_i], rbx         ; start from cached position rbx
+    xor     r14d, r14d                  ; last_tok
+
+.serve_pf_lp:
+    mov     rax, [rel g_chat_i]
+    cmp     rax, r12
+    jae     .serve_gen_init
+
+    ; Determine target end for this chunk: stop cleanly at g_serve_pf_stop if active
+    mov     r10, r12
+    mov     r11, [rel g_serve_pf_stop]
+    test    r11, r11
+    jz      .serve_pf_end_ok
+    cmp     rax, r11
+    jae     .serve_pf_end_ok
+    mov     r10, r11
+.serve_pf_end_ok:
+    mov     r8, r10
+    sub     r8, rax
+    cmp     r8, LFM3_BATCH_MAX
+    jbe     .serve_pf_chunk_ok
+    mov     r8d, LFM3_BATCH_MAX
+.serve_pf_chunk_ok:
+    xor     ecx, ecx
+    xor     r9d, r9d
+    lea     rdx, [rax + r8]
+    cmp     rdx, r12
+    jne     .serve_pf_do
+    mov     ecx, 1
+    mov     r9d, r15d
+.serve_pf_do:
+    mov     [rel g_chat_i], rdx
+    cmp     r8, 1
+    je      .serve_pf_single
+    lea     rdi, [r13 + rax*4]
+    mov     rsi, r8
+    mov     rdx, rbx
+    mov     r8d, r9d
+    push    rsi
+    sub     rsp, 8
+    call    lfm3_vk_prefill_batch
+    add     rsp, 8
+    pop     rsi
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    mov     r14d, eax
+    add     rbx, rsi
+    jmp     .serve_pf_chk_save
+.serve_pf_single:
+    mov     edi, [r13 + rax*4]
+    mov     rsi, rbx
+    mov     edx, ecx
+    mov     ecx, r9d
+    call    lfm3_vk_forward
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    mov     r14d, eax
+    inc     rbx
+
+.serve_pf_chk_save:
+    ; If we just reached g_serve_pf_stop, snapshot Slot 0!
+    mov     rax, [rel g_serve_pf_stop]
+    test    rax, rax
+    jz      .serve_pf_lp
+    cmp     rbx, rax
+    jne     .serve_pf_lp
+    xor     edi, edi
+    call    lfm3_vk_save_state
+    test    rax, rax
+    jnz     .err_vk_fwd
+    mov     [rel g_ckpt0_len], rbx
+    mov     qword [rel g_serve_pf_stop], 0
+    jmp     .serve_pf_lp
+
+.serve_gen_init:
+    mov     [rel g_cached_len], rbx
+    ; Save Slot 1 at end-of-prompt (survives assistant re-formatting on next agent turn)
+    cmp     rbx, LFM3_MAX_PROMPT_TOKS
+    ja      .serve_gen_sel
+    cmp     rbx, [rel g_ckpt0_len]
+    jbe     .serve_gen_sel
+    mov     edi, 1
+    call    lfm3_vk_save_state
+    test    rax, rax
+    jnz     .err_vk_fwd
+    mov     [rel g_ckpt1_len], rbx
+.serve_gen_sel:
+    mov     edi, r14d
+    mov     esi, r15d
+    call    select_next_token
+    mov     r14d, eax
+    xor     r13, r13                    ; gen_count = 0
+
+.serve_gen_lp:
+    cmp     r13, [rel opt_max_tok]
+    jae     .serve_end_len
+    cmp     rbx, [rbp + CTX_MAX_SEQ]
+    jae     .serve_end_ctx
+    cmp     r14d, [rbp + CTX_EOS_1]
+    je      .serve_end_stop
+    cmp     r14d, [rbp + CTX_EOS_2]
+    je      .serve_end_stop
+    cmp     r14d, LFM3_TOK_IM_END
+    je      .serve_end_stop
+
+    ; Lookup token bytes in vocab table
+    xor     r8, r8
+    xor     r9, r9
+    mov     eax, r14d
+    cmp     rax, [rbp + CTX_VOCAB_SIZE]
+    jae     .serve_tok_hdr
+    mov     rcx, [rbp + CTX_TOK_OFFS_PTR]
+    mov     edx, [rcx + rax*4]
+    mov     r8d, [rcx + rax*4 + 4]
+    sub     r8, rdx
+    mov     r9, [rbp + CTX_TOK_BYTES_PTR]
+    add     r9, rdx
+
+.serve_tok_hdr:
+    mov     [rel g_serve_resp], r14d
+    mov     [rel g_serve_resp + 4], r8d
+    push    r8
+    push    r9
+    mov     edi, 1
+    lea     rsi, [rel g_serve_resp]
+    mov     edx, 8
+    call    sys_write_all
+    pop     r9
+    pop     r8
+    test    rax, rax
+    js      .clean_exit
+    test    r8, r8
+    jz      .serve_tok_next
+    mov     edi, 1
+    mov     rsi, r9
+    mov     rdx, r8
+    call    sys_write_all
+    test    rax, rax
+    js      .clean_exit
+
+.serve_tok_next:
+    ; Record generated token in g_cached_toks[rbx] before forwarding
+    cmp     rbx, LFM3_MAX_PROMPT_TOKS
+    jae     .serve_tok_fwd
+    lea     rax, [rel g_cached_toks]
+    mov     [rax + rbx*4], r14d
+.serve_tok_fwd:
+    inc     r13
+    mov     edi, r14d
+    mov     rsi, rbx
+    mov     edx, 1
+    mov     ecx, r15d
+    call    lfm3_vk_forward
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    mov     edi, eax
+    mov     esi, r15d
+    call    select_next_token
+    mov     r14d, eax
+    inc     rbx
+    jmp     .serve_gen_lp
+
+.serve_end_stop:
+    ; Feed <|im_end|> so cached KV+SWA+Conv matches exact assistant turn end
+    cmp     rbx, [rbp + CTX_MAX_SEQ]
+    jae     .serve_stop_save
+    cmp     rbx, LFM3_MAX_PROMPT_TOKS
+    jae     .serve_stop_save
+    lea     rax, [rel g_cached_toks]
+    mov     dword [rax + rbx*4], LFM3_TOK_IM_END
+    mov     edi, LFM3_TOK_IM_END
+    mov     rsi, rbx
+    xor     edx, edx
+    xor     ecx, ecx
+    call    lfm3_vk_forward
+    cmp     eax, 0xFFFFFFFF
+    je      .err_vk_fwd
+    inc     rbx
+.serve_stop_save:
+    xor     r12d, r12d                  ; finish_reason = 0 (stop)
+    jmp     .serve_save_turn
+
+.serve_end_len:
+    mov     r12d, 1                     ; finish_reason = 1 (length)
+    jmp     .serve_save_turn
+
+.serve_end_ctx:
+    mov     r12d, 2                     ; finish_reason = 2 (ctx_full)
+
+.serve_save_turn:
+    ; Live GPU state is already at rbx (mode 3 hit if next turn continues verbatim)
+    mov     [rel g_cached_len], rbx
+
+.serve_send_end:
+    mov     dword [rel g_serve_resp], 0xFFFFFFFF
+    mov     [rel g_serve_resp + 4], r12d
+    mov     edi, 1
+    lea     rsi, [rel g_serve_resp]
+    mov     edx, 8
+    call    sys_write_all
+    test    rax, rax
+    js      .clean_exit
+    jmp     .serve_lp
+
+.serve_prompt_err:
+    mov     dword [rel g_serve_resp], 1
+    mov     [rel g_serve_resp + 4], r12d
+    mov     dword [rel g_serve_resp + 8], 0
+    mov     edi, 1
+    lea     rsi, [rel g_serve_resp]
+    mov     edx, 12
+    call    sys_write_all
+    test    rax, rax
+    js      .clean_exit
+    jmp     .serve_lp
+
+; ============================================================================
 ; Error handlers & clean exit
 ; ============================================================================
 .err_cpu:
@@ -1225,6 +1829,7 @@ flg_p:              db "-p", 0
 flg_n:              db "-n", 0
 flg_ctx:            db "--ctx", 0
 flg_chat:           db "--chat", 0
+flg_serve_stdio:    db "--serve-stdio", 0
 flg_raw:            db "--raw", 0
 flg_tokens:         db "--tokens", 0
 flg_dump_logits:    db "--dump-logits", 0
@@ -1282,6 +1887,19 @@ t_decode_start:     resq 1
 t_decode_ns:        resq 1
 g_chat_i:           resq 1
 opt_chat:           resd 1
+opt_serve_stdio:    resd 1
+g_serve_nseg:       resd 1
+g_serve_hint_segs:  resd 1
+alignb 8
+g_serve_lim:        resq 1
+g_serve_hint_toks:  resq 1
+g_serve_pf_stop:    resq 1
+g_cached_len:       resq 1
+g_ckpt0_len:        resq 1
+g_ckpt1_len:        resq 1
+g_serve_hdr:        resd 7
+g_serve_seg:        resd 2
+g_serve_resp:       resd 3
 opt_raw:            resd 1
 opt_temp:           resd 1
 opt_topp:           resd 1
@@ -1289,3 +1907,9 @@ alignb 16
 g_line_buf:         resb 4096
 alignb 16
 g_bench_toks:       resd LFM3_BATCH_MAX
+alignb 16
+g_seg_buf:          resb 8192
+alignb 16
+g_seg_toks:         resd 8192
+alignb 16
+g_cached_toks:      resd LFM3_MAX_PROMPT_TOKS

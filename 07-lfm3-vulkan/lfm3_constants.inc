@@ -113,7 +113,7 @@
 %define VK_BUF_USAGE_WEIGHTS                        0x00000022  ; STORAGE | TRANSFER_DST
 %define VK_BUF_USAGE_ARENA                          0x00000023  ; STORAGE | TRANSFER_DST | TRANSFER_SRC
 %define VK_BUF_USAGE_READBACK                       0x00000022  ; STORAGE | TRANSFER_DST
-%define VK_BUF_USAGE_KV                             0x00000022  ; STORAGE | TRANSFER_DST
+%define VK_BUF_USAGE_KV                             0x00000023  ; STORAGE | TRANSFER_DST | TRANSFER_SRC
 %define VK_BUF_USAGE_STAGING                        0x00000001  ; TRANSFER_SRC
 
 %define VK_SHARING_MODE_EXCLUSIVE                   0
@@ -513,4 +513,10 @@ LFM3_BATCH_MAX                      equ 64
 
 ; Cached VkPhysicalDeviceMemoryProperties (520B at offset 568 -> 568..1087)
 %define LFM3_ST_MEM_PROPS                   568
-%define LFM3_ST_TOTAL_SIZE                  1088
+; Prefix-cache recurrent state checkpoint offsets (2 slots: 0=sys_prefix, 1=last_turn)
+%define LFM3_ST_OFF_CONV_CKPT0              1088        ; uint32 float offset in arena_buf
+%define LFM3_ST_OFF_CONV_CKPT1              1092        ; uint32 float offset in arena_buf
+%define LFM3_ST_SWA_CKPT0_W                 1096        ; uint32 word offset in kv_buf
+%define LFM3_ST_SWA_CKPT1_W                 1100        ; uint32 word offset in kv_buf
+%define LFM3_ST_SWA_KV_BYTES                1104        ; uint64 total swa_kv bytes
+%define LFM3_ST_TOTAL_SIZE                  1112

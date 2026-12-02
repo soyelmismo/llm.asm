@@ -85,6 +85,8 @@ global lfm3_model_init
 global lfm3_model_free
 global lfm3_vk_init
 global lfm3_vk_reset_state
+global lfm3_vk_save_state
+global lfm3_vk_load_state
 global lfm3_vk_forward
 global lfm3_vk_prefill_batch
 global lfm3_vk_free
@@ -885,6 +887,108 @@ lfm3_vk_reset_state:
     ret
 
 ; ============================================================================
+; int64 lfm3_vk_save_state(uint32 slot [edi])  (slot in {0, 1})
+; int64 lfm3_vk_load_state(uint32 slot [edi])  (slot in {0, 1})
+; Copies live conv_state (arena_buf) + live swa_kv (kv_buf) to/from checkpoint
+; slot in a single Vulkan command buffer (~0.05 ms on Polaris 10).
+; ============================================================================
+lfm3_vk_save_state:
+    xor     esi, esi                    ; dir = 0 (save: live -> ckpt)
+    jmp     lfm3_vk_copy_state_common
+
+lfm3_vk_load_state:
+    mov     esi, 1                      ; dir = 1 (load: ckpt -> live)
+
+lfm3_vk_copy_state_common:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 80                     ; 3 pushes(24) + 80 + ret(8) = 112 (16B aligned)
+    lea     rbx, [rel g_lfm3]
+    mov     r12d, edi                   ; slot (0 or 1)
+    mov     r13d, esi                   ; dir (0=save, 1=load)
+    cmp     r12d, 1
+    ja      .err
+
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .err
+
+    ; 1. Copy conv_state in arena_buf if conv_state_bytes > 0
+    mov     rcx, [rbx + LFM3_ST_CONV_STATE_BYTES]
+    test    rcx, rcx
+    jz      .copy_swa
+    mov     eax, [rbx + LFM3_ST_OFF_CONV_STATE]
+    shl     rax, 2                      ; live conv byte offset
+    mov     edx, [rbx + LFM3_ST_OFF_CONV_CKPT0]
+    test    r12d, r12d
+    jz      .conv_slot_ok
+    mov     edx, [rbx + LFM3_ST_OFF_CONV_CKPT1]
+.conv_slot_ok:
+    shl     rdx, 2                      ; ckpt conv byte offset
+    test    r13d, r13d
+    jz      .conv_dir_ok
+    xchg    rax, rdx                    ; load: src=ckpt, dst=live
+.conv_dir_ok:
+    mov     [rsp + 48 + VK_BUF_COPY_SRC_OFF], rax
+    mov     [rsp + 48 + VK_BUF_COPY_DST_OFF], rdx
+    mov     [rsp + 48 + VK_BUF_COPY_COPY_SIZE], rcx
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_ARENA_BUF]
+    mov     rdx, rsi
+    mov     ecx, 1
+    lea     r8, [rsp + 48]
+    call    vkCmdCopyBuffer wrt ..plt
+
+.copy_swa:
+    ; 2. Copy swa_kv in kv_buf if swa_kv_bytes > 0
+    mov     rcx, [rbx + LFM3_ST_SWA_KV_BYTES]
+    test    rcx, rcx
+    jz      .do_submit
+    mov     eax, [rbx + LFM3_ST_SWA_KV_BASE_W]
+    shl     rax, 2                      ; live swa byte offset
+    mov     edx, [rbx + LFM3_ST_SWA_CKPT0_W]
+    test    r12d, r12d
+    jz      .swa_slot_ok
+    mov     edx, [rbx + LFM3_ST_SWA_CKPT1_W]
+.swa_slot_ok:
+    shl     rdx, 2                      ; ckpt swa byte offset
+    test    r13d, r13d
+    jz      .swa_dir_ok
+    xchg    rax, rdx                    ; load: src=ckpt, dst=live
+.swa_dir_ok:
+    mov     [rsp + 48 + VK_BUF_COPY_SRC_OFF], rax
+    mov     [rsp + 48 + VK_BUF_COPY_DST_OFF], rdx
+    mov     [rsp + 48 + VK_BUF_COPY_COPY_SIZE], rcx
+    mov     rdi, [rbx + LFM3_ST_CMD_BUF]
+    mov     rsi, [rbx + LFM3_ST_KV_BUF]
+    mov     rdx, rsi
+    mov     ecx, 1
+    lea     r8, [rsp + 48]
+    call    vkCmdCopyBuffer wrt ..plt
+
+.do_submit:
+    call    vk_submit_and_wait
+    test    rax, rax
+    jnz     .err
+    xor     eax, eax
+    jmp     .ret
+.err:
+    mov     rax, -1
+.ret:
+    add     rsp, 80
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ============================================================================
 ; int64 lfm3_vk_init(void)
 ; Initializes Vulkan 1.3 device, 4 SSBOs (weights, arena, readback, kv_buf),
 ; validates maxStorageBufferRange + 64-bit overflows, uploads weights & RoPE
@@ -1242,8 +1346,22 @@ lfm3_vk_init:
     ja      .err_bufs
     mov     [rbx + LFM3_ST_CONV_SLOT_FLOATS], eax
     imul    rax, [rbx + LFM3_ST_N_CONV_LAYERS]
+    cmp     rax, rdx                    ; guard against 64-bit wraparound across 3 slots
+    ja      .err_bufs
     shl     rax, 2                      ; total conv_state bytes
     mov     [rbx + LFM3_ST_CONV_STATE_BYTES], rax
+    add     r12, rax
+    ALIGN64 r12
+
+    ; Prefix-cache conv_state checkpoint slots 0 and 1 in arena_buf
+    mov     rcx, r12
+    shr     rcx, 2
+    mov     [rbx + LFM3_ST_OFF_CONV_CKPT0], ecx
+    add     r12, rax
+    ALIGN64 r12
+    mov     rcx, r12
+    shr     rcx, 2
+    mov     [rbx + LFM3_ST_OFF_CONV_CKPT1], ecx
     add     r12, rax
     ALIGN64 r12
 
@@ -1365,12 +1483,27 @@ lfm3_vk_init:
     ja      .err_bufs
 
     mov     r8, rcx
-    imul    r8, [rbx + LFM3_ST_N_SWA_LAYERS]
-    add     r8, r15                     ; total_kv_words
-    cmp     r8, rdx
+    imul    r8, [rbx + LFM3_ST_N_SWA_LAYERS] ; swa_total_words
+    mov     r9, r8
+    shl     r9, 2
+    mov     [rbx + LFM3_ST_SWA_KV_BYTES], r9
+
+    mov     r9, r15
+    add     r9, r8                      ; end of live SWA = ckpt0_w
+    cmp     r9, rdx
+    ja      .err_bufs
+    mov     [rbx + LFM3_ST_SWA_CKPT0_W], r9d
+
+    add     r9, r8                      ; end of ckpt0 = ckpt1_w
+    cmp     r9, rdx
+    ja      .err_bufs
+    mov     [rbx + LFM3_ST_SWA_CKPT1_W], r9d
+
+    add     r9, r8                      ; total_kv_words (live + 2 SWA ckpt slots)
+    cmp     r9, rdx
     ja      .err_bufs
 
-    mov     rax, r8
+    mov     rax, r9
     shl     rax, 2                      ; total_kv_bytes
     cmp     rax, 64
     jae     .kv_sz_min_ok
