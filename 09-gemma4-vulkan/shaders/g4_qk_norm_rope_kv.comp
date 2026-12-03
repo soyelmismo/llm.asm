@@ -1,9 +1,18 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
+// Gemma 4 QK-norm + unweighted V-norm + NeoX RoPE + Q8_0 KV write
+// Specialized by -DHEAD_DIM=256 (SWA) or -DHEAD_DIM=512 (FULL):
+//   - Vectorized vec4 loads for q_norm, k_norm, inv_freq (all 16B-aligned in .g4bin)
+//   - 0 B LDS, 0 barrier() across Q, K, and V!
+//   - SWA ring wrap uses (pos % cap_pos) to support SWA_CAP = 520 (win_len = 512, B <= 8)
+#ifndef HEAD_DIM
+#define HEAD_DIM 256
+#endif
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4 w4[]; };
 layout(set = 0, binding = 1) buffer Arena { float a[]; };
 layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
 layout(set = 0, binding = 3) buffer KVCache { uint kv[]; };
@@ -11,9 +20,9 @@ layout(set = 0, binding = 3) buffer KVCache { uint kv[]; };
 layout(push_constant) uniform PC {
     uint qkv_off;      // [B, qkv_stride] in arena_buf
     uint qkv_stride;   // q_dim (+ 2*kv_dim if !is_shared)
-    uint q_norm_off;   // word offset in weights_buf
-    uint k_norm_off;   // word offset in weights_buf
-    uint inv_freq_off; // word offset in weights_buf (head_dim/2 F32)
+    uint q_norm_off;   // word offset in weights_buf (16B-aligned)
+    uint k_norm_off;   // word offset in weights_buf (16B-aligned)
+    uint inv_freq_off; // word offset in weights_buf (16B-aligned, head_dim/2 F32)
     uint pos_ids_off;  // float offset of pos_ids[B] in arena_buf
     uint seq_ids_off;  // float offset of seq_ids[B] in arena_buf
     uint kv_layer_off; // word offset of this layer's KV region in kv_buf
@@ -21,81 +30,108 @@ layout(push_constant) uniform PC {
     uint head_dim;     // 256 (SWA) or 512 (FULL)
     uint n_heads;      // 8
     uint n_kv_heads;   // 2
-    uint cap_pos;      // 512 (SWA ring) or max_seq_per_slot (FULL)
+    uint cap_pos;      // 520 (SWA ring) or max_seq_per_slot (FULL)
     uint is_swa;       // 1=SWA ring, 0=FULL linear
     uint is_shared;    // 1=skip K/V
     float eps;         // 1e-6
 };
 
-shared vec4 s_vec4[128];
+void quantize_write_q8(vec4 v4, uint dst_base, uint sc_base, uint wi, uint lane) {
+    vec4 av = abs(v4);
+    float mx = max(max(av.x, av.y), max(av.z, av.w));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+
+    float mx_pair = subgroupShuffleXor(mx, 8u);
+    if ((lane & 15u) == 0u) {
+        kv[sc_base + (wi >> 4u)] = packHalf2x16(vec2(mx, mx_pair));
+    }
+
+    float inv_mx = (mx > 0.0) ? (1.0 / mx) : 0.0;
+    kv[dst_base + wi] = packSnorm4x8(v4 * inv_mx);
+}
 
 void main() {
-    // Workgroup X: 0..n_heads-1 (Q heads), n_heads..n_heads+n_kv_heads-1 (K), +n_kv_heads (V)
-    // Workgroup Y: batch index b (0..B-1)
+    const uint HD = uint(HEAD_DIM);
+    const uint HD4 = HD >> 2u;
+    const uint VEC_WORDS = HD4 + (HD >> 6u); // 68 (SWA) or 136 (FULL)
+
     uint wg = gl_WorkGroupID.x;
     uint b = gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x; // 0..63
-    uint hd = head_dim;
-    uint hd4 = hd >> 2;       // 64 (SWA) or 128 (FULL)
-    uint half_hd4 = hd >> 3;  // 32 (SWA) or 64 (FULL)
+
     uint pos = floatBitsToUint(a[pos_ids_off + b]);
     uint seq = floatBitsToUint(a[seq_ids_off + b]);
     float pos_f = float(pos);
 
-    uint q_dim = n_heads * hd;
-    uint kv_dim = n_kv_heads * hd;
+    uint q_dim = n_heads * HD;
+    uint kv_dim = n_kv_heads * HD;
     uint base_b = qkv_off + b * qkv_stride;
+    uint inv4 = inv_freq_off >> 2u;
 
     if (wg < n_heads) {
-        // --- Q head: RMSNorm * q_norm + NeoX RoPE (vectorized vec4) ---
-        uint q4_off = (base_b + wg * hd) >> 2;
-        float ss = 0.0;
-        for (uint i4 = lane; i4 < hd4; i4 += 64u) {
-            vec4 v4 = a4[q4_off + i4];
-            s_vec4[i4] = v4;
-            ss += dot(v4, v4);
-        }
-        float total = subgroupAdd(ss);
-        float inv_rms = inversesqrt(total / float(hd) + eps);
-        for (uint i4 = lane; i4 < hd4; i4 += 64u) {
-            uint i = i4 << 2;
-            vec4 wn = vec4(
-                uintBitsToFloat(w[q_norm_off + i]),
-                uintBitsToFloat(w[q_norm_off + i + 1u]),
-                uintBitsToFloat(w[q_norm_off + i + 2u]),
-                uintBitsToFloat(w[q_norm_off + i + 3u])
+        // --- Q head: RMSNorm * q_norm + NeoX RoPE (0 LDS, 0 barrier) ---
+        uint q4_off = (base_b + wg * HD) >> 2u;
+        uint qn4 = q_norm_off >> 2u;
+
+#if HEAD_DIM == 512
+        vec4 v0 = a4[q4_off + lane];
+        vec4 v1 = a4[q4_off + lane + 64u];
+        float ss = dot(v0, v0) + dot(v1, v1);
+        float inv_rms = inversesqrt(subgroupAdd(ss) * (1.0 / 512.0) + eps);
+        vec4 x0 = v0 * inv_rms * w4[qn4 + lane];
+        vec4 x1 = v1 * inv_rms * w4[qn4 + lane + 64u];
+        vec4 freq = w4[inv4 + lane];
+        if (freq.x == 0.0 && freq.y == 0.0 && freq.z == 0.0 && freq.w == 0.0) {
+            a4[q4_off + lane]       = x0;
+            a4[q4_off + lane + 64u] = x1;
+        } else {
+            vec4 ang = pos_f * freq;
+            vec4 c = vec4(
+                (freq.x != 0.0) ? cos(ang.x) : 1.0,
+                (freq.y != 0.0) ? cos(ang.y) : 1.0,
+                (freq.z != 0.0) ? cos(ang.z) : 1.0,
+                (freq.w != 0.0) ? cos(ang.w) : 1.0
             );
-            s_vec4[i4] = s_vec4[i4] * inv_rms * wn;
+            vec4 s = vec4(
+                (freq.x != 0.0) ? sin(ang.x) : 0.0,
+                (freq.y != 0.0) ? sin(ang.y) : 0.0,
+                (freq.z != 0.0) ? sin(ang.z) : 0.0,
+                (freq.w != 0.0) ? sin(ang.w) : 0.0
+            );
+            a4[q4_off + lane]       = x0 * c - x1 * s;
+            a4[q4_off + lane + 64u] = x1 * c + x0 * s;
         }
-        barrier();
-        for (uint i4 = lane; i4 < half_hd4; i4 += 64u) {
-            uint i = i4 << 2;
-            vec4 x0 = s_vec4[i4];
-            vec4 x1 = s_vec4[i4 + half_hd4];
-            float f0 = uintBitsToFloat(w[inv_freq_off + i]);
-            float f1 = uintBitsToFloat(w[inv_freq_off + i + 1u]);
-            float f2 = uintBitsToFloat(w[inv_freq_off + i + 2u]);
-            float f3 = uintBitsToFloat(w[inv_freq_off + i + 3u]);
-            if (f0 == 0.0 && f1 == 0.0 && f2 == 0.0 && f3 == 0.0) {
-                a4[q4_off + i4]            = x0;
-                a4[q4_off + i4 + half_hd4] = x1;
+#else
+        vec4 v0 = a4[q4_off + lane];
+        float inv_rms = inversesqrt(subgroupAdd(dot(v0, v0)) * (1.0 / 256.0) + eps);
+        vec4 x = v0 * inv_rms * w4[qn4 + lane];
+        vec4 xp = subgroupShuffleXor(x, 32u);
+        if (lane < 32u) {
+            vec4 freq = w4[inv4 + lane];
+            if (freq.x == 0.0 && freq.y == 0.0 && freq.z == 0.0 && freq.w == 0.0) {
+                a4[q4_off + lane]       = x;
+                a4[q4_off + lane + 32u] = xp;
             } else {
+                vec4 ang = pos_f * freq;
                 vec4 c = vec4(
-                    (f0 != 0.0) ? cos(pos_f * f0) : 1.0,
-                    (f1 != 0.0) ? cos(pos_f * f1) : 1.0,
-                    (f2 != 0.0) ? cos(pos_f * f2) : 1.0,
-                    (f3 != 0.0) ? cos(pos_f * f3) : 1.0
+                    (freq.x != 0.0) ? cos(ang.x) : 1.0,
+                    (freq.y != 0.0) ? cos(ang.y) : 1.0,
+                    (freq.z != 0.0) ? cos(ang.z) : 1.0,
+                    (freq.w != 0.0) ? cos(ang.w) : 1.0
                 );
                 vec4 s = vec4(
-                    (f0 != 0.0) ? sin(pos_f * f0) : 0.0,
-                    (f1 != 0.0) ? sin(pos_f * f1) : 0.0,
-                    (f2 != 0.0) ? sin(pos_f * f2) : 0.0,
-                    (f3 != 0.0) ? sin(pos_f * f3) : 0.0
+                    (freq.x != 0.0) ? sin(ang.x) : 0.0,
+                    (freq.y != 0.0) ? sin(ang.y) : 0.0,
+                    (freq.z != 0.0) ? sin(ang.z) : 0.0,
+                    (freq.w != 0.0) ? sin(ang.w) : 0.0
                 );
-                a4[q4_off + i4]            = x0 * c - x1 * s;
-                a4[q4_off + i4 + half_hd4] = x1 * c + x0 * s;
+                a4[q4_off + lane]       = x  * c - xp * s;
+                a4[q4_off + lane + 32u] = xp * c + x  * s;
             }
         }
+#endif
         return;
     }
 
@@ -106,88 +142,77 @@ void main() {
     bool is_v = (kvh >= n_kv_heads);
     if (is_v) kvh -= n_kv_heads;
 
-    uint src4_off = (base_b + q_dim + (is_v ? kv_dim : 0u) + kvh * hd) >> 2;
-    float ss = 0.0;
-    for (uint i4 = lane; i4 < hd4; i4 += 64u) {
-        vec4 v4 = a4[src4_off + i4];
-        s_vec4[i4] = v4;
-        ss += dot(v4, v4);
-    }
-    float total = subgroupAdd(ss);
-    float inv_rms = inversesqrt(total / float(hd) + eps);
-
-    if (!is_v) {
-        for (uint i4 = lane; i4 < hd4; i4 += 64u) {
-            uint i = i4 << 2;
-            vec4 wn = vec4(
-                uintBitsToFloat(w[k_norm_off + i]),
-                uintBitsToFloat(w[k_norm_off + i + 1u]),
-                uintBitsToFloat(w[k_norm_off + i + 2u]),
-                uintBitsToFloat(w[k_norm_off + i + 3u])
-            );
-            s_vec4[i4] = s_vec4[i4] * inv_rms * wn;
-        }
-        barrier();
-        for (uint i4 = lane; i4 < half_hd4; i4 += 64u) {
-            uint i = i4 << 2;
-            float f0 = uintBitsToFloat(w[inv_freq_off + i]);
-            float f1 = uintBitsToFloat(w[inv_freq_off + i + 1u]);
-            float f2 = uintBitsToFloat(w[inv_freq_off + i + 2u]);
-            float f3 = uintBitsToFloat(w[inv_freq_off + i + 3u]);
-            if (f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0) {
-                vec4 x0 = s_vec4[i4];
-                vec4 x1 = s_vec4[i4 + half_hd4];
-                vec4 c = vec4(
-                    (f0 != 0.0) ? cos(pos_f * f0) : 1.0,
-                    (f1 != 0.0) ? cos(pos_f * f1) : 1.0,
-                    (f2 != 0.0) ? cos(pos_f * f2) : 1.0,
-                    (f3 != 0.0) ? cos(pos_f * f3) : 1.0
-                );
-                vec4 s = vec4(
-                    (f0 != 0.0) ? sin(pos_f * f0) : 0.0,
-                    (f1 != 0.0) ? sin(pos_f * f1) : 0.0,
-                    (f2 != 0.0) ? sin(pos_f * f2) : 0.0,
-                    (f3 != 0.0) ? sin(pos_f * f3) : 0.0
-                );
-                s_vec4[i4]            = x0 * c - x1 * s;
-                s_vec4[i4 + half_hd4] = x1 * c + x0 * s;
-            }
-        }
-        barrier();
-    } else {
-        // Gemma 4 V-norm: unweighted RMSNorm (weight = 1.0)
-        for (uint i4 = lane; i4 < hd4; i4 += 64u) {
-            s_vec4[i4] = s_vec4[i4] * inv_rms;
-        }
-    }
-
-    // Quantize s_vec4[0..hd4-1] to Q8_0 (blocks of 32 floats = 8 vec4s per block):
-    //   hd=256 (8 blks):  64 data words + 4 scale words = 68 words
-    //   hd=512 (16 blks): 128 data words + 8 scale words = 136 words
-    // Scale stores raw block max abs `mx` directly in FP16 (no /127.0) for 127x better FP16 dynamic range.
-    uint n_blks = hd >> 5;
-    uint vec_words = hd4 + (n_blks >> 1);
-    uint slot_pos = (is_swa != 0u) ? (pos & (cap_pos - 1u)) : pos;
-    uint half_seq_w = seq_stride_w >> 1; // K half, V half
+    uint src4_off = (base_b + q_dim + (is_v ? kv_dim : 0u) + kvh * HD) >> 2u;
+    uint slot_pos = (is_swa != 0u) ? (pos % cap_pos) : pos;
+    uint half_seq_w = seq_stride_w >> 1u;
     uint dst_base = kv_layer_off + seq * seq_stride_w + (is_v ? half_seq_w : 0u)
-                  + (kvh * cap_pos + slot_pos) * vec_words;
-    uint sc_base = dst_base + hd4;
+                  + (kvh * cap_pos + slot_pos) * VEC_WORDS;
+    uint sc_base = dst_base + HD4;
 
-    // Parallel 64-lane subgroup reduction: 8 lanes per 32-float block (3x subgroupShuffleXor)
-    for (uint wi = lane; wi < hd4; wi += 64u) {
-        vec4 v4 = s_vec4[wi];
-        vec4 av = abs(v4);
-        float mx = max(max(av.x, av.y), max(av.z, av.w));
-        mx = max(mx, subgroupShuffleXor(mx, 4u));
-        mx = max(mx, subgroupShuffleXor(mx, 2u));
-        mx = max(mx, subgroupShuffleXor(mx, 1u));
-
-        float mx_pair = subgroupShuffleXor(mx, 8u);
-        if ((lane & 15u) == 0u) {
-            kv[sc_base + (wi >> 4)] = packHalf2x16(vec2(mx, mx_pair));
+#if HEAD_DIM == 512
+    vec4 v0 = a4[src4_off + lane];
+    vec4 v1 = a4[src4_off + lane + 64u];
+    float ss = dot(v0, v0) + dot(v1, v1);
+    float inv_rms = inversesqrt(subgroupAdd(ss) * (1.0 / 512.0) + eps);
+    vec4 x0, x1;
+    if (!is_v) {
+        uint kn4 = k_norm_off >> 2u;
+        x0 = v0 * inv_rms * w4[kn4 + lane];
+        x1 = v1 * inv_rms * w4[kn4 + lane + 64u];
+        vec4 freq = w4[inv4 + lane];
+        if (freq.x != 0.0 || freq.y != 0.0 || freq.z != 0.0 || freq.w != 0.0) {
+            vec4 ang = pos_f * freq;
+            vec4 c = vec4(
+                (freq.x != 0.0) ? cos(ang.x) : 1.0,
+                (freq.y != 0.0) ? cos(ang.y) : 1.0,
+                (freq.z != 0.0) ? cos(ang.z) : 1.0,
+                (freq.w != 0.0) ? cos(ang.w) : 1.0
+            );
+            vec4 s = vec4(
+                (freq.x != 0.0) ? sin(ang.x) : 0.0,
+                (freq.y != 0.0) ? sin(ang.y) : 0.0,
+                (freq.z != 0.0) ? sin(ang.z) : 0.0,
+                (freq.w != 0.0) ? sin(ang.w) : 0.0
+            );
+            vec4 r0 = x0 * c - x1 * s;
+            vec4 r1 = x1 * c + x0 * s;
+            x0 = r0;
+            x1 = r1;
         }
-
-        float inv_mx = (mx > 0.0) ? (1.0 / mx) : 0.0;
-        kv[dst_base + wi] = packSnorm4x8(v4 * inv_mx);
+    } else {
+        x0 = v0 * inv_rms;
+        x1 = v1 * inv_rms;
     }
+    quantize_write_q8(x0, dst_base, sc_base, lane, lane);
+    quantize_write_q8(x1, dst_base, sc_base, lane + 64u, lane);
+#else
+    vec4 v0 = a4[src4_off + lane];
+    float inv_rms = inversesqrt(subgroupAdd(dot(v0, v0)) * (1.0 / 256.0) + eps);
+    vec4 x;
+    if (!is_v) {
+        uint kn4 = k_norm_off >> 2u;
+        x = v0 * inv_rms * w4[kn4 + lane];
+        vec4 xp = subgroupShuffleXor(x, 32u);
+        vec4 freq = w4[inv4 + (lane & 31u)];
+        if (freq.x != 0.0 || freq.y != 0.0 || freq.z != 0.0 || freq.w != 0.0) {
+            vec4 ang = pos_f * freq;
+            vec4 c = vec4(
+                (freq.x != 0.0) ? cos(ang.x) : 1.0,
+                (freq.y != 0.0) ? cos(ang.y) : 1.0,
+                (freq.z != 0.0) ? cos(ang.z) : 1.0,
+                (freq.w != 0.0) ? cos(ang.w) : 1.0
+            );
+            vec4 s = vec4(
+                (freq.x != 0.0) ? sin(ang.x) : 0.0,
+                (freq.y != 0.0) ? sin(ang.y) : 0.0,
+                (freq.z != 0.0) ? sin(ang.z) : 0.0,
+                (freq.w != 0.0) ? sin(ang.w) : 0.0
+            );
+            x = (lane < 32u) ? (x * c - xp * s) : (x * c + xp * s);
+        }
+    } else {
+        x = v0 * inv_rms;
+    }
+    quantize_write_q8(x, dst_base, sc_base, lane, lane);
+#endif
 }

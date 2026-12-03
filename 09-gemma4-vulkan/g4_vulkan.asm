@@ -147,17 +147,17 @@ g4_model_init:
     mov     [rbx + G4S_CAP_FULL], rax
     mov     rcx, rax                    ; cap_full
 
-    ; swa_seq_stride_w = 2 * 2 * 512 * 68 = 139264
-    mov     rax, 139264
+    ; swa_seq_stride_w = 2 * 2 * 520 * 68 = 141440 (SWA_CAP=520, win_len=512, B<=8 exact)
+    mov     rax, 141440
     mov     [rbx + G4S_SWA_SEQ_STRIDE_W], rax
     ; full_seq_stride_w = 2 * 2 * cap_full * 136 = cap_full * 544
     imul    rax, rcx, 544
     mov     [rbx + G4S_FULL_SEQ_STRIDE_W], rax
     mov     r8, rax                     ; full_seq_stride_w
 
-    ; full_kv_base_w = 20 * n_slots * 139264
+    ; full_kv_base_w = 20 * n_slots * 141440
     imul    rax, r14, 20
-    imul    rax, 139264
+    imul    rax, 141440
     mov     [rbx + G4S_FULL_KV_BASE_W], rax
     mov     r9, rax
 
@@ -279,15 +279,17 @@ g4_vk_init:
     test    rax, rax
     js      .fail
 
-    ; 2. Allocate 2 static reusable command buffers (PREFILL + DECODE)
+    ; 2. Allocate 4 static reusable command buffers (PREFILL, DEC_B1, DEC_B4, DEC_B8)
     mov     rdi, rbx
-    mov     esi, 2
+    mov     esi, 4
     lea     rdx, [rbx + G4S_CMD_PREFILL]
     call    vkrt_alloc_cmd_bufs
     test    rax, rax
     js      .fail
     mov     dword [rbx + G4S_REC_BATCH_PRE], 0
-    mov     dword [rbx + G4S_REC_BATCH_DEC], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B1], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B4], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B8], 0
 
     ; 3. Allocate GPU & host-visible buffers
     ; 3a. weights_buf (DEVICE_LOCAL)
@@ -496,9 +498,13 @@ g4_vk_free:
     call    vkrt_destroy_buffer
 
     mov     qword [rbx + G4S_CMD_PREFILL], 0
-    mov     qword [rbx + G4S_CMD_DECODE], 0
+    mov     qword [rbx + G4S_CMD_DEC_B1], 0
+    mov     qword [rbx + G4S_CMD_DEC_B4], 0
+    mov     qword [rbx + G4S_CMD_DEC_B8], 0
     mov     dword [rbx + G4S_REC_BATCH_PRE], 0
-    mov     dword [rbx + G4S_REC_BATCH_DEC], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B1], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B4], 0
+    mov     dword [rbx + G4S_REC_BATCH_DEC_B8], 0
 
 .free_ctx:
     mov     rdi, rbx
@@ -510,11 +516,11 @@ g4_vk_free:
     ret
 
 ; ============================================================================
-; Helper: g4_dispatch(cmd [rdi], pipe_idx [esi], pc_ptr [rdx],
-;                     gx [ecx], gy [r8d], gz [r9d])
-; Binds pipeline, pushes 64B constants, dispatches, and inserts compute barrier.
+; Helper: g4_dispatch_nobarrier(cmd [rdi], pipe_idx [esi], pc_ptr [rdx],
+;                               gx [ecx], gy [r8d], gz [r9d])
+; Binds pipeline, pushes 64B constants, and dispatches (NO trailing barrier).
 ; ============================================================================
-g4_dispatch:
+g4_dispatch_nobarrier:
     push    rbx
     push    r12
     push    r13
@@ -549,9 +555,6 @@ g4_dispatch:
     mov     ecx, [rsp + 4]
     call    vkCmdDispatch wrt ..plt
 
-    mov     rdi, r12
-    call    vkrt_barrier_compute
-
     add     rsp, 16
     pop     r15
     pop     r14
@@ -560,9 +563,19 @@ g4_dispatch:
     pop     rbx
     ret
 
-; Helper: g4_dispatch_gemm(cmd [rdi], pc_ptr [rdx])
-; Reads N=[rdx+12], batch=[rdx+20]; selects B1 (16 rows/WG), B4 (32 rows/WG), or B8 (16 rows/WG)
-g4_dispatch_gemm:
+; Helper: g4_dispatch(cmd [rdi], pipe_idx [esi], pc_ptr [rdx],
+;                     gx [ecx], gy [r8d], gz [r9d])
+; Calls g4_dispatch_nobarrier followed by vkrt_barrier_compute.
+g4_dispatch:
+    push    rbx                         ; 1 push -> 16B aligned
+    mov     rbx, rdi
+    call    g4_dispatch_nobarrier
+    mov     rdi, rbx
+    pop     rbx
+    jmp     vkrt_barrier_compute
+
+; Helper: g4_dispatch_gemm_nobarrier(cmd [rdi], pc_ptr [rdx])
+g4_dispatch_gemm_nobarrier:
     mov     eax, [rdx + 20]             ; batch (1..8)
     mov     ecx, [rdx + 12]             ; N
     mov     r8d, 1                      ; gy = 1
@@ -571,23 +584,34 @@ g4_dispatch_gemm:
     jbe     .use_b1
     cmp     eax, 4
     jbe     .use_b4
-    ; B=5..8: 16 rows/WG -> gx = (N + 15) >> 4
-    add     ecx, 15
-    shr     ecx, 4
+    add     ecx, 31
+    shr     ecx, 5
     mov     esi, G4P_Q4_GEMM_B8
-    jmp     g4_dispatch
+    jmp     g4_dispatch_nobarrier
 .use_b4:
-    ; B=2..4: 32 rows/WG -> gx = (N + 31) >> 5
     add     ecx, 31
     shr     ecx, 5
     mov     esi, G4P_Q4_GEMM_B4
-    jmp     g4_dispatch
+    jmp     g4_dispatch_nobarrier
 .use_b1:
-    ; B=1: 16 rows/WG -> gx = (N + 15) >> 4
     add     ecx, 15
     shr     ecx, 4
     mov     esi, G4P_Q4_GEMM
-    jmp     g4_dispatch
+    jmp     g4_dispatch_nobarrier
+
+; Helper: g4_dispatch_gemm(cmd [rdi], pc_ptr [rdx])
+; Reads N=[rdx+12], batch=[rdx+20]; selects B1 (16 rows/WG), B4 (32 rows/WG), or B8 (32 rows/WG)
+g4_dispatch_gemm:
+    push    rbx                         ; 1 push -> 16B aligned
+    mov     rbx, rdi
+    call    g4_dispatch_gemm_nobarrier
+    mov     rdi, rbx
+    pop     rbx
+    jmp     vkrt_barrier_compute
+
+
+
+
 
 ; ============================================================================
 ; int64 g4_vk_step_batch(uint32 *tok_ids [rdi], uint32 *seq_ids [rsi],
@@ -641,16 +665,30 @@ g4_vk_step_batch:
     jmp     .stage_loop
 .stage_done:
 
-    ; 2. Select static reusable CB (PREFILL vs DECODE) and skip recording if already built for batch
+    ; 2. Select static reusable CB (PREFILL, DEC_B1, DEC_B4, DEC_B8) — 0 thrashing on B1/B4/B8 switches
     cmp     dword [rsp + 92], 0
     jne     .use_dec_cb
     mov     r14, [rbx + G4S_CMD_PREFILL]
-    cmp     [rbx + G4S_REC_BATCH_PRE], r13d
-    je      .submit_cb
-    jmp     .record_cb
+    lea     rax, [rbx + G4S_REC_BATCH_PRE]
+    jmp     .check_cb_rec
 .use_dec_cb:
-    mov     r14, [rbx + G4S_CMD_DECODE]
-    cmp     [rbx + G4S_REC_BATCH_DEC], r13d
+    cmp     r13d, 1
+    jbe     .use_dec_b1
+    cmp     r13d, 4
+    jbe     .use_dec_b4
+    mov     r14, [rbx + G4S_CMD_DEC_B8]
+    lea     rax, [rbx + G4S_REC_BATCH_DEC_B8]
+    jmp     .check_cb_rec
+.use_dec_b4:
+    mov     r14, [rbx + G4S_CMD_DEC_B4]
+    lea     rax, [rbx + G4S_REC_BATCH_DEC_B4]
+    jmp     .check_cb_rec
+.use_dec_b1:
+    mov     r14, [rbx + G4S_CMD_DEC_B1]
+    lea     rax, [rbx + G4S_REC_BATCH_DEC_B1]
+.check_cb_rec:
+    mov     [rsp + 144], rax            ; save ptr to G4S_REC_BATCH_* slot
+    cmp     [rax], r13d
     je      .submit_cb
 
 .record_cb:
@@ -725,7 +763,7 @@ g4_vk_step_batch:
     mov     r9d, 1
     call    g4_dispatch
 
-    ; 4. Model PLE projection: h[B,2560] -> mod_ple[B,10752]
+    ; 4. Model PLE projection: h[B,2560] -> mod_ple[B,10752] (no barrier: overlaps w/ L0 pre-attn norm)
     mov     eax, [rbx + G4S_W_PLE_PROJ]
     mov     [rsp + 0], eax
     mov     dword [rsp + 4], ARENA_H
@@ -737,29 +775,9 @@ g4_vk_step_batch:
     mov     dword [rsp + 28], G4_PLE_TOTAL_DIM
     mov     rdi, r14
     mov     rdx, rsp
-    call    g4_dispatch_gemm
+    call    g4_dispatch_gemm_nobarrier
 
-    ; 5. PLE combine: mod_ple + raw Q4_0 tok_ple -> ARENA_PLE
-    mov     dword [rsp + 0], ARENA_MOD_PLE
-    mov     dword [rsp + 4], ARENA_TOK_PLE
-    mov     dword [rsp + 8], ARENA_PLE
-    mov     eax, [rbx + G4S_W_PLE_NORM]
-    mov     [rsp + 12], eax
-    mov     dword [rsp + 16], 42
-    mov     dword [rsp + 20], 256
-    mov     eax, [rbx + G4S_INV_SQRT_DIM]
-    mov     [rsp + 24], eax
-    mov     eax, [rbx + G4S_RMS_EPS]
-    mov     [rsp + 28], eax
-    mov     rdi, r14
-    mov     esi, G4P_PLE_COMBINE
-    mov     rdx, rsp
-    imul    ecx, r13d, 42               ; B * 42 workgroups
-    mov     r8d, 1
-    mov     r9d, 1
-    call    g4_dispatch
-
-    ; 6.0 Layer 0 Pre-attention RMSNorm: ARENA_H -> ARENA_XN
+    ; 4b. Layer 0 Pre-attention RMSNorm: ARENA_H -> ARENA_XN (single barrier covers both MOD_PLE & XN!)
     ;     (Layers 1..41 pre-attn RMSNorm are fused into layer l-1 step 6.15 mode=4!)
     mov     r15, [rbx + G4S_LAYER_DESCS] ; &LayerDesc[0]
     mov     dword [rsp + 0], ARENA_H
@@ -781,6 +799,26 @@ g4_vk_step_batch:
     mov     r8d, 1
     mov     r9d, 1
     call    g4_dispatch
+
+    ; 5. PLE combine: mod_ple + raw Q4_0 tok_ple -> ARENA_PLE (no barrier: L0 6.2 QKV doesn't read ARENA_PLE)
+    mov     dword [rsp + 0], ARENA_MOD_PLE
+    mov     dword [rsp + 4], ARENA_TOK_PLE
+    mov     dword [rsp + 8], ARENA_PLE
+    mov     eax, [rbx + G4S_W_PLE_NORM]
+    mov     [rsp + 12], eax
+    mov     dword [rsp + 16], 42
+    mov     dword [rsp + 20], 256
+    mov     eax, [rbx + G4S_INV_SQRT_DIM]
+    mov     [rsp + 24], eax
+    mov     eax, [rbx + G4S_RMS_EPS]
+    mov     [rsp + 28], eax
+    mov     rdi, r14
+    mov     esi, G4P_PLE_COMBINE
+    mov     rdx, rsp
+    imul    ecx, r13d, 42               ; B * 42 workgroups
+    mov     r8d, 1
+    mov     r9d, 1
+    call    g4_dispatch_nobarrier
 
     ; 6. 42 Transformer Layers
     xor     ebp, ebp                    ; layer l = 0..41
@@ -827,7 +865,7 @@ g4_vk_step_batch:
     mov     [rsp + 116], eax            ; kv_layer_off (u32 words)
     mov     eax, [rbx + G4S_SWA_SEQ_STRIDE_W]
     mov     [rsp + 120], eax            ; seq_stride_w
-    mov     dword [rsp + 124], 512      ; cap_pos
+    mov     dword [rsp + 124], 520      ; cap_pos (SWA_CAP=520)
     mov     eax, [rbx + G4S_W_INV_SWA]
     mov     [rsp + 128], eax            ; inv_freq_off
     mov     dword [rsp + 132], 1        ; is_swa
@@ -883,18 +921,47 @@ g4_vk_step_batch:
     jz      .qk_gx_ok
     mov     ecx, 8                      ; shared: Q only
 .qk_gx_ok:
+    mov     esi, G4P_QK_ROPE_KV_256
+    cmp     dword [rsp + 132], 0
+    jne     .qk_pipe_ok
+    mov     esi, G4P_QK_ROPE_KV_512
+.qk_pipe_ok:
     mov     rdi, r14
-    mov     esi, G4P_QK_ROPE_KV
     mov     rdx, rsp
     mov     r8d, r13d                   ; B
     mov     r9d, 1
     call    g4_dispatch
 
-    ; 6.4 GQA Attention (SWA ring or Global 32K)
+    ; 6.4 2-Stage Split-K FlashDecoding + 4-Q-Head GQA Sharing
+    ; Select S (n_splits):
+    ;   FULL (hd=512): B==1 -> 32, B<=4 -> 8, B>4 -> 4
+    ;   SWA  (hd=256): B==1 -> 8,  B<=4 -> 4, B>4 -> 2
+    cmp     dword [rsp + 132], 0
+    jne     .gqa_s_swa
+    mov     r9d, 32
+    cmp     r13d, 1
+    jbe     .gqa_s_ready
+    mov     r9d, 8
+    cmp     r13d, 4
+    jbe     .gqa_s_ready
+    mov     r9d, 4
+    jmp     .gqa_s_ready
+.gqa_s_swa:
+    mov     r9d, 8
+    cmp     r13d, 1
+    jbe     .gqa_s_ready
+    mov     r9d, 4
+    cmp     r13d, 4
+    jbe     .gqa_s_ready
+    mov     r9d, 2
+.gqa_s_ready:
+    mov     [rsp + 136], r9d            ; save n_splits (S)
+
+    ; Stage 1: g4_gqa_attn_splitk_hd{256|512}, grid = (2, B, S), scratch = ARENA_LOGITS
     mov     dword [rsp + 0], ARENA_QKV
     mov     eax, [rsp + 112]
     mov     [rsp + 4], eax              ; q_stride
-    mov     dword [rsp + 8], ARENA_ATT_OUT
+    mov     dword [rsp + 8], ARENA_LOGITS
     mov     dword [rsp + 12], ARENA_POS_IDS
     mov     dword [rsp + 16], ARENA_SEQ_IDS
     mov     eax, [rsp + 116]
@@ -909,13 +976,41 @@ g4_vk_step_batch:
     mov     [rsp + 40], eax             ; cap_pos
     mov     eax, [rsp + 132]
     mov     [rsp + 44], eax             ; is_swa
+    mov     [rsp + 48], r9d             ; n_splits (S)
+
+    mov     esi, G4P_GQA_SPLITK_256
+    cmp     dword [rsp + 132], 0
+    jne     .gqa_sk_pipe_ok
+    mov     esi, G4P_GQA_SPLITK_512
+.gqa_sk_pipe_ok:
     mov     rdi, r14
-    mov     esi, G4P_GQA_ATTN
     mov     rdx, rsp
-    mov     ecx, 8                      ; 8 heads
+    mov     ecx, 2                      ; 2 KV heads (4 Q heads/WG share K/V in L1)
+    mov     r8d, r13d                   ; B
+    ; r9d = S
+    call    g4_dispatch                 ; includes vkrt_barrier_compute
+
+    ; Stage 2: g4_gqa_reduce_hd{256|512}, grid = (8, B, 1)
+    mov     dword [rsp + 0], ARENA_LOGITS
+    mov     dword [rsp + 4], ARENA_ATT_OUT
+    mov     eax, [rsp + 104]
+    mov     [rsp + 8], eax              ; head_dim
+    mov     dword [rsp + 12], 8         ; n_heads
+    mov     eax, [rsp + 136]
+    mov     [rsp + 16], eax             ; n_splits (S)
+    mov     [rsp + 20], r13d            ; batch (B)
+
+    mov     esi, G4P_GQA_REDUCE_256
+    cmp     dword [rsp + 132], 0
+    jne     .gqa_rd_pipe_ok
+    mov     esi, G4P_GQA_REDUCE_512
+.gqa_rd_pipe_ok:
+    mov     rdi, r14
+    mov     rdx, rsp
+    mov     ecx, 8                      ; 8 Q heads
     mov     r8d, r13d                   ; B
     mov     r9d, 1
-    call    g4_dispatch
+    call    g4_dispatch                 ; includes vkrt_barrier_compute
 
     ; 6.5 Output projection: ARENA_ATT_OUT[B, q_dim] -> ARENA_XN[B, 2560]
     mov     eax, [r15 + G4L_W_O]
@@ -955,7 +1050,29 @@ g4_vk_step_batch:
     mov     r9d, 1
     call    g4_dispatch
 
-    ; 6.8 Fused FFN gate+up: ARENA_XN[B,2560] -> ARENA_GATE_UP[B,20480]
+    ; 6.8 + 6.9 FFN gate+up + GeGLU:
+    ;   B==1: fused g4_ffn_geglu_b1 (1 dispatch, -42 dispatches/-42 barriers)
+    ;   B>1:  contiguous vk_q4_gemm_b{4,8} + g4_geglu (avoids 14.75 MB split-stream DRAM penalty)
+    cmp     r13d, 1
+    ja      .ffn_batched
+    mov     eax, [r15 + G4L_W_GATE_UP]
+    mov     [rsp + 0], eax
+    mov     dword [rsp + 4], ARENA_XN
+    mov     dword [rsp + 8], ARENA_FFN_ACT
+    mov     dword [rsp + 12], 10240     ; N_half = 10240
+    mov     dword [rsp + 16], 2560      ; K = 2560
+    mov     [rsp + 20], r13d
+    mov     dword [rsp + 24], 2560
+    mov     dword [rsp + 28], 10240
+    mov     rdi, r14
+    mov     esi, G4P_FFN_GEGLU_B1
+    mov     rdx, rsp
+    mov     ecx, 1280                   ; 10240 / 8 pairs/WG
+    mov     r8d, 1
+    mov     r9d, 1
+    call    g4_dispatch
+    jmp     .ffn_done
+.ffn_batched:
     mov     eax, [r15 + G4L_W_GATE_UP]
     mov     [rsp + 0], eax
     mov     dword [rsp + 4], ARENA_XN
@@ -969,7 +1086,6 @@ g4_vk_step_batch:
     mov     rdx, rsp
     call    g4_dispatch_gemm
 
-    ; 6.9 GeGLU: ARENA_GATE_UP -> ARENA_FFN_ACT[B,10240]
     mov     dword [rsp + 0], ARENA_GATE_UP
     mov     dword [rsp + 4], ARENA_GATE_UP + 10240
     mov     dword [rsp + 8], ARENA_FFN_ACT
@@ -981,10 +1097,11 @@ g4_vk_step_batch:
     mov     rdi, r14
     mov     esi, G4P_GEGLU
     mov     rdx, rsp
-    mov     ecx, 10                     ; 2560 vec4s / 256 = 10
+    mov     ecx, 10
     mov     r8d, r13d
     mov     r9d, 1
     call    g4_dispatch
+.ffn_done:
 
     ; 6.10 FFN down: ARENA_FFN_ACT[B,10240] -> ARENA_XN[B,2560]
     mov     eax, [r15 + G4L_W_DOWN]
@@ -1021,7 +1138,34 @@ g4_vk_step_batch:
     mov     r9d, 1
     call    g4_dispatch
 
-    ; 6.12 PLE per-layer input gate: ARENA_H[B,2560] -> ARENA_PLE_G[B,256]
+    ; 6.12 + 6.13 PLE inp_gate + GeGLU:
+    ;   B==1: fused g4_ple_gate_geglu_b1 (-42 dispatches, -42 barriers)
+    ;   B>1:  vk_q4_gemm_b{4,8} + g4_geglu (preserves max VGPR occupancy on Polaris 10)
+    cmp     r13d, 1
+    ja      .ple_batched
+    mov     eax, [r15 + G4L_W_INP_GATE]
+    mov     [rsp + 0], eax
+    mov     dword [rsp + 4], ARENA_H
+    mov     dword [rsp + 8], ARENA_PLE_G
+    mov     dword [rsp + 12], 256
+    mov     dword [rsp + 16], 2560
+    mov     [rsp + 20], r13d
+    mov     dword [rsp + 24], 2560
+    mov     dword [rsp + 28], 256
+    mov     eax, ebp
+    shl     eax, 8                      ; l * 256
+    add     eax, ARENA_PLE
+    mov     [rsp + 32], eax             ; pc[8] = up_off
+    mov     dword [rsp + 36], G4_PLE_TOTAL_DIM ; pc[9] = up_stride
+    mov     rdi, r14
+    mov     esi, G4P_PLE_GEGLU_B1
+    mov     rdx, rsp
+    mov     ecx, 16                     ; 256 / 16 rows/WG
+    mov     r8d, 1
+    mov     r9d, 1
+    call    g4_dispatch
+    jmp     .ple_done
+.ple_batched:
     mov     eax, [r15 + G4L_W_INP_GATE]
     mov     [rsp + 0], eax
     mov     dword [rsp + 4], ARENA_H
@@ -1035,12 +1179,11 @@ g4_vk_step_batch:
     mov     rdx, rsp
     call    g4_dispatch_gemm
 
-    ; 6.13 PLE GeGLU: gelu(ARENA_PLE_G) * ARENA_PLE[:, l, :] -> ARENA_PLE_G
     mov     dword [rsp + 0], ARENA_PLE_G
     mov     eax, ebp
-    shl     eax, 8                      ; l * 256
+    shl     eax, 8
     add     eax, ARENA_PLE
-    mov     [rsp + 4], eax              ; up_off
+    mov     [rsp + 4], eax
     mov     dword [rsp + 8], ARENA_PLE_G
     mov     dword [rsp + 12], 256
     mov     dword [rsp + 16], G4_PLE_TOTAL_DIM
@@ -1050,10 +1193,11 @@ g4_vk_step_batch:
     mov     rdi, r14
     mov     esi, G4P_GEGLU
     mov     rdx, rsp
-    mov     ecx, 1                      ; 256 / 256 = 1
+    mov     ecx, 1
     mov     r8d, r13d
     mov     r9d, 1
     call    g4_dispatch
+.ple_done:
 
     ; 6.14 PLE projection: ARENA_PLE_G[B,256] -> ARENA_XN[B,2560]
     mov     eax, [r15 + G4L_W_PLE_PROJ]
@@ -1084,11 +1228,18 @@ g4_vk_step_batch:
     jb      .ple_fuse_next_layer
     cmp     dword [rsp + 92], 0
     jne     .ple_fuse_final_norm
-    ; Layer 41 without logits: mode=2 (no second RMSNorm)
+    ; Layer 41 without logits (prefill): mode=2, no trailing barrier (fence guarantees completion)
     mov     dword [rsp + 20], 2
     mov     dword [rsp + 32], 0
     mov     dword [rsp + 36], 0
-    jmp     .ple_norm_go
+    mov     rdi, r14
+    mov     esi, G4P_RMSNORM
+    mov     rdx, rsp
+    mov     ecx, r13d
+    mov     r8d, 1
+    mov     r9d, 1
+    call    g4_dispatch_nobarrier
+    jmp     .ple_norm_done
 .ple_fuse_next_layer:
     mov     dword [rsp + 20], 4         ; mode=4 (fused residual+scale + next layer pre-attn norm)
     mov     eax, [r15 + G4L_SIZE + G4L_W_ATTN_NORM]
@@ -1108,6 +1259,7 @@ g4_vk_step_batch:
     mov     r8d, 1
     mov     r9d, 1
     call    g4_dispatch
+.ple_norm_done:
 
     inc     ebp
     cmp     ebp, 42
@@ -1127,10 +1279,11 @@ g4_vk_step_batch:
     mov     dword [rsp + 16], 2560
     mov     [rsp + 20], r13d
     mov     dword [rsp + 24], 2560
-    mov     ecx, 16384                  ; n_wgs = 16384 (B=1 and B=5..8: 16 rows/WG)
+    mov     ecx, 16384                  ; n_wgs = 16384 (B=1: 16 rows/WG)
     mov     esi, G4P_LMHEAD_B1
     cmp     r13d, 1
     jbe     .lm_go
+    mov     ecx, 8192                   ; n_wgs = 8192 (B=2..8: 32 rows/WG)
     cmp     r13d, 4
     jbe     .lm_b4
     mov     esi, G4P_LMHEAD_B8
@@ -1148,7 +1301,7 @@ g4_vk_step_batch:
     mov     r9d, 1
     call    g4_dispatch
 
-    ; Final Batched Pair Argmax -> readback_buf[0..B-1]
+    ; Final Batched Pair Argmax -> readback_buf[0..B-1] (no barrier: fence + HOST_COHERENT)
     mov     dword [rsp + 0], ARENA_LOGITS
     mov     eax, [rsp + 104]
     mov     [rsp + 4], eax              ; n_pairs
@@ -1159,7 +1312,7 @@ g4_vk_step_batch:
     mov     ecx, r13d
     mov     r8d, 1
     mov     r9d, 1
-    call    g4_dispatch
+    call    g4_dispatch_nobarrier
 
 .skip_logits:
     mov     rdi, r14
@@ -1168,12 +1321,8 @@ g4_vk_step_batch:
     jnz     .fail
 
     ; Cache recorded batch size for static CB reuse
-    cmp     dword [rsp + 92], 0
-    jne     .mark_dec_rec
-    mov     [rbx + G4S_REC_BATCH_PRE], r13d
-    jmp     .submit_cb
-.mark_dec_rec:
-    mov     [rbx + G4S_REC_BATCH_DEC], r13d
+    mov     rax, [rsp + 144]
+    mov     [rax], r13d
 
 .submit_cb:
     mov     rdi, rbx
@@ -1213,19 +1362,25 @@ g4_vk_step_batch:
 section .rodata
 align 8
 g4_spv_table:
-    dq spv_embed_q4    - g4_spv_table, spv_embed_q4_end    - spv_embed_q4     ; 0: G4P_EMBED_Q4
-    dq spv_rmsnorm     - g4_spv_table, spv_rmsnorm_end     - spv_rmsnorm      ; 1: G4P_RMSNORM
-    dq spv_ple_combine - g4_spv_table, spv_ple_combine_end - spv_ple_combine  ; 2: G4P_PLE_COMBINE
-    dq spv_q4_gemm_b1  - g4_spv_table, spv_q4_gemm_b1_end  - spv_q4_gemm_b1   ; 3: G4P_Q4_GEMM
-    dq spv_qk_rope_kv  - g4_spv_table, spv_qk_rope_kv_end  - spv_qk_rope_kv   ; 4: G4P_QK_ROPE_KV
-    dq spv_gqa_attn    - g4_spv_table, spv_gqa_attn_end    - spv_gqa_attn     ; 5: G4P_GQA_ATTN
-    dq spv_geglu       - g4_spv_table, spv_geglu_end       - spv_geglu        ; 6: G4P_GEGLU
-    dq spv_argmax      - g4_spv_table, spv_argmax_end      - spv_argmax       ; 7: G4P_ARGMAX
-    dq spv_q4_gemm_b4  - g4_spv_table, spv_q4_gemm_b4_end  - spv_q4_gemm_b4   ; 8: G4P_Q4_GEMM_B4
-    dq spv_q4_gemm_b8  - g4_spv_table, spv_q4_gemm_b8_end  - spv_q4_gemm_b8   ; 9: G4P_Q4_GEMM_B8
-    dq spv_lmhead_b1   - g4_spv_table, spv_lmhead_b1_end   - spv_lmhead_b1    ; 10: G4P_LMHEAD_B1
-    dq spv_lmhead_b4   - g4_spv_table, spv_lmhead_b4_end   - spv_lmhead_b4    ; 11: G4P_LMHEAD_B4
-    dq spv_lmhead_b8   - g4_spv_table, spv_lmhead_b8_end   - spv_lmhead_b8    ; 12: G4P_LMHEAD_B8
+    dq spv_embed_q4       - g4_spv_table, spv_embed_q4_end       - spv_embed_q4       ; 0: G4P_EMBED_Q4
+    dq spv_rmsnorm        - g4_spv_table, spv_rmsnorm_end        - spv_rmsnorm        ; 1: G4P_RMSNORM
+    dq spv_ple_combine    - g4_spv_table, spv_ple_combine_end    - spv_ple_combine    ; 2: G4P_PLE_COMBINE
+    dq spv_q4_gemm_b1     - g4_spv_table, spv_q4_gemm_b1_end     - spv_q4_gemm_b1     ; 3: G4P_Q4_GEMM
+    dq spv_qk_rope_kv_256 - g4_spv_table, spv_qk_rope_kv_256_end - spv_qk_rope_kv_256 ; 4: G4P_QK_ROPE_KV_256
+    dq spv_gqa_splitk_256 - g4_spv_table, spv_gqa_splitk_256_end - spv_gqa_splitk_256 ; 5: G4P_GQA_SPLITK_256
+    dq spv_geglu          - g4_spv_table, spv_geglu_end          - spv_geglu          ; 6: G4P_GEGLU
+    dq spv_argmax         - g4_spv_table, spv_argmax_end         - spv_argmax         ; 7: G4P_ARGMAX
+    dq spv_q4_gemm_b4     - g4_spv_table, spv_q4_gemm_b4_end     - spv_q4_gemm_b4     ; 8: G4P_Q4_GEMM_B4
+    dq spv_q4_gemm_b8     - g4_spv_table, spv_q4_gemm_b8_end     - spv_q4_gemm_b8     ; 9: G4P_Q4_GEMM_B8
+    dq spv_lmhead_b1      - g4_spv_table, spv_lmhead_b1_end      - spv_lmhead_b1      ; 10: G4P_LMHEAD_B1
+    dq spv_lmhead_b4      - g4_spv_table, spv_lmhead_b4_end      - spv_lmhead_b4      ; 11: G4P_LMHEAD_B4
+    dq spv_lmhead_b8      - g4_spv_table, spv_lmhead_b8_end      - spv_lmhead_b8      ; 12: G4P_LMHEAD_B8
+    dq spv_qk_rope_kv_512 - g4_spv_table, spv_qk_rope_kv_512_end - spv_qk_rope_kv_512 ; 13: G4P_QK_ROPE_KV_512
+    dq spv_gqa_splitk_512 - g4_spv_table, spv_gqa_splitk_512_end - spv_gqa_splitk_512 ; 14: G4P_GQA_SPLITK_512
+    dq spv_gqa_reduce_256 - g4_spv_table, spv_gqa_reduce_256_end - spv_gqa_reduce_256 ; 15: G4P_GQA_REDUCE_256
+    dq spv_gqa_reduce_512 - g4_spv_table, spv_gqa_reduce_512_end - spv_gqa_reduce_512 ; 16: G4P_GQA_REDUCE_512
+    dq spv_ffn_geglu_b1   - g4_spv_table, spv_ffn_geglu_b1_end   - spv_ffn_geglu_b1   ; 17: G4P_FFN_GEGLU_B1
+    dq spv_ple_geglu_b1   - g4_spv_table, spv_ple_geglu_b1_end   - spv_ple_geglu_b1   ; 18: G4P_PLE_GEGLU_B1
 
 align 4
 spv_embed_q4:       incbin "vk_embed_q4.spv"
@@ -1246,14 +1401,32 @@ align 4
 spv_q4_gemm_b8:     incbin "vk_q4_gemm_b8.spv"
 spv_q4_gemm_b8_end:
 align 4
-spv_qk_rope_kv:     incbin "g4_qk_norm_rope_kv.spv"
-spv_qk_rope_kv_end:
+spv_qk_rope_kv_256: incbin "g4_qk_norm_rope_kv_hd256.spv"
+spv_qk_rope_kv_256_end:
 align 4
-spv_gqa_attn:       incbin "g4_gqa_attn.spv"
-spv_gqa_attn_end:
+spv_qk_rope_kv_512: incbin "g4_qk_norm_rope_kv_hd512.spv"
+spv_qk_rope_kv_512_end:
+align 4
+spv_gqa_splitk_256: incbin "g4_gqa_attn_splitk_hd256.spv"
+spv_gqa_splitk_256_end:
+align 4
+spv_gqa_splitk_512: incbin "g4_gqa_attn_splitk_hd512.spv"
+spv_gqa_splitk_512_end:
+align 4
+spv_gqa_reduce_256: incbin "g4_gqa_reduce_hd256.spv"
+spv_gqa_reduce_256_end:
+align 4
+spv_gqa_reduce_512: incbin "g4_gqa_reduce_hd512.spv"
+spv_gqa_reduce_512_end:
 align 4
 spv_geglu:          incbin "g4_geglu.spv"
 spv_geglu_end:
+align 4
+spv_ffn_geglu_b1:   incbin "g4_ffn_geglu_b1.spv"
+spv_ffn_geglu_b1_end:
+align 4
+spv_ple_geglu_b1:   incbin "g4_ple_gate_geglu_b1.spv"
+spv_ple_geglu_b1_end:
 align 4
 spv_argmax:         incbin "vk_argmax_pairs.spv"
 spv_argmax_end:

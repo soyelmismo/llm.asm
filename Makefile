@@ -399,9 +399,10 @@ P9_DIR           := 09-gemma4-vulkan
 G4_BUILD         := $(BUILD)/gemma4
 G4_SHADER_SRC    := $(P9_DIR)/shaders
 G4_SHADER_OUT    := $(G4_BUILD)/shaders
-G4_SHADERS       := g4_ple_combine g4_qk_norm_rope_kv g4_gqa_attn g4_geglu
+G4_SHADERS       := g4_ple_combine g4_geglu
+G4_SPEC_SPVS     := $(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd256.spv $(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd512.spv $(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd256.spv $(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd512.spv $(G4_SHADER_OUT)/g4_gqa_reduce_hd256.spv $(G4_SHADER_OUT)/g4_gqa_reduce_hd512.spv $(G4_SHADER_OUT)/g4_ffn_geglu_b1.spv $(G4_SHADER_OUT)/g4_ple_gate_geglu_b1.spv
 G4_SHARED_SPVS   := $(VK_SHADER_OUT)/vk_embed_q4.spv $(VK_SHADER_OUT)/vk_rmsnorm.spv $(VK_SHADER_OUT)/vk_q4_gemm_b1.spv $(VK_SHADER_OUT)/vk_q4_gemm_b4.spv $(VK_SHADER_OUT)/vk_q4_gemm_b8.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b1.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b4.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b8.spv $(VK_SHADER_OUT)/vk_argmax_pairs.spv
-G4_SPVS          := $(patsubst %,$(G4_SHADER_OUT)/%.spv,$(G4_SHADERS)) $(G4_SHARED_SPVS)
+G4_SPVS          := $(patsubst %,$(G4_SHADER_OUT)/%.spv,$(G4_SHADERS)) $(G4_SPEC_SPVS) $(G4_SHARED_SPVS)
 G4_TARGET        := $(BUILD)/asm-gemma4-vk
 G4_AFLAGS        := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P9_DIR)/ -I$(G4_SHADER_OUT)/ -I$(VK_SHADER_OUT)/
 
@@ -413,6 +414,31 @@ $(G4_SHADER_OUT):
 
 $(G4_SHADER_OUT)/%.spv: $(G4_SHADER_SRC)/%.comp | $(G4_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd%.spv: $(G4_SHADER_SRC)/g4_qk_norm_rope_kv.comp | $(G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd%.spv: $(G4_SHADER_SRC)/g4_gqa_attn_splitk.comp | $(G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_SHADER_OUT)/g4_gqa_reduce_hd%.spv: $(G4_SHADER_SRC)/g4_gqa_reduce.comp | $(G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_SHADER_OUT)/g4_ffn_geglu_b%.spv: $(G4_SHADER_SRC)/g4_ffn_geglu.comp | $(G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_SHADER_OUT)/g4_ple_gate_geglu_b%.spv: $(G4_SHADER_SRC)/g4_ple_gate_geglu.comp | $(G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 

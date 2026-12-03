@@ -1,0 +1,204 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Stage 1: 2-Stage Split-K FlashDecoding + 4-Q-Head GQA L1 Sharing (Polaris 10 Wave64)
+//   - Specialized by -DHEAD_DIM=256 (SWA) or -DHEAD_DIM=512 (FULL)
+//   - local_size=(64, 4, 1), grid=(2, B, S): 4 Q heads of kvh share K/V in L1 (4x less DRAM KV traffic)
+//   - 0 B LDS, 0 barrier()!
+//   - Writes partial (m_s, l_s, pad, pad, acc_s[0..HD-1]) into scratch (ARENA_LOGITS)
+#ifndef HEAD_DIM
+#define HEAD_DIM 256
+#endif
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) readonly buffer ArenaR { float af[]; };
+layout(set = 0, binding = 1) writeonly buffer ArenaW { float aw[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+layout(set = 0, binding = 3) readonly buffer KVCache { uint kv[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;        // 0:  [B, q_stride] in arena_buf (multiple of 4)
+    uint q_stride;     // 4:  multiple of 4
+    uint scratch_off;  // 8:  ARENA_LOGITS (628864, multiple of 4)
+    uint pos_ids_off;  // 12
+    uint seq_ids_off;  // 16
+    uint kv_layer_off; // 20
+    uint seq_stride_w; // 24
+    uint head_dim;     // 28: 256 or 512
+    uint n_heads;      // 32: 8
+    uint n_kv_heads;   // 36: 2
+    uint cap_pos;      // 40: 520 (SWA) or cap_full (FULL)
+    uint is_swa;       // 44
+    uint n_splits;     // 48
+};
+
+vec4 unpack_i8x4(uint u) {
+    return vec4(
+        float(bitfieldExtract(int(u), 0, 8)),
+        float(bitfieldExtract(int(u), 8, 8)),
+        float(bitfieldExtract(int(u), 16, 8)),
+        float(bitfieldExtract(int(u), 24, 8))
+    );
+}
+
+#if HEAD_DIM == 512
+void attn_step_512(
+    uint k_row, uint v_row, uint lane, uint lane1,
+    uint sc0_rel, uint sc1_rel, uint sc0_shift,
+    vec4 q0, vec4 q1,
+    inout float m, inout float l, inout vec4 acc0, inout vec4 acc1
+) {
+    float ksc0 = unpackHalf2x16(kv[k_row + sc0_rel] >> sc0_shift).x;
+    float dot_p = dot(q0, unpack_i8x4(kv[k_row + lane])) * ksc0;
+    float ksc1 = unpackHalf2x16(kv[k_row + sc1_rel] >> sc0_shift).x;
+    dot_p = fma(dot(q1, unpack_i8x4(kv[k_row + lane1])), ksc1, dot_p);
+    float score = subgroupAdd(dot_p);
+
+    float vsc0 = unpackHalf2x16(kv[v_row + sc0_rel] >> sc0_shift).x;
+    vec4 v0 = unpack_i8x4(kv[v_row + lane]);
+    float vsc1 = unpackHalf2x16(kv[v_row + sc1_rel] >> sc0_shift).x;
+    vec4 v1 = unpack_i8x4(kv[v_row + lane1]);
+
+    if (score > m) {
+        float alpha = exp2(m - score);
+        m = score;
+        l = fma(l, alpha, 1.0);
+        acc0 = fma(acc0, vec4(alpha), v0 * vsc0);
+        acc1 = fma(acc1, vec4(alpha), v1 * vsc1);
+    } else {
+        float p = exp2(score - m);
+        l += p;
+        acc0 = fma(v0, vec4(vsc0 * p), acc0);
+        acc1 = fma(v1, vec4(vsc1 * p), acc1);
+    }
+}
+#else
+void attn_step_256(
+    uint k_row, uint v_row, uint lane,
+    uint sc0_rel, uint sc0_shift,
+    vec4 q0,
+    inout float m, inout float l, inout vec4 acc0
+) {
+    float ksc0 = unpackHalf2x16(kv[k_row + sc0_rel] >> sc0_shift).x;
+    float dot_p = dot(q0, unpack_i8x4(kv[k_row + lane])) * ksc0;
+    float score = subgroupAdd(dot_p);
+
+    float vsc0 = unpackHalf2x16(kv[v_row + sc0_rel] >> sc0_shift).x;
+    vec4 v0 = unpack_i8x4(kv[v_row + lane]);
+
+    if (score > m) {
+        float alpha = exp2(m - score);
+        m = score;
+        l = fma(l, alpha, 1.0);
+        acc0 = fma(acc0, vec4(alpha), v0 * vsc0);
+    } else {
+        float p = exp2(score - m);
+        l += p;
+        acc0 = fma(v0, vec4(vsc0 * p), acc0);
+    }
+}
+#endif
+
+void main() {
+    const uint HD = uint(HEAD_DIM);
+    const uint HD4 = HD >> 2u;
+    const uint VEC_WORDS = HD4 + (HD >> 6u); // 68 (SWA) or 136 (FULL)
+    const uint SLOT_FLOATS = HD + 4u;        // 260 (SWA) or 516 (FULL)
+
+    uint kvh  = gl_WorkGroupID.x;            // 0..1
+    uint b    = gl_WorkGroupID.y;            // 0..B-1
+    uint s    = gl_WorkGroupID.z;            // 0..S-1
+    uint lane = gl_LocalInvocationID.x;      // 0..63
+    uint wy   = gl_LocalInvocationID.y;      // 0..3
+    uint h    = (kvh << 2u) + wy;            // 0..7
+
+    uint pos = floatBitsToUint(af[pos_ids_off + b]);
+    uint seq = floatBitsToUint(af[seq_ids_off + b]);
+
+    uint total_steps = (is_swa != 0u) ? min(pos + 1u, 512u) : min(pos + 1u, cap_pos);
+    uint chunk = (total_steps + n_splits - 1u) / n_splits;
+    uint s_start = s * chunk;
+    uint s_end = min(s_start + chunk, total_steps);
+
+    uint slot_off = scratch_off + ((b * n_heads + h) * n_splits + s) * SLOT_FLOATS;
+
+    if (s_start >= s_end) {
+        if (lane == 0u) {
+            aw[slot_off]      = -1e30;
+            aw[slot_off + 1u] = 0.0;
+        }
+        return;
+    }
+
+    const float Q_SCALE = 1.4426950408889634 / 127.0;
+    uint q4_base = (q_off + b * q_stride + h * HD) >> 2u;
+    vec4 q0 = a4[q4_base + lane] * Q_SCALE;
+    vec4 acc0 = vec4(0.0);
+#if HEAD_DIM == 512
+    vec4 q1 = a4[q4_base + 64u + lane] * Q_SCALE;
+    vec4 acc1 = vec4(0.0);
+#endif
+
+    uint blk0 = lane >> 3u;
+    uint sc0_w = blk0 >> 1u;
+    uint sc0_shift = (blk0 & 1u) << 4u;
+    uint sc0_rel = HD4 + sc0_w;
+#if HEAD_DIM == 512
+    uint sc1_rel = sc0_rel + 4u;
+    uint lane1 = lane + 64u;
+#endif
+
+    uint k_base = kv_layer_off + seq * seq_stride_w + kvh * cap_pos * VEC_WORDS;
+    uint v_base = k_base + (seq_stride_w >> 1u);
+
+    float m = -1e30;
+    float l = 0.0;
+
+    if (is_swa != 0u) {
+        uint start_slot = ((pos + 1u) - total_steps) % cap_pos;
+        uint slot = start_slot + s_start;
+        if (slot >= cap_pos) slot -= cap_pos;
+        for (uint step = s_start; step < s_end; ++step) {
+            uint row_off = slot * VEC_WORDS;
+#if HEAD_DIM == 512
+            attn_step_512(k_base + row_off, v_base + row_off, lane, lane1, sc0_rel, sc1_rel, sc0_shift, q0, q1, m, l, acc0, acc1);
+#else
+            attn_step_256(k_base + row_off, v_base + row_off, lane, sc0_rel, sc0_shift, q0, m, l, acc0);
+#endif
+            slot += 1u;
+            if (slot >= cap_pos) slot -= cap_pos;
+        }
+    } else {
+        uint k_row = k_base + s_start * VEC_WORDS;
+        uint v_row = v_base + s_start * VEC_WORDS;
+        uint step = s_start;
+        for (; step + 1u < s_end; step += 2u) {
+#if HEAD_DIM == 512
+            attn_step_512(k_row, v_row, lane, lane1, sc0_rel, sc1_rel, sc0_shift, q0, q1, m, l, acc0, acc1);
+            attn_step_512(k_row + VEC_WORDS, v_row + VEC_WORDS, lane, lane1, sc0_rel, sc1_rel, sc0_shift, q0, q1, m, l, acc0, acc1);
+#else
+            attn_step_256(k_row, v_row, lane, sc0_rel, sc0_shift, q0, m, l, acc0);
+            attn_step_256(k_row + VEC_WORDS, v_row + VEC_WORDS, lane, sc0_rel, sc0_shift, q0, m, l, acc0);
+#endif
+            k_row += VEC_WORDS * 2u;
+            v_row += VEC_WORDS * 2u;
+        }
+        if (step < s_end) {
+#if HEAD_DIM == 512
+            attn_step_512(k_row, v_row, lane, lane1, sc0_rel, sc1_rel, sc0_shift, q0, q1, m, l, acc0, acc1);
+#else
+            attn_step_256(k_row, v_row, lane, sc0_rel, sc0_shift, q0, m, l, acc0);
+#endif
+        }
+    }
+
+    if (lane == 0u) {
+        aw[slot_off]      = m;
+        aw[slot_off + 1u] = l;
+    }
+    uint acc4_off = (slot_off + 4u) >> 2u;
+    a4[acc4_off + lane] = acc0;
+#if HEAD_DIM == 512
+    a4[acc4_off + 64u + lane] = acc1;
+#endif
+}

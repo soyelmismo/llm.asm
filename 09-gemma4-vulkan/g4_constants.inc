@@ -95,17 +95,17 @@
 %define ARENA_TOTAL_FLOATS                  2726016     ; 10,904,064 bytes (10.4 MiB)
 %define ARENA_TOTAL_BYTES                   10904064
 
-; --- 13 Compute Pipelines ---
+; --- 19 Compute Pipelines ---
 %define G4_PUSH_CONST_SIZE                  64
-%define G4_NUM_PIPELINES                    13
+%define G4_NUM_PIPELINES                    19
 %define G4_NUM_BINDINGS                     4
 
 %define G4P_EMBED_Q4                        0
 %define G4P_RMSNORM                         1
 %define G4P_PLE_COMBINE                     2
 %define G4P_Q4_GEMM                         3
-%define G4P_QK_ROPE_KV                      4
-%define G4P_GQA_ATTN                        5
+%define G4P_QK_ROPE_KV_256                  4
+%define G4P_GQA_SPLITK_256                  5
 %define G4P_GEGLU                           6
 %define G4P_ARGMAX                          7
 %define G4P_Q4_GEMM_B4                      8
@@ -113,6 +113,12 @@
 %define G4P_LMHEAD_B1                       10
 %define G4P_LMHEAD_B4                       11
 %define G4P_LMHEAD_B8                       12
+%define G4P_QK_ROPE_KV_512                  13
+%define G4P_GQA_SPLITK_512                  14
+%define G4P_GQA_REDUCE_256                  15
+%define G4P_GQA_REDUCE_512                  16
+%define G4P_FFN_GEGLU_B1                    17
+%define G4P_PLE_GEGLU_B1                    18
 
 ; --- Engine State Struct (g_g4, embedded VkCtx at offset 0, total 1072 bytes) ---
 G4S_VKCTX                                   equ 0       ; VkCtx (VKCTX_SIZE = 608 bytes: 0..607)
@@ -126,7 +132,7 @@ G4S_PLE_HOST_BYTES                          equ 656     ; uint64
 G4S_N_SLOTS                                 equ 664     ; uint64 (1, 4, or 8)
 G4S_TOTAL_CTX                               equ 672     ; uint64 (e.g. 32768)
 G4S_CAP_FULL                                equ 680     ; uint64 (total_ctx / n_slots)
-G4S_SWA_SEQ_STRIDE_W                        equ 688     ; uint64 (2*2*512*68 = 139264)
+G4S_SWA_SEQ_STRIDE_W                        equ 688     ; uint64 (2*2*520*68 = 141440)
 G4S_FULL_SEQ_STRIDE_W                       equ 696     ; uint64 (2*2*cap_full*136)
 G4S_FULL_KV_BASE_W                          equ 704     ; uint64 (20 * n_slots * swa_seq_stride_w)
 G4S_KV_TOTAL_BYTES                          equ 712     ; uint64
@@ -148,22 +154,26 @@ G4S_KV_MEM                                  equ 824     ; VkDeviceMemory
 G4S_XFER_BUF                                equ 832     ; VkBuffer
 G4S_XFER_MEM                                equ 840     ; VkDeviceMemory
 G4S_XFER_PTR                                equ 848     ; void*
-G4S_CMD_PREFILL                             equ 856     ; VkCommandBuffer
-G4S_CMD_DECODE                              equ 864     ; VkCommandBuffer
-G4S_REC_BATCH_PRE                           equ 872     ; uint32 (0 = unrecorded)
-G4S_REC_BATCH_DEC                           equ 876     ; uint32 (0 = unrecorded)
-G4S_PIPELINES                               equ 880     ; 13 * 8 = 104 bytes (880..983)
+G4S_CMD_PREFILL                             equ 856     ; VkCommandBuffer (prefill)
+G4S_CMD_DEC_B1                              equ 864     ; VkCommandBuffer (decode B=1)
+G4S_CMD_DEC_B4                              equ 872     ; VkCommandBuffer (decode B=2..4)
+G4S_CMD_DEC_B8                              equ 880     ; VkCommandBuffer (decode B=5..8)
+G4S_REC_BATCH_PRE                           equ 888     ; uint32 (0 = unrecorded)
+G4S_REC_BATCH_DEC_B1                        equ 892     ; uint32 (0 = unrecorded)
+G4S_REC_BATCH_DEC_B4                        equ 896     ; uint32 (0 = unrecorded)
+G4S_REC_BATCH_DEC_B8                        equ 900     ; uint32 (0 = unrecorded)
+G4S_PIPELINES                               equ 904     ; 22 * 8 = 176 bytes (904..1079)
 ; Model header cached values
-G4S_W_EMB                                   equ 984     ; uint64
-G4S_W_PLE_PROJ                              equ 992     ; uint64
-G4S_W_OUT_NORM                              equ 1000    ; uint64
-G4S_W_PLE_NORM                              equ 1008    ; uint64
-G4S_W_INV_SWA                               equ 1016    ; uint64
-G4S_W_INV_FULL                              equ 1024    ; uint64
-G4S_RMS_EPS                                 equ 1032    ; uint32 (f32 bits)
-G4S_SQRT_DIM                                equ 1036    ; uint32 (f32 bits)
-G4S_INV_SQRT_DIM                            equ 1040    ; uint32 (f32 bits)
-G4S_BOS_ID                                  equ 1044    ; uint32
-G4S_EOS_ID                                  equ 1048    ; uint32
-G4S_N_LAYERS                                equ 1052    ; uint32
-G4S_STRUCT_SIZE                             equ 1072    ; 16B aligned
+G4S_W_EMB                                   equ 1080    ; uint64
+G4S_W_PLE_PROJ                              equ 1088    ; uint64
+G4S_W_OUT_NORM                              equ 1096    ; uint64
+G4S_W_PLE_NORM                              equ 1104    ; uint64
+G4S_W_INV_SWA                               equ 1112    ; uint64
+G4S_W_INV_FULL                              equ 1120    ; uint64
+G4S_RMS_EPS                                 equ 1128    ; uint32 (f32 bits)
+G4S_SQRT_DIM                                equ 1132    ; uint32 (f32 bits)
+G4S_INV_SQRT_DIM                            equ 1136    ; uint32 (f32 bits)
+G4S_BOS_ID                                  equ 1140    ; uint32
+G4S_EOS_ID                                  equ 1144    ; uint32
+G4S_N_LAYERS                                equ 1148    ; uint32
+G4S_STRUCT_SIZE                             equ 1168    ; 16B aligned

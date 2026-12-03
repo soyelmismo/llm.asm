@@ -2456,8 +2456,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]            ; gz = (count + 7) >> 3
     mov     edi, LPIPE_Q4_GEMM_BATCH
@@ -2507,8 +2507,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]
     mov     edi, LPIPE_Q4_GEMM_BATCH
@@ -2567,8 +2567,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]
     mov     edi, LPIPE_Q4_GEMM_BATCH
@@ -2673,8 +2673,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]
     mov     edi, LPIPE_Q4_GEMM_BATCH
@@ -2746,8 +2746,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]
     mov     edi, LPIPE_Q4_GEMM_BATCH
@@ -2794,8 +2794,8 @@ lfm3_vk_prefill_batch:
     mov     eax, [rsp + 112]
     mov     [rsp + 16 + PC_GEMM_BATCH], eax
 
-    add     edx, 15
-    shr     edx, 4
+    add     edx, 31
+    shr     edx, 5
     mov     ecx, 1
     mov     r8d, [rsp + 176]
     mov     edi, LPIPE_Q4_GEMM_BATCH
