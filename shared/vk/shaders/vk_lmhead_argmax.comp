@@ -85,8 +85,12 @@ void dequant_u4_8_eo(uint rb, uint sb, uint sc_shift, out vec4 we, out vec4 wo) 
 }
 
 void store_max4(uint b, uint ly, uint row0, float v0, float v1, float v2, float v3) {
+    if (row0 >= N) v0 = -3.4e38;
+    if (row0 + 1u >= N) v1 = -3.4e38;
+    if (row0 + 2u >= N) v2 = -3.4e38;
+    if (row0 + 3u >= N) v3 = -3.4e38;
     float bv = v0;
-    uint  bi = row0;
+    uint  bi = (row0 < N) ? row0 : 0xFFFFFFFFu;
     if (v1 > bv || (v1 == bv && (row0 + 1u) < bi)) { bv = v1; bi = row0 + 1u; }
     if (v2 > bv || (v2 == bv && (row0 + 2u) < bi)) { bv = v2; bi = row0 + 2u; }
     if (v3 > bv || (v3 == bv && (row0 + 3u) < bi)) { bv = v3; bi = row0 + 3u; }
@@ -95,8 +99,10 @@ void store_max4(uint b, uint ly, uint row0, float v0, float v1, float v2, float 
 }
 
 void store_max2(uint b, uint ly, uint row0, float v0, float v1) {
+    if (row0 >= N) v0 = -3.4e38;
+    if (row0 + 1u >= N) v1 = -3.4e38;
     float bv = v0;
-    uint  bi = row0;
+    uint  bi = (row0 < N) ? row0 : 0xFFFFFFFFu;
     if (v1 > bv || (v1 == bv && (row0 + 1u) < bi)) { bv = v1; bi = row0 + 1u; }
     s_mv[b][ly] = bv;
     s_mi[b][ly] = bi;
@@ -104,6 +110,7 @@ void store_max2(uint b, uint ly, uint row0, float v0, float v1) {
 #endif
 
 void main() {
+    if (batch == 0u || N == 0u) return;
     uint wg_idx = gl_WorkGroupID.x;
 
     uint q_words_per_row = K >> 3;
@@ -118,11 +125,14 @@ void main() {
     uint wy   = gl_LocalInvocationID.y;
     uint row0 = wg_idx * 16u + wy * 4u;
 
-    uint rb0 = w_off + row0 * row_stride_w;
-    uint sb0 = rb0 + q_words_per_row;
-    uint rb1 = rb0 + row_stride_w, sb1 = sb0 + row_stride_w;
-    uint rb2 = rb1 + row_stride_w, sb2 = sb1 + row_stride_w;
-    uint rb3 = rb2 + row_stride_w, sb3 = sb2 + row_stride_w;
+    uint r0 = min(row0, N - 1u);
+    uint r1 = min(row0 + 1u, N - 1u);
+    uint r2 = min(row0 + 2u, N - 1u);
+    uint r3 = min(row0 + 3u, N - 1u);
+    uint rb0 = w_off + r0 * row_stride_w, sb0 = rb0 + q_words_per_row;
+    uint rb1 = w_off + r1 * row_stride_w, sb1 = rb1 + q_words_per_row;
+    uint rb2 = w_off + r2 * row_stride_w, sb2 = rb2 + q_words_per_row;
+    uint rb3 = w_off + r3 * row_stride_w, sb3 = rb3 + q_words_per_row;
     uint sc_shift = ((lane >> 2u) & 1u) << 4u;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
@@ -165,8 +175,12 @@ void main() {
     acc3 = subgroupAdd(acc3);
 
     if (lane == 0u) {
+        if (row0 >= N) acc0 = -3.4e38;
+        if (row0 + 1u >= N) acc1 = -3.4e38;
+        if (row0 + 2u >= N) acc2 = -3.4e38;
+        if (row0 + 3u >= N) acc3 = -3.4e38;
         float bv = acc0;
-        uint  bi = row0;
+        uint  bi = (row0 < N) ? row0 : 0xFFFFFFFFu;
         if (acc1 > bv || (acc1 == bv && (row0 + 1u) < bi)) { bv = acc1; bi = row0 + 1u; }
         if (acc2 > bv || (acc2 == bv && (row0 + 2u) < bi)) { bv = acc2; bi = row0 + 2u; }
         if (acc3 > bv || (acc3 == bv && (row0 + 3u) < bi)) { bv = acc3; bi = row0 + 3u; }
@@ -202,15 +216,20 @@ void main() {
     uint tid   = ly * 32u + klane;
     uint row0  = wg_idx * 32u + ly * 4u;
 
-    uint rb0 = w_off + row0 * row_stride_w + klane;
-    uint sb0 = w_off + row0 * row_stride_w + q_words_per_row + (klane >> 3u);
+    uint r0_c = min(row0, N - 1u);
+    uint d1_w = (row0 + 1u < N) ? row_stride_w : 0u;
+    uint d2_w = (row0 + 2u < N) ? row_stride_w : 0u;
+    uint d3_w = (row0 + 3u < N) ? row_stride_w : 0u;
+    uint rb0 = w_off + r0_c * row_stride_w + klane;
+    uint sb0 = w_off + r0_c * row_stride_w + q_words_per_row + (klane >> 3u);
     uint sc_shift = ((klane >> 2u) & 1u) << 4u;
 
     uint b_ld = tid >> 6u;
     uint c_ld = tid & 63u;
     uint pair_c = c_ld >> 1u;
     bool is_hi_v = (c_ld & 1u) != 0u;
-    uint ld_base = x_off4 + b_ld * x_str4 + c_ld;
+    uint b_eff = min(b_ld, batch - 1u);
+    uint ld_base = x_off4 + b_eff * x_str4 + c_ld;
 
     float r0b0 = 0.0, r0b1 = 0.0, r0b2 = 0.0, r0b3 = 0.0;
     float r1b0 = 0.0, r1b1 = 0.0, r1b2 = 0.0, r1b3 = 0.0;
@@ -225,9 +244,9 @@ void main() {
         barrier();
 
         uint r = rb0, s = sb0;
-        uint qw0 = w[r]; float sc0 = load_scale(s, sc_shift); r += row_stride_w; s += row_stride_w;
-        uint qw1 = w[r]; float sc1 = load_scale(s, sc_shift); r += row_stride_w; s += row_stride_w;
-        uint qw2 = w[r]; float sc2 = load_scale(s, sc_shift); r += row_stride_w; s += row_stride_w;
+        uint qw0 = w[r]; float sc0 = load_scale(s, sc_shift); r += d1_w; s += d1_w;
+        uint qw1 = w[r]; float sc1 = load_scale(s, sc_shift); r += d2_w; s += d2_w;
+        uint qw2 = w[r]; float sc2 = load_scale(s, sc_shift); r += d3_w; s += d3_w;
         uint qw3 = w[r]; float sc3 = load_scale(s, sc_shift);
 
         // Even half: keep x0e..x3e in registers, reuse across (row0,row1) then (row2,row3)
@@ -320,16 +339,20 @@ void main() {
     uint tid   = ly * 32u + klane;
     uint row0  = wg_idx * 16u + ly * 2u;
 
-    uint rb0 = w_off + row0 * row_stride_w + klane;
-    uint sb0 = w_off + row0 * row_stride_w + q_words_per_row + (klane >> 3u);
+    uint r0_c = min(row0, N - 1u);
+    uint d1_w = (row0 + 1u < N) ? row_stride_w : 0u;
+    uint rb0 = w_off + r0_c * row_stride_w + klane;
+    uint sb0 = w_off + r0_c * row_stride_w + q_words_per_row + (klane >> 3u);
     uint sc_shift = ((klane >> 2u) & 1u) << 4u;
 
     uint b_ld = tid >> 6u;
     uint c_ld = tid & 63u;
     uint pair_c = c_ld >> 1u;
     bool is_hi_v = (c_ld & 1u) != 0u;
-    uint ld_base0 = x_off4 + b_ld * x_str4 + c_ld;
-    uint ld_base4 = ld_base0 + 4u * x_str4;
+    uint b_eff0 = min(b_ld, batch - 1u);
+    uint b_eff4 = min(b_ld + 4u, batch - 1u);
+    uint ld_base0 = x_off4 + b_eff0 * x_str4 + c_ld;
+    uint ld_base4 = x_off4 + b_eff4 * x_str4 + c_ld;
 
     float r0b0 = 0.0, r0b1 = 0.0, r0b2 = 0.0, r0b3 = 0.0, r0b4 = 0.0, r0b5 = 0.0, r0b6 = 0.0, r0b7 = 0.0;
     float r1b0 = 0.0, r1b1 = 0.0, r1b2 = 0.0, r1b3 = 0.0, r1b4 = 0.0, r1b5 = 0.0, r1b6 = 0.0, r1b7 = 0.0;
@@ -349,7 +372,7 @@ void main() {
 
         vec4 we0, wo0, we1, wo1;
         dequant_u4_8_eo(rb0, sb0, sc_shift, we0, wo0);
-        dequant_u4_8_eo(rb0 + row_stride_w, sb0 + row_stride_w, sc_shift, we1, wo1);
+        dequant_u4_8_eo(rb0 + d1_w, sb0 + d1_w, sc_shift, we1, wo1);
 
         vec4 xe, xo;
         xe = s_xe[0][klane]; xo = s_xo[0][klane]; r0b0 += dot(we0, xe) + dot(wo0, xo); r1b0 += dot(we1, xe) + dot(wo1, xo);
