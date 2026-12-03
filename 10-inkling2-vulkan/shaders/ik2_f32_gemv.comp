@@ -1,0 +1,57 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// ik2_f32_gemv.comp — FP32 GEMV / Small-Batch (B <= 8) for Inkling-2-Mini
+// Polaris 10 (GCN 4, Wave64), local_size_x = 64, 100% uniform control flow.
+// Used for small FP32 projections:
+//   - attn_sink_proj    [2304, 24]
+//   - attn_k/v_conv_proj[2304, 32]
+//   - ffn_gate_inp      [2304, 128]
+//   - loop_*_ctrl_down  [4608, 64]
+//   - loop_*_ctrl_g/f   [64, 2304]
+// Dispatch: (N, B, 1)
+// Preconditions: w_off, x_off, x_stride, K are multiples of 4 floats (16 B).
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer Weights { vec4  w4[]; };
+layout(set = 0, binding = 1) readonly  buffer ArenaR  { vec4  a4[]; };
+layout(set = 0, binding = 1) writeonly buffer ArenaW  { float a[];  };
+
+layout(push_constant) uniform PC {
+    uint w_off;     // +0:  float32 offset in weights_buf (multiple of 4)
+    uint x_off;     // +4:  float32 offset in arena_buf   (multiple of 4)
+    uint y_off;     // +8:  float32 offset in arena_buf
+    uint N;         // +12: output rows
+    uint K;         // +16: inner dimension (multiple of 4)
+    uint batch;     // +20: B (1..8)
+    uint x_stride;  // +24: float32 stride per batch item in x (multiple of 4)
+    uint y_stride;  // +28: float32 stride per batch item in y
+};                  // Total: 32 bytes (<= 64 B)
+
+void main() {
+    uint n   = gl_WorkGroupID.x;
+    uint b   = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Workgroup-uniform bounds check
+    if (n >= N || b >= batch) {
+        return;
+    }
+
+    uint K4      = K >> 2;
+    uint w_base4 = (w_off + n * K) >> 2;
+    uint x_base4 = (x_off + b * x_stride) >> 2;
+
+    float acc = 0.0;
+    for (uint i = tid; i < K4; i += 64u) {
+        acc += dot(w4[w_base4 + i], a4[x_base4 + i]);
+    }
+
+    float sum = subgroupAdd(acc);
+
+    if (tid == 0u) {
+        a[y_off + b * y_stride + n] = sum;
+    }
+}

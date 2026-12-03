@@ -466,6 +466,53 @@ else
 endif
 endif
 
-vk-all: inference-vk lfm3-vk gemma4-vk
+# --- Phase 10: Inkling-2-Mini 32K Hybrid MoE Vulkan GPU Engine (Pure x86-64 NASM, AVX1, zero libc) ---
+P10_DIR           := 10-inkling2-vulkan
+IK2_BUILD         := $(BUILD)/inkling2
+IK2_SHADER_SRC    := $(P10_DIR)/shaders
+IK2_SHADER_OUT    := $(IK2_BUILD)/shaders
+IK2_SHADERS       := ik2_attn_res_mix ik2_f32_gemv ik2_loop_ctrl ik2_moe_q2_0 ik2_moe_router ik2_qkv_clip_kv ik2_rel_gqa_attn ik2_shortconv
+IK2_SHARED_SPVS   := $(VK_SHADER_OUT)/vk_rmsnorm.spv $(VK_SHADER_OUT)/vk_swiglu.spv $(VK_SHADER_OUT)/vk_q4_gemm_b1.spv $(VK_SHADER_OUT)/vk_q4_gemm_b4.spv $(VK_SHADER_OUT)/vk_q4_gemm_b8.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b1.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b4.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b8.spv $(VK_SHADER_OUT)/vk_argmax_pairs.spv
+IK2_SPVS          := $(patsubst %,$(IK2_SHADER_OUT)/%.spv,$(IK2_SHADERS)) $(IK2_SHARED_SPVS)
+IK2_TARGET        := $(BUILD)/asm-inkling2-vk
+IK2_AFLAGS        := -f elf64 -DAVX1=1 -DF16C=0 -I$(SHARED_DIR)/ -I$(P10_DIR)/ -I$(IK2_SHADER_OUT)/ -I$(VK_SHADER_OUT)/
 
-vk-check-all: vk-check lfm3-check gemma4-check
+$(IK2_BUILD):
+	mkdir -p $(IK2_BUILD)
+
+$(IK2_SHADER_OUT):
+	mkdir -p $(IK2_SHADER_OUT)
+
+$(IK2_SHADER_OUT)/%.spv: $(IK2_SHADER_SRC)/%.comp | $(IK2_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(IK2_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc | $(IK2_BUILD)
+	$(NASM) $(IK2_AFLAGS) $< -o $@
+
+$(IK2_BUILD)/ik2_cpu_q2_0.o: $(P10_DIR)/ik2_cpu_q2_0.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc | $(IK2_BUILD)
+	$(NASM) $(IK2_AFLAGS) $< -o $@
+
+$(IK2_BUILD)/ik2_vulkan.o: $(P10_DIR)/ik2_vulkan.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(IK2_SPVS) | $(IK2_BUILD)
+	$(NASM) $(IK2_AFLAGS) $< -o $@
+
+$(IK2_BUILD)/main.o: $(P10_DIR)/main.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc | $(IK2_BUILD)
+	$(NASM) $(IK2_AFLAGS) $< -o $@
+
+$(IK2_TARGET): $(BUILD)/syscalls.o $(IK2_BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(IK2_BUILD)/ik2_cpu_q2_0.o $(IK2_BUILD)/ik2_vulkan.o $(IK2_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(IK2_BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(IK2_BUILD)/ik2_cpu_q2_0.o $(IK2_BUILD)/ik2_vulkan.o $(IK2_BUILD)/main.o -lvulkan -o $@
+
+.PHONY: inkling2-vk inkling2-vk-check
+inkling2-vk: $(IK2_TARGET)
+
+inkling2-vk-check: $(IK2_TARGET)
+	ls -la $(IK2_TARGET)
+	file $(IK2_TARGET)
+	readelf -d $(IK2_TARGET) | grep NEEDED
+	@test "$$(readelf -d $(IK2_TARGET) | grep -c '(NEEDED)')" -eq 1 && readelf -d $(IK2_TARGET) | grep -q '\[libvulkan\.so\.1\]' || { echo "ERROR: expected ONLY NEEDED: libvulkan.so.1" >&2; exit 1; }
+	python3 scripts/check_isa.py --profile avx1 $(IK2_TARGET)
+
+vk-all: inference-vk lfm3-vk gemma4-vk inkling2-vk
+
+vk-check-all: vk-check lfm3-check gemma4-check inkling2-vk-check
