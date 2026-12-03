@@ -120,8 +120,11 @@
 %define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO      40
 %define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO         42
 %define VK_STRUCTURE_TYPE_MEMORY_BARRIER                    46
+%define VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR 1000174000
 
+%define VK_QUEUE_GRAPHICS_BIT                       0x00000001
 %define VK_QUEUE_COMPUTE_BIT                        0x00000002
+%define VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR           512
 %define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT         0x00000001
 %define VK_MEMORY_HOST_VIS_COH                      0x00000006
 
@@ -142,6 +145,7 @@
 
 %define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT        0x00000800
 %define VK_PIPELINE_STAGE_TRANSFER_BIT              0x00001000
+%define VK_ACCESS_SHADER_WRITE_BIT                  0x00000040
 %define VK_ACCESS_SHADER_RW_BITS                    0x00000060
 %define VK_ACCESS_TRANSFER_READ_BIT                 0x00000800
 %define VK_ACCESS_TRANSFER_WRITE_BIT                0x00001000
@@ -155,18 +159,30 @@
 %define VK_INST_CI_P_APP_INFO               24
 %define VK_DEV_QUEUE_CI_SIZE                40
 %define VK_DEV_QUEUE_CI_STYPE               0
+%define VK_DEV_QUEUE_CI_PNEXT               8
 %define VK_DEV_QUEUE_CI_QF_IDX              20
 %define VK_DEV_QUEUE_CI_COUNT               24
 %define VK_DEV_QUEUE_CI_P_PRIORITIES        32
+%define VK_QUEUE_GLOBAL_PRIO_CI_SIZE        24
+%define VK_QUEUE_GLOBAL_PRIO_CI_STYPE       0
+%define VK_QUEUE_GLOBAL_PRIO_CI_PNEXT       8
+%define VK_QUEUE_GLOBAL_PRIO_CI_PRIO        16
 %define VK_DEV_CI_SIZE                      72
 %define VK_DEV_CI_STYPE                     0
 %define VK_DEV_CI_QCI_COUNT                 20
 %define VK_DEV_CI_P_QCI                     24
+%define VK_DEV_CI_EXT_COUNT                 48
+%define VK_DEV_CI_PP_EXT_NAMES              56
 %define VK_QFP_SIZE                         24
 %define VK_QFP_QUEUE_FLAGS                  0
 %define VK_MEM_PROPS_SIZE                   520
 %define VK_MEM_PROPS_TYPE_COUNT             0
 %define VK_MEM_PROPS_TYPES                  4
+%define VK_MEM_TYPE_HEAP_IDX                4
+%define VK_MEM_PROPS_HEAP_COUNT             260
+%define VK_MEM_PROPS_HEAPS                  264
+%define VK_MEM_HEAP_SIZE                    16
+%define VK_MEM_HEAP_SIZE_OFF                0
 %define VK_BUF_CI_SIZE                      56
 %define VK_BUF_CI_STYPE                     0
 %define VK_BUF_CI_BUF_SIZE                  24
@@ -340,4 +356,9 @@
 %define G4S_BOS_ID                          492         ; uint32
 %define G4S_EOS_ID                          496         ; uint32
 %define G4S_N_LAYERS                        500         ; uint32
-%define G4S_STRUCT_SIZE                     512
+; Static reusable command buffers (prefill + decode) and recorded batch tags
+%define G4S_CMD_PREFILL                     504         ; uint64 (VkCommandBuffer)
+%define G4S_CMD_DECODE                      512         ; uint64 (VkCommandBuffer)
+%define G4S_REC_BATCH_PRE                   520         ; uint32 (0 = unrecorded)
+%define G4S_REC_BATCH_DEC                   524         ; uint32 (0 = unrecorded)
+%define G4S_STRUCT_SIZE                     576

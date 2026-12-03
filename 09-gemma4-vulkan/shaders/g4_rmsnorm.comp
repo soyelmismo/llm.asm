@@ -11,23 +11,107 @@ layout(push_constant) uniform PC {
     uint w_f_off;
     uint dim;
     uint batch;
-    uint mode;         // 0=write, 1=out+=norm(in), 2=out=(out+norm(in))*scalar
+    uint mode;         // 0=write, 1=out+=norm(in), 2=out=(out+norm(in))*scalar,
+                       // 3=out+=norm(in,w1) & xn=norm(out,w2),
+                       // 4=out=(out+norm(in,w1))*scalar & xn=norm(out,w2)
     float eps;
     float scalar;
+    uint w2_f_off;     // second RMSNorm weight offset (modes 3, 4)
+    uint xn_f_off;     // second RMSNorm output offset (modes 3, 4)
 };
 
 shared float s_sum[8];
+shared float s_sum2[8];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint b = gl_WorkGroupID.x;
     if (b >= batch) return;
 
-    uint dim4 = dim >> 2; // 640
+    uint dim4 = dim >> 2; // 640 for dim=2560
     uint in4  = (in_f_off >> 2) + b * dim4;
     uint out4 = (out_f_off >> 2) + b * dim4;
     uint w4b  = w_f_off >> 2;
 
+    if (dim4 <= 768u) {
+        // Register-cached fast path (3 vec4/thread max, zero scratch spills)
+        uint i0 = tid;
+        uint i1 = tid + 256u;
+        uint i2 = tid + 512u;
+
+        vec4 v0 = (i0 < dim4) ? a4[in4 + i0] : vec4(0.0);
+        vec4 v1 = (i1 < dim4) ? a4[in4 + i1] : vec4(0.0);
+        vec4 v2 = (i2 < dim4) ? a4[in4 + i2] : vec4(0.0);
+
+        float ss = dot(v0, v0) + dot(v1, v1) + dot(v2, v2);
+        float sg_sum = subgroupAdd(ss);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sum[gl_SubgroupID] = sg_sum;
+        }
+        barrier();
+
+        float total = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) total += s_sum[s];
+        float inv_rms = inversesqrt(total / float(dim) + eps);
+
+        if (mode == 0u) {
+            if (i0 < dim4) a4[out4 + i0] = v0 * inv_rms * w4[w4b + i0];
+            if (i1 < dim4) a4[out4 + i1] = v1 * inv_rms * w4[w4b + i1];
+            if (i2 < dim4) a4[out4 + i2] = v2 * inv_rms * w4[w4b + i2];
+            return;
+        }
+        if (mode == 1u) {
+            if (i0 < dim4) a4[out4 + i0] = a4[out4 + i0] + v0 * inv_rms * w4[w4b + i0];
+            if (i1 < dim4) a4[out4 + i1] = a4[out4 + i1] + v1 * inv_rms * w4[w4b + i1];
+            if (i2 < dim4) a4[out4 + i2] = a4[out4 + i2] + v2 * inv_rms * w4[w4b + i2];
+            return;
+        }
+        if (mode == 2u) {
+            if (i0 < dim4) a4[out4 + i0] = (a4[out4 + i0] + v0 * inv_rms * w4[w4b + i0]) * scalar;
+            if (i1 < dim4) a4[out4 + i1] = (a4[out4 + i1] + v1 * inv_rms * w4[w4b + i1]) * scalar;
+            if (i2 < dim4) a4[out4 + i2] = (a4[out4 + i2] + v2 * inv_rms * w4[w4b + i2]) * scalar;
+            return;
+        }
+
+        // Fused modes 3 & 4: compute updated out in registers, write out, then norm(out, w2) -> xn
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        vec4 r2 = vec4(0.0);
+        float sc = (mode == 4u) ? scalar : 1.0;
+
+        if (i0 < dim4) {
+            r0 = (a4[out4 + i0] + v0 * inv_rms * w4[w4b + i0]) * sc;
+            a4[out4 + i0] = r0;
+        }
+        if (i1 < dim4) {
+            r1 = (a4[out4 + i1] + v1 * inv_rms * w4[w4b + i1]) * sc;
+            a4[out4 + i1] = r1;
+        }
+        if (i2 < dim4) {
+            r2 = (a4[out4 + i2] + v2 * inv_rms * w4[w4b + i2]) * sc;
+            a4[out4 + i2] = r2;
+        }
+
+        float ss2 = dot(r0, r0) + dot(r1, r1) + dot(r2, r2);
+        float sg_sum2 = subgroupAdd(ss2);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sum2[gl_SubgroupID] = sg_sum2;
+        }
+        barrier();
+
+        float total2 = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) total2 += s_sum2[s];
+        float inv_rms2 = inversesqrt(total2 / float(dim) + eps);
+
+        uint w2b = w2_f_off >> 2;
+        uint xn4 = (xn_f_off >> 2) + b * dim4;
+        if (i0 < dim4) a4[xn4 + i0] = r0 * inv_rms2 * w4[w2b + i0];
+        if (i1 < dim4) a4[xn4 + i1] = r1 * inv_rms2 * w4[w2b + i1];
+        if (i2 < dim4) a4[xn4 + i2] = r2 * inv_rms2 * w4[w2b + i2];
+        return;
+    }
+
+    // Generic fallback for dim4 > 768
     float ss = 0.0;
     for (uint i = tid; i < dim4; i += 256u) {
         vec4 v = a4[in4 + i];

@@ -3,12 +3,12 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
-layout(set = 0, binding = 1) buffer Arena { float a[]; };
+layout(set = 0, binding = 1) buffer ArenaU { uint au[]; };
 
 layout(push_constant) uniform PC {
-    uint mod_ple_off;  // [B, 42*256] projected from h
-    uint tok_ple_off;  // [B, 42*256] uploaded from host RAM PLE lookup
-    uint out_ple_off;  // [B, 42*256] combined per-layer inputs
+    uint mod_ple_off;  // [B, 42*256] projected from h (float32 words)
+    uint tok_ple_off;  // [B, 1512] raw Q4_0 PLE rows (5376B nibbles + 672B fp16 scales)
+    uint out_ple_off;  // [B, 42*256] combined per-layer inputs (float32 words)
     uint norm_w_off;   // per_layer_proj_norm word offset (256 F32)
     uint n_layers;     // 42
     uint ple_dim;      // 256
@@ -23,7 +23,7 @@ void main() {
     uint slice_idx = gl_WorkGroupID.x; // 0 .. B*42 - 1
     uint base = slice_idx * ple_dim;
 
-    float v = a[mod_ple_off + base + tid] * inv_sqrt_d;
+    float v = uintBitsToFloat(au[mod_ple_off + base + tid]) * inv_sqrt_d;
     float ss = subgroupAdd(v * v);
     if (gl_SubgroupInvocationID == 0u) {
         s_sum[gl_SubgroupID] = ss;
@@ -34,6 +34,17 @@ void main() {
     float inv_rms = inversesqrt(total / float(ple_dim) + eps);
 
     float mod_n = v * inv_rms * uintBitsToFloat(w[norm_w_off + tid]);
-    float tok_v = a[tok_ple_off + base + tid] * 16.0; // sqrt(256) = 16.0
-    a[out_ple_off + base + tid] = (mod_n + tok_v) * 0.7071067811865475;
+
+    // On-GPU Q4_0 dequantization of per-layer token embedding row (1512 uint32 = 6048B/token)
+    uint b = slice_idx / n_layers;
+    uint l = slice_idx - b * n_layers;
+    uint d = l * ple_dim + tid;
+    uint row_base = tok_ple_off + b * 1512u;
+    uint qw = au[row_base + (d >> 3)];
+    int q = int((qw >> ((d & 7u) * 4u)) & 0xFu) - 8;
+    uint blk = d >> 5;
+    float sc = unpackHalf2x16(au[row_base + 1344u + (blk >> 1)])[blk & 1u];
+    float tok_v = float(q) * sc * 16.0; // sqrt(256) = 16.0
+
+    au[out_ple_off + base + tid] = floatBitsToUint((mod_n + tok_v) * 0.7071067811865475);
 }

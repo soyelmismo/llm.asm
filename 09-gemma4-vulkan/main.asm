@@ -248,6 +248,13 @@ _start:
     call    tok_encode_bpe
     inc     rax                         ; +1 for BOS
     mov     r15, rax                    ; n_prompt_toks
+    ; Clamp prompt length to cap_full so pos < cap_full
+    lea     rbx, [g_g4]
+    mov     rax, [rbx + G4S_CAP_FULL]
+    cmp     r15, rax
+    jbe     .p_cap_ok
+    mov     r15, rax
+.p_cap_ok:
 
     ; Prefill prompt tokens (batch=1, seq=0, pos=0..n_prompt-1)
     call    sys_clock_ns
@@ -291,6 +298,10 @@ _start:
     xor     r13d, r13d                  ; gen_count = 0
 .gen_loop:
     cmp     r13, [opt_gen]
+    jae     .gen_done
+    ; Validate pos < cap_full before stepping
+    lea     rbx, [g_g4]
+    cmp     rbp, [rbx + G4S_CAP_FULL]
     jae     .gen_done
 
     ; Check EOS (1 or 106)
@@ -344,13 +355,19 @@ _start:
 .run_bench:
     mov     r14, [opt_conc]             ; B
     mov     r15, [opt_prompt_len]       ; P per stream
-    ; Clamp P + gen <= cap_full
+    ; Clamp P + gen <= cap_full (guard against unsigned underflow)
     lea     rbx, [g_g4]
     mov     rax, [rbx + G4S_CAP_FULL]
+    cmp     rax, [opt_gen]
+    jbe     .plen_underflow
     sub     rax, [opt_gen]
     cmp     r15, rax
     jbe     .plen_ok
     mov     r15, rax
+    jmp     .plen_ok
+.plen_underflow:
+    mov     r15, 1
+    jmp     .plen_min
 .plen_ok:
     cmp     r15, 1
     jae     .plen_min
@@ -370,7 +387,49 @@ _start:
     mov     [t_prefill_start], rax
 
     xor     ebp, ebp                    ; pos = 0..P-1
+    ; Fast-path: for conc==1, chunk prefill by 8 positions while pos + 8 < P and pos + 8 <= 512 (100% causally exact!)
+    cmp     r14, 1
+    jne     .bp_loop
+.bp_c1_chunk:
+    lea     rax, [rbp + 8]
+    cmp     rax, r15
+    jae     .bp_loop                    ; leave final 1..8 toks for single-step (final token computes logits)
+    cmp     rax, 512
+    ja      .bp_loop                    ; SWA ring wraps at 512 -> exact single-step above 512
+    xor     ecx, ecx
+.bp_c1_fill:
+    lea     edx, [ebp + ecx]
+    mov     eax, edx
+    imul    eax, 31
+    and     eax, 0x3FFF
+    add     eax, 100
+    test    edx, edx
+    jnz     .bp_c1_tok_ok
+    mov     eax, 2
+.bp_c1_tok_ok:
+    mov     [batch_toks + rcx * 4], eax
+    mov     dword [batch_seqs + rcx * 4], 0
+    mov     [batch_poss + rcx * 4], edx
+    inc     ecx
+    cmp     ecx, 8
+    jb      .bp_c1_fill
+
+    lea     rdi, [batch_toks]
+    lea     rsi, [batch_seqs]
+    lea     rdx, [batch_poss]
+    mov     ecx, 8
+    xor     r8d, r8d                    ; compute_logits = 0
+    lea     r9, [batch_out]
+    call    g4_vk_step_batch
+    test    rax, rax
+    js      .err_step
+
+    add     ebp, 8
+    jmp     .bp_c1_chunk
+
 .bp_loop:
+    cmp     rbp, r15
+    jae     .bp_done
     xor     ecx, ecx
 .bp_fill:
     ; Distinct deterministic tokens per stream & pos (valid vocab IDs 100..50000)
@@ -407,6 +466,7 @@ _start:
     inc     ebp
     cmp     rbp, r15
     jb      .bp_loop
+.bp_done:
 
     call    sys_clock_ns
     sub     rax, [t_prefill_start]
@@ -419,6 +479,9 @@ _start:
     xor     r13, r13                    ; gen step = 0..G-1
 .bd_loop:
     cmp     r13, [opt_gen]
+    jae     .bd_done
+    lea     rbx, [g_g4]
+    cmp     rbp, [rbx + G4S_CAP_FULL]
     jae     .bd_done
 
     xor     ecx, ecx
