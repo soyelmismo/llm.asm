@@ -1,0 +1,132 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Round 11: Vectorized unpackSnorm4x8 Q8_0 FlashDecoding (4x faster at 32K!)
+//   hd=256 (SWA):  64 lanes x 1 vec4 = 256 floats (1 uint32 K word + 1 uint32 V word per lane!)
+//   hd=512 (FULL): 64 lanes x 2 vec4 = 512 floats (2 uint32 K words + 2 uint32 V words per lane!)
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) readonly buffer ArenaR { float af[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+layout(set = 0, binding = 3) readonly buffer KVCache { uint kv[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;        // [B, q_stride] in arena_buf (multiple of 4)
+    uint q_stride;     // multiple of 4
+    uint out_off;      // [B, n_heads * head_dim] in arena_buf (multiple of 4)
+    uint pos_ids_off;
+    uint seq_ids_off;
+    uint kv_layer_off;
+    uint seq_stride_w;
+    uint head_dim;     // 256 or 512
+    uint n_heads;      // 8
+    uint n_kv_heads;   // 2
+    uint cap_pos;      // 512 (SWA) or max_seq_per_slot (FULL)
+    uint is_swa;
+};
+
+shared float s_m[4];
+shared float s_l[4];
+shared vec4 s_acc0[4][64];
+shared vec4 s_acc1[4][64];
+
+void main() {
+    uint h = gl_WorkGroupID.x;      // 0..7
+    uint b = gl_WorkGroupID.y;      // 0..B-1
+    uint lane = gl_LocalInvocationID.x; // 0..63
+    uint wy = gl_LocalInvocationID.y;   // 0..3
+
+    uint hd = head_dim;
+    bool is_512 = (hd == 512u);
+    uint pos = floatBitsToUint(af[pos_ids_off + b]);
+    uint seq = floatBitsToUint(af[seq_ids_off + b]);
+    uint kvh = h >> 2; // 8 / 2 = 4 Q heads per KV head
+
+    uint n_blks = hd >> 5;
+    uint hd4 = hd >> 2; // 64 or 128 uint32 words
+    uint vec_words = hd4 + (n_blks >> 1); // 68 or 136
+    uint half_seq_w = seq_stride_w >> 1;
+    uint k_base = kv_layer_off + seq * seq_stride_w + kvh * cap_pos * vec_words;
+    uint v_base = k_base + half_seq_w;
+
+    // Load Q into 1 or 2 vec4s (pre-scaled by 127.0 so unpackSnorm4x8(kw)*sc == exact int8*sc!)
+    uint q4_base = (q_off + b * q_stride + h * hd) >> 2;
+    vec4 q0 = a4[q4_base + lane] * 127.0;
+    vec4 q1 = is_512 ? (a4[q4_base + 64u + lane] * 127.0) : vec4(0.0);
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    uint blk0 = lane >> 3;           // 0..7 (8 vec4s = 32 floats per Q8_0 block!)
+    uint sc0_w = blk0 >> 1;          // 0..3
+    bool sc0_hi = (blk0 & 1u) != 0u;
+    uint blk1 = (64u + lane) >> 3;   // 8..15
+    uint sc1_w = blk1 >> 1;          // 4..7
+    bool sc1_hi = (blk1 & 1u) != 0u;
+
+    uint total_steps = (is_swa != 0u) ? min(pos + 1u, cap_pos) : (pos + 1u);
+    float m = -1e30;
+    float l = 0.0;
+
+    for (uint step = wy; step < total_steps; step += 4u) {
+        uint kv_off = k_base + step * vec_words;
+        uint sc_off = kv_off + hd4;
+
+        vec2 ks0 = unpackHalf2x16(kv[sc_off + sc0_w]);
+        float ksc0 = sc0_hi ? ks0.y : ks0.x;
+        float dot_p = dot(q0, unpackSnorm4x8(kv[kv_off + lane])) * ksc0;
+
+        if (is_512) {
+            vec2 ks1 = unpackHalf2x16(kv[sc_off + sc1_w]);
+            float ksc1 = sc1_hi ? ks1.y : ks1.x;
+            dot_p += dot(q1, unpackSnorm4x8(kv[kv_off + 64u + lane])) * ksc1;
+        }
+        float score = subgroupAdd(dot_p);
+
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        uint vv_off = v_base + step * vec_words;
+        uint vsc_off = vv_off + hd4;
+        vec2 vs0 = unpackHalf2x16(kv[vsc_off + sc0_w]);
+        float vsc0 = (sc0_hi ? vs0.y : vs0.x) * (127.0 * p);
+        acc0 = acc0 * alpha + unpackSnorm4x8(kv[vv_off + lane]) * vsc0;
+
+        if (is_512) {
+            vec2 vs1 = unpackHalf2x16(kv[vsc_off + sc1_w]);
+            float vsc1 = (sc1_hi ? vs1.y : vs1.x) * (127.0 * p);
+            acc1 = acc1 * alpha + unpackSnorm4x8(kv[vv_off + 64u + lane]) * vsc1;
+        }
+    }
+
+    if (lane == 0u) {
+        s_m[wy] = m;
+        s_l[wy] = l;
+    }
+    s_acc0[wy][lane] = acc0;
+    if (is_512) s_acc1[wy][lane] = acc1;
+    barrier();
+
+    if (wy == 0u) {
+        float mg = -1e30;
+        for (uint k = 0u; k < 4u; k++) if (s_l[k] > 0.0) mg = max(mg, s_m[k]);
+        float lg = 0.0;
+        float w_k[4];
+        for (uint k = 0u; k < 4u; k++) {
+            w_k[k] = (s_l[k] > 0.0) ? exp(s_m[k] - mg) : 0.0;
+            lg += s_l[k] * w_k[k];
+        }
+        float inv_lg = (lg > 0.0) ? (1.0 / lg) : 0.0;
+        uint out4 = (out_off + b * (n_heads * hd) + h * hd) >> 2;
+        vec4 sum0 = s_acc0[0][lane] * w_k[0] + s_acc0[1][lane] * w_k[1]
+                  + s_acc0[2][lane] * w_k[2] + s_acc0[3][lane] * w_k[3];
+        a4[out4 + lane] = sum0 * inv_lg;
+        if (is_512) {
+            vec4 sum1 = s_acc1[0][lane] * w_k[0] + s_acc1[1][lane] * w_k[1]
+                      + s_acc1[2][lane] * w_k[2] + s_acc1[3][lane] * w_k[3];
+            a4[out4 + 64u + lane] = sum1 * inv_lg;
+        }
+    }
+}

@@ -342,3 +342,61 @@ else
 	python3 scripts/check_isa.py --profile avx1 $(LFM3_TARGET)
 endif
 endif
+
+# --- Phase 9: Gemma 4 E4B 32K Batched Vulkan GPU Engine (Pure x86-64 NASM + Vulkan 1.3 SPIR-V, zero libc) ---
+P9_DIR           := 09-gemma4-vulkan
+G4_BUILD         := $(BUILD)/gemma4
+G4_SHADER_SRC    := $(P9_DIR)/shaders
+G4_SHADER_OUT    := $(G4_BUILD)/shaders
+G4_SHADERS       := g4_embed_q4 g4_rmsnorm g4_ple_combine g4_qk_norm_rope_kv g4_gqa_attn g4_geglu g4_argmax
+G4_GEMM_SPVS     := $(G4_SHADER_OUT)/g4_q4_gemm_b1.spv $(G4_SHADER_OUT)/g4_q4_gemm_b4.spv $(G4_SHADER_OUT)/g4_q4_gemm_b8.spv $(G4_SHADER_OUT)/g4_lmhead_argmax_b1.spv $(G4_SHADER_OUT)/g4_lmhead_argmax_b4.spv $(G4_SHADER_OUT)/g4_lmhead_argmax_b8.spv
+G4_SPVS          := $(patsubst %,$(G4_SHADER_OUT)/%.spv,$(G4_SHADERS)) $(G4_GEMM_SPVS)
+G4_TARGET        := $(BUILD)/asm-gemma4-vk
+G4_AFLAGS        := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P9_DIR)/ -I$(G4_SHADER_OUT)/
+
+$(G4_BUILD):
+	mkdir -p $(G4_BUILD)
+
+$(G4_SHADER_OUT):
+	mkdir -p $(G4_SHADER_OUT)
+
+$(G4_SHADER_OUT)/%.spv: $(G4_SHADER_SRC)/%.comp | $(G4_SHADER_OUT)
+	glslc --target-env=vulkan1.3 -O $< -o $@.tmp && spirv-opt -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+
+$(G4_SHADER_OUT)/g4_q4_gemm_b%.spv: $(G4_SHADER_SRC)/g4_q4_gemm.comp | $(G4_SHADER_OUT)
+	glslc --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && spirv-opt -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+
+$(G4_SHADER_OUT)/g4_lmhead_argmax_b%.spv: $(G4_SHADER_SRC)/g4_lmhead_argmax.comp | $(G4_SHADER_OUT)
+	glslc --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && spirv-opt -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G4_BUILD)/g4_vulkan.o: $(P9_DIR)/g4_vulkan.asm $(P9_DIR)/g4_constants.inc $(SHARED_DIR)/constants.inc $(G4_SPVS) | $(G4_BUILD)
+	$(NASM) $(G4_AFLAGS) $< -o $@
+
+$(G4_BUILD)/main.o: $(P9_DIR)/main.asm $(P9_DIR)/g4_constants.inc $(SHARED_DIR)/constants.inc | $(G4_BUILD)
+	$(NASM) $(G4_AFLAGS) $< -o $@
+
+$(G4_TARGET): $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(G4_BUILD)/g4_vulkan.o $(G4_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(G4_BUILD)/g4_vulkan.o $(G4_BUILD)/main.o -lvulkan -o $@
+
+.PHONY: gemma4-vk gemma4-check
+gemma4-vk: $(G4_TARGET)
+
+gemma4-check: $(G4_TARGET)
+	ls -la $(G4_TARGET)
+	file $(G4_TARGET)
+	readelf -d $(G4_TARGET) | grep NEEDED || true
+ifeq ($(AVX1),1)
+ifeq ($(F16C),1)
+	python3 scripts/check_isa.py --profile ivybridge $(G4_TARGET)
+else
+	python3 scripts/check_isa.py --profile avx1 $(G4_TARGET)
+endif
+endif

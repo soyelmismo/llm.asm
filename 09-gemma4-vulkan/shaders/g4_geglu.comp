@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+
+layout(push_constant) uniform PC {
+    uint gate_off;
+    uint up_off;
+    uint out_off;
+    uint gate_stride;
+    uint up_stride;
+    uint out_stride;
+    uint width;        // 10240 (FFN) or 256 (PLE)
+    uint batch;
+};
+
+vec4 gelu_tanh4(vec4 x) {
+    vec4 inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x; // vec4 index
+    uint b = gl_WorkGroupID.y;
+    uint w4 = width >> 2;
+    if (i >= w4 || b >= batch) return;
+
+    vec4 g = a4[(gate_off >> 2) + b * (gate_stride >> 2) + i];
+    vec4 u = a4[(up_off   >> 2) + b * (up_stride   >> 2) + i];
+    a4[(out_off >> 2) + b * (out_stride >> 2) + i] = gelu_tanh4(g) * u;
+}

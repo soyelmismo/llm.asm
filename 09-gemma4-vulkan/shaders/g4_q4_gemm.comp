@@ -1,0 +1,253 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Round 14: Precomputed s_zp in LDS + bitfieldExtract + 100% coalesced full-word weight reads!
+#ifndef BATCH
+#define BATCH 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer ArenaR { vec4 a4[]; };
+layout(set = 0, binding = 1) writeonly buffer ArenaW { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off;
+    uint x_off;
+    uint y_off;
+    uint N;
+    uint K;
+    uint batch;
+    uint x_stride;
+    uint y_stride;
+};
+
+#if BATCH == 4
+shared vec4  s_x[4][64];
+shared float s_zp[4][64];
+#elif BATCH == 8
+shared vec4  s_x[8][64];
+shared float s_zp[8][64];
+#endif
+
+void unpack_u4_8(uint rb, uint sb, uint qw_idx, uint sc_idx, bool hi_sc,
+                 out vec4 wa, out vec4 wb, out float sc) {
+    uint qw = w[rb + qw_idx];
+    vec2 sc2 = unpackHalf2x16(w[sb + sc_idx]);
+    sc = hi_sc ? sc2.y : sc2.x;
+    wa = vec4(
+        float(bitfieldExtract(qw,  0, 4)),
+        float(bitfieldExtract(qw,  4, 4)),
+        float(bitfieldExtract(qw,  8, 4)),
+        float(bitfieldExtract(qw, 12, 4)));
+    wb = vec4(
+        float(bitfieldExtract(qw, 16, 4)),
+        float(bitfieldExtract(qw, 20, 4)),
+        float(bitfieldExtract(qw, 24, 4)),
+        float(bitfieldExtract(qw, 28, 4)));
+}
+
+void unpack_u4_4(uint rb, uint sb, uint qw_idx, uint shift16, uint sc_idx, bool hi_sc,
+                 out vec4 wa, out float sc) {
+    uint qw = w[rb + qw_idx] >> shift16;
+    vec2 sc2 = unpackHalf2x16(w[sb + sc_idx]);
+    sc = hi_sc ? sc2.y : sc2.x;
+    wa = vec4(
+        float(bitfieldExtract(qw,  0, 4)),
+        float(bitfieldExtract(qw,  4, 4)),
+        float(bitfieldExtract(qw,  8, 4)),
+        float(bitfieldExtract(qw, 12, 4)));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wy   = gl_LocalInvocationID.y;
+    uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+
+    uint q_words_per_row = K >> 3;
+    uint s_words_per_row = K >> 6;
+    uint row_stride_w = q_words_per_row + s_words_per_row;
+    uint x_off4 = x_off >> 2;
+    uint x_str4 = x_stride >> 2;
+
+#if BATCH == 1
+    uint row0 = wg_idx * 16u + wy * 4u;
+    if (row0 >= N) return;
+    uint rb0 = w_off + row0 * row_stride_w;
+    uint sb0 = rb0 + q_words_per_row;
+    uint rb1 = rb0 + row_stride_w, sb1 = sb0 + row_stride_w;
+    uint rb2 = rb1 + row_stride_w, sb2 = sb1 + row_stride_w;
+    uint rb3 = rb2 + row_stride_w, sb3 = sb2 + row_stride_w;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint k = 0u; k < K; k += 512u) {
+        uint kk = k + lane * 8u;
+        if (kk < K) {
+            uint k4 = x_off4 + (kk >> 2);
+            vec4 xv0 = a4[k4];
+            vec4 xv1 = a4[k4 + 1u];
+            float zp = -8.0 * (xv0.x + xv0.y + xv0.z + xv0.w + xv1.x + xv1.y + xv1.z + xv1.w);
+            uint qw_idx = kk >> 3;
+            uint blk = kk >> 5;
+            uint sc_idx = blk >> 1;
+            bool hi_sc = (blk & 1u) != 0u;
+            vec4 wa, wb; float sc;
+
+            unpack_u4_8(rb0, sb0, qw_idx, sc_idx, hi_sc, wa, wb, sc);
+            acc0 += (dot(wa, xv0) + dot(wb, xv1) + zp) * sc;
+            unpack_u4_8(rb1, sb1, qw_idx, sc_idx, hi_sc, wa, wb, sc);
+            acc1 += (dot(wa, xv0) + dot(wb, xv1) + zp) * sc;
+            unpack_u4_8(rb2, sb2, qw_idx, sc_idx, hi_sc, wa, wb, sc);
+            acc2 += (dot(wa, xv0) + dot(wb, xv1) + zp) * sc;
+            unpack_u4_8(rb3, sb3, qw_idx, sc_idx, hi_sc, wa, wb, sc);
+            acc3 += (dot(wa, xv0) + dot(wb, xv1) + zp) * sc;
+        }
+    }
+    acc0 = subgroupAdd(acc0); acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2); acc3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        a[y_off + row0]      = acc0;
+        a[y_off + row0 + 1u] = acc1;
+        a[y_off + row0 + 2u] = acc2;
+        a[y_off + row0 + 3u] = acc3;
+    }
+
+#elif BATCH == 4
+    // 4 rows/Wave64 -> 16 rows/WG, 5KB LDS (s_x + precomputed s_zp), 100% coalesced!
+    uint row0 = wg_idx * 16u + wy * 4u;
+    bool valid = (row0 < N);
+    uint rb0 = w_off + row0 * row_stride_w;
+    uint sb0 = rb0 + q_words_per_row;
+    uint rb1 = rb0 + row_stride_w, sb1 = sb0 + row_stride_w;
+    uint rb2 = rb1 + row_stride_w, sb2 = sb1 + row_stride_w;
+    uint rb3 = rb2 + row_stride_w, sb3 = sb2 + row_stride_w;
+    uint shift16 = (lane & 1u) * 16u;
+
+    float r0b0=0.0, r0b1=0.0, r0b2=0.0, r0b3=0.0;
+    float r1b0=0.0, r1b1=0.0, r1b2=0.0, r1b3=0.0;
+    float r2b0=0.0, r2b1=0.0, r2b2=0.0, r2b3=0.0;
+    float r3b0=0.0, r3b1=0.0, r3b2=0.0, r3b3=0.0;
+
+    for (uint k = 0u; k < K; k += 256u) {
+        vec4 v = a4[x_off4 + wy * x_str4 + (k >> 2) + lane];
+        s_x[wy][lane] = v;
+        s_zp[wy][lane] = -8.0 * (v.x + v.y + v.z + v.w);
+        barrier();
+
+        if (valid) {
+            uint kk = k + lane * 4u;
+            uint qw_idx = kk >> 3;
+            uint blk = kk >> 5;
+            uint sc_idx = blk >> 1;
+            bool hi_sc = (blk & 1u) != 0u;
+            vec4 wa; float sc;
+            vec4 x0 = s_x[0][lane]; float zp0 = s_zp[0][lane];
+            vec4 x1 = s_x[1][lane]; float zp1 = s_zp[1][lane];
+            vec4 x2 = s_x[2][lane]; float zp2 = s_zp[2][lane];
+            vec4 x3 = s_x[3][lane]; float zp3 = s_zp[3][lane];
+
+            unpack_u4_4(rb0, sb0, qw_idx, shift16, sc_idx, hi_sc, wa, sc);
+            r0b0 += (dot(wa, x0) + zp0) * sc;
+            r0b1 += (dot(wa, x1) + zp1) * sc;
+            r0b2 += (dot(wa, x2) + zp2) * sc;
+            r0b3 += (dot(wa, x3) + zp3) * sc;
+
+            unpack_u4_4(rb1, sb1, qw_idx, shift16, sc_idx, hi_sc, wa, sc);
+            r1b0 += (dot(wa, x0) + zp0) * sc;
+            r1b1 += (dot(wa, x1) + zp1) * sc;
+            r1b2 += (dot(wa, x2) + zp2) * sc;
+            r1b3 += (dot(wa, x3) + zp3) * sc;
+
+            unpack_u4_4(rb2, sb2, qw_idx, shift16, sc_idx, hi_sc, wa, sc);
+            r2b0 += (dot(wa, x0) + zp0) * sc;
+            r2b1 += (dot(wa, x1) + zp1) * sc;
+            r2b2 += (dot(wa, x2) + zp2) * sc;
+            r2b3 += (dot(wa, x3) + zp3) * sc;
+
+            unpack_u4_4(rb3, sb3, qw_idx, shift16, sc_idx, hi_sc, wa, sc);
+            r3b0 += (dot(wa, x0) + zp0) * sc;
+            r3b1 += (dot(wa, x1) + zp1) * sc;
+            r3b2 += (dot(wa, x2) + zp2) * sc;
+            r3b3 += (dot(wa, x3) + zp3) * sc;
+        }
+        barrier();
+    }
+
+    if (valid) {
+        r0b0=subgroupAdd(r0b0); r0b1=subgroupAdd(r0b1); r0b2=subgroupAdd(r0b2); r0b3=subgroupAdd(r0b3);
+        r1b0=subgroupAdd(r1b0); r1b1=subgroupAdd(r1b1); r1b2=subgroupAdd(r1b2); r1b3=subgroupAdd(r1b3);
+        r2b0=subgroupAdd(r2b0); r2b1=subgroupAdd(r2b1); r2b2=subgroupAdd(r2b2); r2b3=subgroupAdd(r2b3);
+        r3b0=subgroupAdd(r3b0); r3b1=subgroupAdd(r3b1); r3b2=subgroupAdd(r3b2); r3b3=subgroupAdd(r3b3);
+        if (lane == 0u) {
+            uint y0 = y_off + row0;
+            a[y0]=r0b0; a[y0+1u]=r1b0; a[y0+2u]=r2b0; a[y0+3u]=r3b0; y0 += y_stride;
+            a[y0]=r0b1; a[y0+1u]=r1b1; a[y0+2u]=r2b1; a[y0+3u]=r3b1; y0 += y_stride;
+            a[y0]=r0b2; a[y0+1u]=r1b2; a[y0+2u]=r2b2; a[y0+3u]=r3b2; y0 += y_stride;
+            a[y0]=r0b3; a[y0+1u]=r1b3; a[y0+2u]=r2b3; a[y0+3u]=r3b3;
+        }
+    }
+
+#else
+    // BATCH == 8: 2 rows/Wave64 -> 8 rows/WG, K+=256 (0 branch!), 10KB LDS (s_x + s_zp), 4 sg/SIMD!
+    uint row0 = wg_idx * 8u + wy * 2u;
+    bool valid = (row0 < N);
+    uint rb0 = w_off + row0 * row_stride_w;
+    uint sb0 = rb0 + q_words_per_row;
+    uint rb1 = rb0 + row_stride_w, sb1 = sb0 + row_stride_w;
+    uint shift16 = (lane & 1u) * 16u;
+
+    float r0b0=0.0, r0b1=0.0, r0b2=0.0, r0b3=0.0, r0b4=0.0, r0b5=0.0, r0b6=0.0, r0b7=0.0;
+    float r1b0=0.0, r1b1=0.0, r1b2=0.0, r1b3=0.0, r1b4=0.0, r1b5=0.0, r1b6=0.0, r1b7=0.0;
+
+    for (uint k = 0u; k < K; k += 256u) {
+        uint g_c = (k >> 2) + lane;
+        vec4 v0 = a4[x_off4 + wy * x_str4 + g_c];
+        s_x[wy][lane] = v0;
+        s_zp[wy][lane] = -8.0 * (v0.x + v0.y + v0.z + v0.w);
+        vec4 v4 = a4[x_off4 + (wy + 4u) * x_str4 + g_c];
+        s_x[wy + 4u][lane] = v4;
+        s_zp[wy + 4u][lane] = -8.0 * (v4.x + v4.y + v4.z + v4.w);
+        barrier();
+
+        if (valid) {
+            uint kk = k + lane * 4u;
+            uint qw_idx = kk >> 3;
+            uint blk = kk >> 5;
+            uint sc_idx = blk >> 1;
+            bool hi_sc = (blk & 1u) != 0u;
+            vec4 wa0, wa1; float sc0, sc1;
+            unpack_u4_4(rb0, sb0, qw_idx, shift16, sc_idx, hi_sc, wa0, sc0);
+            unpack_u4_4(rb1, sb1, qw_idx, shift16, sc_idx, hi_sc, wa1, sc1);
+
+            vec4 xv; float zp;
+            xv=s_x[0][lane]; zp=s_zp[0][lane]; r0b0+=(dot(wa0,xv)+zp)*sc0; r1b0+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[1][lane]; zp=s_zp[1][lane]; r0b1+=(dot(wa0,xv)+zp)*sc0; r1b1+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[2][lane]; zp=s_zp[2][lane]; r0b2+=(dot(wa0,xv)+zp)*sc0; r1b2+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[3][lane]; zp=s_zp[3][lane]; r0b3+=(dot(wa0,xv)+zp)*sc0; r1b3+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[4][lane]; zp=s_zp[4][lane]; r0b4+=(dot(wa0,xv)+zp)*sc0; r1b4+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[5][lane]; zp=s_zp[5][lane]; r0b5+=(dot(wa0,xv)+zp)*sc0; r1b5+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[6][lane]; zp=s_zp[6][lane]; r0b6+=(dot(wa0,xv)+zp)*sc0; r1b6+=(dot(wa1,xv)+zp)*sc1;
+            xv=s_x[7][lane]; zp=s_zp[7][lane]; r0b7+=(dot(wa0,xv)+zp)*sc0; r1b7+=(dot(wa1,xv)+zp)*sc1;
+        }
+        barrier();
+    }
+
+    if (valid) {
+        r0b0=subgroupAdd(r0b0); r0b1=subgroupAdd(r0b1); r0b2=subgroupAdd(r0b2); r0b3=subgroupAdd(r0b3);
+        r0b4=subgroupAdd(r0b4); r0b5=subgroupAdd(r0b5); r0b6=subgroupAdd(r0b6); r0b7=subgroupAdd(r0b7);
+        r1b0=subgroupAdd(r1b0); r1b1=subgroupAdd(r1b1); r1b2=subgroupAdd(r1b2); r1b3=subgroupAdd(r1b3);
+        r1b4=subgroupAdd(r1b4); r1b5=subgroupAdd(r1b5); r1b6=subgroupAdd(r1b6); r1b7=subgroupAdd(r1b7);
+        if (lane == 0u) {
+            uint y0 = y_off + row0;
+            a[y0]=r0b0; a[y0+1u]=r1b0; y0 += y_stride;
+            a[y0]=r0b1; a[y0+1u]=r1b1; y0 += y_stride;
+            a[y0]=r0b2; a[y0+1u]=r1b2; y0 += y_stride;
+            a[y0]=r0b3; a[y0+1u]=r1b3; y0 += y_stride;
+            a[y0]=r0b4; a[y0+1u]=r1b4; y0 += y_stride;
+            a[y0]=r0b5; a[y0+1u]=r1b5; y0 += y_stride;
+            a[y0]=r0b6; a[y0+1u]=r1b6; y0 += y_stride;
+            a[y0]=r0b7; a[y0+1u]=r1b7;
+        }
+    }
+#endif
+}

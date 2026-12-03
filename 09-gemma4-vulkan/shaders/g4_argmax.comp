@@ -1,0 +1,50 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) readonly buffer ArenaU { uint au[]; };
+layout(set = 0, binding = 2) writeonly buffer Readback { uint rb[]; };
+
+layout(push_constant) uniform PC {
+    uint pairs_off;    // uint offset in ArenaU
+    uint n_pairs;      // 16384 (B=1,4) or 32768 (B=8)
+    uint batch;        // B
+};
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    if (b >= batch) return;
+
+    uint base = pairs_off + b * (n_pairs * 2u);
+    float best_v = -3.4e38;
+    uint  best_i = 0u;
+
+    for (uint i = tid; i < n_pairs; i += 256u) {
+        float v = uintBitsToFloat(au[base + i * 2u]);
+        uint  idx = au[base + i * 2u + 1u];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            if (s_val[tid + stride] > s_val[tid] ||
+                (s_val[tid + stride] == s_val[tid] && s_idx[tid + stride] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + stride];
+                s_idx[tid] = s_idx[tid + stride];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        rb[b] = s_idx[0];
+    }
+}

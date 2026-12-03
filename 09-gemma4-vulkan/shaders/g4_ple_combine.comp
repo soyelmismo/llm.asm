@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint mod_ple_off;  // [B, 42*256] projected from h
+    uint tok_ple_off;  // [B, 42*256] uploaded from host RAM PLE lookup
+    uint out_ple_off;  // [B, 42*256] combined per-layer inputs
+    uint norm_w_off;   // per_layer_proj_norm word offset (256 F32)
+    uint n_layers;     // 42
+    uint ple_dim;      // 256
+    float inv_sqrt_d;  // 1 / sqrt(2560)
+    float eps;         // 1e-6
+};
+
+shared float s_sum[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint slice_idx = gl_WorkGroupID.x; // 0 .. B*42 - 1
+    uint base = slice_idx * ple_dim;
+
+    float v = a[mod_ple_off + base + tid] * inv_sqrt_d;
+    float ss = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = ss;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) total += s_sum[s];
+    float inv_rms = inversesqrt(total / float(ple_dim) + eps);
+
+    float mod_n = v * inv_rms * uintBitsToFloat(w[norm_w_off + tid]);
+    float tok_v = a[tok_ple_off + base + tid] * 16.0; // sqrt(256) = 16.0
+    a[out_ple_off + base + tid] = (mod_n + tok_v) * 0.7071067811865475;
+}

@@ -1,0 +1,57 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4 w4[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+
+layout(push_constant) uniform PC {
+    uint in_f_off;
+    uint out_f_off;
+    uint w_f_off;
+    uint dim;
+    uint batch;
+    uint mode;         // 0=write, 1=out+=norm(in), 2=out=(out+norm(in))*scalar
+    float eps;
+    float scalar;
+};
+
+shared float s_sum[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    if (b >= batch) return;
+
+    uint dim4 = dim >> 2; // 640
+    uint in4  = (in_f_off >> 2) + b * dim4;
+    uint out4 = (out_f_off >> 2) + b * dim4;
+    uint w4b  = w_f_off >> 2;
+
+    float ss = 0.0;
+    for (uint i = tid; i < dim4; i += 256u) {
+        vec4 v = a4[in4 + i];
+        ss += dot(v, v);
+    }
+
+    float sg_sum = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) total += s_sum[s];
+    float inv_rms = inversesqrt(total / float(dim) + eps);
+
+    for (uint i = tid; i < dim4; i += 256u) {
+        vec4 nv = a4[in4 + i] * inv_rms * w4[w4b + i];
+        if (mode == 0u) {
+            a4[out4 + i] = nv;
+        } else if (mode == 1u) {
+            a4[out4 + i] = a4[out4 + i] + nv;
+        } else {
+            a4[out4 + i] = (a4[out4 + i] + nv) * scalar;
+        }
+    }
+}
