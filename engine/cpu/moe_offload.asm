@@ -123,6 +123,7 @@ eng_cpu_moe_run_misses:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                      ; 6 pushes + 8B -> 16B aligned
 
     mov     rbp, [rel moe_ops_ptr]      ; rbp = EngMoeOps*
     test    rbp, rbp
@@ -461,6 +462,7 @@ eng_cpu_moe_run_misses:
     vzeroupper
 
     mov     [rel moe_grp_count], r13
+    mov     [rel moe_grp_limit], r13
 
     call    eng_tp_get_n_threads
     mov     rbx, rax                    ; rbx = n_threads
@@ -469,7 +471,20 @@ eng_cpu_moe_run_misses:
     cmp     r13, rbx
     jb      .row_parallel_loop
 
-    ; Group-parallel dispatch (n_groups >= n_threads)
+    ; B == 1 tail-balance split: run full multiples of n_threads group-parallel,
+    ; then run the remaining 1..(n_threads-1) groups row-parallel after .reduce_tls.
+    cmp     qword [rel moe_job_B], 1
+    jne     .gp_dispatch
+    mov     rax, r13
+    xor     edx, edx
+    div     rbx
+    test    rdx, rdx
+    jz      .gp_dispatch
+    imul    rax, rbx
+    mov     [rel moe_grp_limit], rax
+
+.gp_dispatch:
+    ; Group-parallel dispatch (groups 0 .. moe_grp_limit - 1)
     mov     dword [rel moe_grp_next], 0
     mov     dword [rel moe_tp_mode], 0
     lea     rdi, [rel moe_run_worker_slice]
@@ -477,11 +492,12 @@ eng_cpu_moe_run_misses:
     jmp     .reduce_tls
 
 ; ----------------------------------------------------------------------------
-; Row-parallel path (n_groups < n_threads): split rows across all threads
+; Row-parallel path (n_groups < n_threads, or B == 1 tail): split rows across all threads
 ; ----------------------------------------------------------------------------
 .row_parallel_loop:
     xor     r14d, r14d                  ; g = 0
     mov     r15, [rel moe_grp_count]
+.row_parallel_tail:
     lea     rbx, [rel moe_tls_scr]      ; shared scratch base for row-parallel
 .rp_grp_lp:
     cmp     r14, r15
@@ -602,11 +618,16 @@ eng_cpu_moe_run_misses:
     jmp     .red_tid
 .red_done:
     vzeroupper
+    mov     r14, [rel moe_grp_limit]
+    mov     r15, [rel moe_grp_count]
+    cmp     r14, r15
+    jb      .row_parallel_tail
 
 .ret_zero_vzu:
     vzeroupper
 .ret_zero:
     xor     eax, eax
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -653,7 +674,7 @@ moe_run_worker_slice:
     lea     rax, [rel moe_tls_scr]
     add     r13, rax                    ; r13 = scratch base for tid
 
-    mov     r15, [rel moe_grp_count]
+    mov     r15, [rel moe_grp_limit]
     xor     r14d, r14d                  ; zeroed_tls_flag
 
 .grp_dyn_lp:
@@ -950,6 +971,7 @@ moe_job_x_in:       resq 1
 moe_job_y_out:      resq 1
 moe_job_B:          resq 1
 moe_grp_count:      resq 1
+moe_grp_limit:      resq 1
 
 alignb 64
 moe_grp_next:       resd 1

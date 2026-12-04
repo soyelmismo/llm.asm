@@ -2,17 +2,19 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 // ============================================================================
-// vk_q8_gemv.comp — Shared Q8_0 Matrix-Vector Multiply (4 rows/WG, Wave64)
+// vk_q8_gemv.comp — Shared Q8_0 Matrix-Vector Multiply (4 rows/Wave64, 4 rows/WG)
 //   - Supports FP16 (packed 2x16) or FP32 per-32-element block scales
+//   - Shared vec4 x loads in registers across 4 rows (4x less x traffic + 4x ILP)
 //   - Optional residual accumulate (add_to_y != 0)
 //   - Subgroup reduction with automatic Wave32 LDS fallback
 //   - Dispatch: vkCmdDispatch(cmd, (M + 3) / 4, 1, 1)
 // ============================================================================
 
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
-layout(set = 0, binding = 1) buffer Arena { float a[]; };
+layout(set = 0, binding = 1) readonly buffer ArenaR { vec4 a4[]; };
+layout(set = 0, binding = 1) buffer ArenaW { float a[]; };
 
 layout(push_constant) uniform PC {
     uint w_off;         // +0x00: word offset of Q8_0 weights in weights_buf
@@ -27,79 +29,132 @@ layout(push_constant) uniform PC {
 
 shared float smem[4][2];
 
+float dot4_i8(int q, vec4 xv) {
+    return dot(vec4(
+        float(bitfieldExtract(q,  0, 8)),
+        float(bitfieldExtract(q,  8, 8)),
+        float(bitfieldExtract(q, 16, 8)),
+        float(bitfieldExtract(q, 24, 8))
+    ), xv);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint local_row = gl_LocalInvocationID.y;
-    uint row = gl_WorkGroupID.x * 4u + local_row;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= M) return;
 
-    float acc = 0.0;
-    bool active_row = (row < M);
+    uint r0 = row0;
+    uint r1 = (row0 + 1u < M) ? (row0 + 1u) : row0;
+    uint r2 = (row0 + 2u < M) ? (row0 + 2u) : row0;
+    uint r3 = (row0 + 3u < M) ? (row0 + 3u) : row0;
 
-    if (active_row) {
-        uint row_base = w_off + row * row_stride;
-        uint sc_base = row_base + (K >> 2u);
-        bool is_fp16 = (scale_is_fp16 != 0u);
+    uint rb0 = w_off + r0 * row_stride;
+    uint rb1 = w_off + r1 * row_stride;
+    uint rb2 = w_off + r2 * row_stride;
+    uint rb3 = w_off + r3 * row_stride;
 
-        for (uint k_base = 0u; k_base < K; k_base += 1024u) {
-            uint k = k_base + (tid << 4u);
-            if (k < K) {
-                uint q_idx = row_base + (k >> 2u);
-                int q0 = int(w[q_idx + 0u]);
-                int q1 = int(w[q_idx + 1u]);
-                int q2 = int(w[q_idx + 2u]);
-                int q3 = int(w[q_idx + 3u]);
+    uint k_words = K >> 2u;
+    uint sb0 = rb0 + k_words;
+    uint sb1 = rb1 + k_words;
+    uint sb2 = rb2 + k_words;
+    uint sb3 = rb3 + k_words;
 
-                uint blk = k >> 5u;
-                uint sc_raw = w[sc_base + (is_fp16 ? (blk >> 1u) : blk)];
-                uint xi = x_off + k;
+    bool is_fp16 = (scale_is_fp16 != 0u);
+    uint x_off4 = x_off >> 2u;
 
-                float s0 = float(bitfieldExtract(q0,  0, 8)) * a[xi +  0u]
-                         + float(bitfieldExtract(q0,  8, 8)) * a[xi +  1u]
-                         + float(bitfieldExtract(q0, 16, 8)) * a[xi +  2u]
-                         + float(bitfieldExtract(q0, 24, 8)) * a[xi +  3u];
-                float s1 = float(bitfieldExtract(q1,  0, 8)) * a[xi +  4u]
-                         + float(bitfieldExtract(q1,  8, 8)) * a[xi +  5u]
-                         + float(bitfieldExtract(q1, 16, 8)) * a[xi +  6u]
-                         + float(bitfieldExtract(q1, 24, 8)) * a[xi +  7u];
-                float s2 = float(bitfieldExtract(q2,  0, 8)) * a[xi +  8u]
-                         + float(bitfieldExtract(q2,  8, 8)) * a[xi +  9u]
-                         + float(bitfieldExtract(q2, 16, 8)) * a[xi + 10u]
-                         + float(bitfieldExtract(q2, 24, 8)) * a[xi + 11u];
-                float s3 = float(bitfieldExtract(q3,  0, 8)) * a[xi + 12u]
-                         + float(bitfieldExtract(q3,  8, 8)) * a[xi + 13u]
-                         + float(bitfieldExtract(q3, 16, 8)) * a[xi + 14u]
-                         + float(bitfieldExtract(q3, 24, 8)) * a[xi + 15u];
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
 
-                float sc;
-                if (is_fp16) {
-                    vec2 sc2 = unpackHalf2x16(sc_raw);
-                    sc = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
-                } else {
-                    sc = uintBitsToFloat(sc_raw);
-                }
+    for (uint k_base = 0u; k_base < K; k_base += 1024u) {
+        uint k = k_base + (tid << 4u);
+        if (k < K) {
+            uint xi4 = x_off4 + (k >> 2u);
+            vec4 x0 = a4[xi4 + 0u];
+            vec4 x1 = a4[xi4 + 1u];
+            vec4 x2 = a4[xi4 + 2u];
+            vec4 x3 = a4[xi4 + 3u];
 
-                acc += ((s0 + s1) + (s2 + s3)) * sc;
-            }
+            uint kw = k >> 2u;
+            uint blk = k >> 5u;
+            uint sc_off = is_fp16 ? (blk >> 1u) : blk;
+            bool hi_half = (blk & 1u) != 0u;
+
+            // Row 0
+            int q00 = int(w[rb0 + kw + 0u]);
+            int q01 = int(w[rb0 + kw + 1u]);
+            int q02 = int(w[rb0 + kw + 2u]);
+            int q03 = int(w[rb0 + kw + 3u]);
+            uint sr0 = w[sb0 + sc_off];
+
+            // Row 1
+            int q10 = int(w[rb1 + kw + 0u]);
+            int q11 = int(w[rb1 + kw + 1u]);
+            int q12 = int(w[rb1 + kw + 2u]);
+            int q13 = int(w[rb1 + kw + 3u]);
+            uint sr1 = w[sb1 + sc_off];
+
+            // Row 2
+            int q20 = int(w[rb2 + kw + 0u]);
+            int q21 = int(w[rb2 + kw + 1u]);
+            int q22 = int(w[rb2 + kw + 2u]);
+            int q23 = int(w[rb2 + kw + 3u]);
+            uint sr2 = w[sb2 + sc_off];
+
+            // Row 3
+            int q30 = int(w[rb3 + kw + 0u]);
+            int q31 = int(w[rb3 + kw + 1u]);
+            int q32 = int(w[rb3 + kw + 2u]);
+            int q33 = int(w[rb3 + kw + 3u]);
+            uint sr3 = w[sb3 + sc_off];
+
+            float sc0 = is_fp16 ? (hi_half ? unpackHalf2x16(sr0).y : unpackHalf2x16(sr0).x) : uintBitsToFloat(sr0);
+            float sc1 = is_fp16 ? (hi_half ? unpackHalf2x16(sr1).y : unpackHalf2x16(sr1).x) : uintBitsToFloat(sr1);
+            float sc2 = is_fp16 ? (hi_half ? unpackHalf2x16(sr2).y : unpackHalf2x16(sr2).x) : uintBitsToFloat(sr2);
+            float sc3 = is_fp16 ? (hi_half ? unpackHalf2x16(sr3).y : unpackHalf2x16(sr3).x) : uintBitsToFloat(sr3);
+
+            acc0 += ((dot4_i8(q00, x0) + dot4_i8(q01, x1)) + (dot4_i8(q02, x2) + dot4_i8(q03, x3))) * sc0;
+            acc1 += ((dot4_i8(q10, x0) + dot4_i8(q11, x1)) + (dot4_i8(q12, x2) + dot4_i8(q13, x3))) * sc1;
+            acc2 += ((dot4_i8(q20, x0) + dot4_i8(q21, x1)) + (dot4_i8(q22, x2) + dot4_i8(q23, x3))) * sc2;
+            acc3 += ((dot4_i8(q30, x0) + dot4_i8(q31, x1)) + (dot4_i8(q32, x2) + dot4_i8(q33, x3))) * sc3;
         }
     }
 
-    float sum = subgroupAdd(acc);
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = subgroupAdd(acc1);
+    float sum2 = subgroupAdd(acc2);
+    float sum3 = subgroupAdd(acc3);
+
     if (gl_SubgroupSize < 64u) {
         if (subgroupElect()) {
-            smem[local_row][tid >> 5u] = sum;
+            uint sg = tid >> 5u;
+            smem[0][sg] = sum0;
+            smem[1][sg] = sum1;
+            smem[2][sg] = sum2;
+            smem[3][sg] = sum3;
         }
         barrier();
         if (tid == 0u) {
-            sum = smem[local_row][0] + smem[local_row][1];
+            sum0 = smem[0][0] + smem[0][1];
+            sum1 = smem[1][0] + smem[1][1];
+            sum2 = smem[2][0] + smem[2][1];
+            sum3 = smem[3][0] + smem[3][1];
         }
     }
 
-    if (active_row && tid == 0u) {
-        uint yi = y_off + row;
+    if (tid == 0u) {
+        uint yi = y_off + row0;
         if (add_to_y != 0u) {
-            a[yi] += sum;
+            a[yi + 0u] += sum0;
+            if (row0 + 1u < M) a[yi + 1u] += sum1;
+            if (row0 + 2u < M) a[yi + 2u] += sum2;
+            if (row0 + 3u < M) a[yi + 3u] += sum3;
         } else {
-            a[yi] = sum;
+            a[yi + 0u] = sum0;
+            if (row0 + 1u < M) a[yi + 1u] = sum1;
+            if (row0 + 2u < M) a[yi + 2u] = sum2;
+            if (row0 + 3u < M) a[yi + 3u] = sum3;
         }
     }
 }
