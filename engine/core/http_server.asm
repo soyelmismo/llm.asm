@@ -2642,6 +2642,64 @@ srv_step_active_batch:
     test    r12d, r12d
     jz      .done
 
+    ; Auto-chunked prefill via FN_STEP_BATCH for multi-slot models without FN_PREFILL_CHUNK:
+    ; When 1 active slot is in prefill (n_prefill == 1 && n_decode == 0) with rem >= 2
+    ; and g_srv_max_slots > 1, pack up to min(rem, g_srv_max_slots) consecutive tokens
+    ; of the same seq_id into g_srv_batch_{toks,seqs,poss,sids} in one FN_STEP_BATCH call.
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_STEP_BATCH], 0
+    je      .done
+    cmp     r12d, 1
+    jne     .call_step_batch
+    mov     r10, [rel g_srv_max_slots]
+    cmp     r10, 1
+    jbe     .call_step_batch
+
+    lea     rax, [rel g_srv_batch_sids]
+    mov     r11d, [rax]                 ; sid (= seq_id)
+    mov     rbp, r11
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
+    mov     eax, [rbp + SLOT_CONN_IDX]
+    shl     rax, 9
+    add     rax, [rel g_srv_conns]      ; rax = Conn*
+    mov     rdx, [rbp + SLOT_PROMPT_POS] ; start_pos
+    mov     rsi, [rax + CONN_PROMPT_TOK_LEN]
+    cmp     rdx, rsi
+    jae     .call_step_batch            ; decode slot, not prefill
+    mov     rcx, rsi
+    sub     rcx, rdx                    ; rem = prompt_tok_len - start_pos
+    cmp     rcx, 2
+    jb      .call_step_batch            ; rem < 2 -> single token already packed at [0]
+    cmp     rcx, r10
+    jbe     .auto_pf_cap_ok
+    mov     rcx, r10                    ; C = min(rem, g_srv_max_slots)
+.auto_pf_cap_ok:
+    mov     r8, [rax + CONN_PROMPT_TOKS]
+    mov     r12d, 1                     ; k = 1 .. C-1 (index 0 already packed)
+.auto_pf_pack_lp:
+    cmp     r12, rcx
+    jae     .auto_pf_pack_done
+    lea     r9, [rdx + r12]             ; pos_k = start_pos + k
+    mov     edi, [r8 + r9 * 4]          ; prompt_toks[pos_k]
+    lea     rbx, [rel g_srv_batch_toks]
+    mov     [rbx + r12 * 4], edi
+    lea     rbx, [rel g_srv_batch_seqs]
+    mov     [rbx + r12 * 4], r11d
+    lea     rbx, [rel g_srv_batch_poss]
+    mov     [rbx + r12 * 4], r9d
+    lea     rbx, [rel g_srv_batch_sids]
+    mov     [rbx + r12 * 4], r11d
+    inc     r12d
+    jmp     .auto_pf_pack_lp
+.auto_pf_pack_done:
+    ; r12d = C; need_logits = 1 iff last token of chunk is last token of prompt
+    xor     r13d, r13d
+    lea     r9, [rdx + rcx]
+    cmp     r9, rsi
+    jne     .call_step_batch
+    mov     r13d, 1
+
 .call_step_batch:
     ; 2. Call ops->FN_STEP_BATCH(toks, seqs, poss, B, need_logits, out_toks)
     mov     rax, [rel g_srv_ops]

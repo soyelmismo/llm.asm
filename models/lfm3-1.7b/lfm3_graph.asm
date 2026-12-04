@@ -83,6 +83,7 @@ global lfm3_vk_export_snapshot
 global lfm3_vk_import_snapshot
 global lfm3_vk_forward
 global lfm3_vk_prefill_batch
+global lfm3_vk_prefill_chunk
 global lfm3_vk_free
 
 ; Q4_0 (fp16 scales): 18B per 32 weights = 36B (9 words) per 64 weights (K % 64 == 0)
@@ -2356,6 +2357,128 @@ lfm3_finish_logits:
     pop     r12
     ret
 
+
+
+; ============================================================================
+; int64 lfm3_vk_prefill_chunk(uint32 seq_id [edi], const uint32 *toks [rsi],
+;                             uint32 start_pos [edx], uint32 count [ecx],
+;                             uint32 need_last_logits [r8d], uint32 *out_tok [r9])
+; Chunked prefill wrapper for EMO_FN_PREFILL_CHUNK / SERVE_OPS_FN_PREFILL_CHUNK.
+; Single-slot model: validates seq_id == 0, loops in chunks of LFM3_BATCH_MAX (64).
+; Returns 0 on success (writing argmax token to *out_tok if need_last_logits != 0
+; and out_tok != NULL), or -1 on error.
+; ============================================================================
+lfm3_vk_prefill_chunk:
+    test    edi, edi
+    jnz     .pfc_err_fast               ; LFM3 supports only seq_id == 0
+    test    ecx, ecx
+    jz      .pfc_ok_fast                ; count == 0 -> no-op success
+    test    rsi, rsi
+    jz      .pfc_err_fast               ; NULL tokens ptr
+
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; 6 pushes(48) + 24 + ret(8) = 80 (16B aligned)
+    ;   [rsp +  0] : uint32 need_last_logits
+    ;   [rsp +  4] : uint32 last_tok
+    ;   [rsp +  8] : uint32 *out_tok
+    sub     rsp, 24
+
+    mov     r12, rsi                    ; const uint32 *toks
+    mov     ebx, edx                    ; uint64 cur_pos (zero-extended)
+    mov     r13d, ecx                   ; uint64 total count (zero-extended)
+    mov     [rsp + 0], r8d              ; need_last_logits
+    mov     dword [rsp + 4], 0          ; last_tok = 0
+    mov     [rsp + 8], r9               ; out_tok
+    xor     ebp, ebp                    ; done = 0
+
+.pfc_lp:
+    cmp     rbp, r13
+    jae     .pfc_done
+
+    mov     r14, r13
+    sub     r14, rbp                    ; rem = count - done
+    cmp     r14, LFM3_BATCH_MAX
+    jbe     .pfc_chunk_ok
+    mov     r14d, LFM3_BATCH_MAX
+.pfc_chunk_ok:
+    xor     ecx, ecx                    ; compute_logits_last = 0
+    lea     r15, [rbp + r14]            ; next_done = done + chunk
+    cmp     r15, r13
+    jne     .pfc_dispatch
+    mov     ecx, [rsp + 0]              ; final chunk: use need_last_logits
+.pfc_dispatch:
+    lea     rdi, [r12 + rbp * 4]        ; &toks[done]
+    cmp     r14, 1
+    je      .pfc_single
+
+    ; lfm3_vk_prefill_batch(tokens [rdi], count [rsi], start_pos [rdx],
+    ;                       compute_logits_last [ecx], copy_logits_to_cpu [r8d=0])
+    mov     rsi, r14
+    mov     rdx, rbx
+    xor     r8d, r8d
+    call    lfm3_vk_prefill_batch
+    cmp     eax, 0xFFFFFFFF
+    je      .pfc_err
+    mov     [rsp + 4], eax
+    jmp     .pfc_next
+
+.pfc_single:
+    ; lfm3_vk_forward(token_id [edi], pos [rsi], compute_logits [edx], copy_logits [ecx=0])
+    mov     edi, [rdi]
+    mov     rsi, rbx
+    mov     edx, ecx
+    xor     ecx, ecx
+    call    lfm3_vk_forward
+    cmp     eax, 0xFFFFFFFF
+    je      .pfc_err
+    mov     [rsp + 4], eax
+
+.pfc_next:
+    mov     rbp, r15                    ; done += chunk
+    add     rbx, r14                    ; cur_pos += chunk
+    jmp     .pfc_lp
+
+.pfc_done:
+    cmp     dword [rsp + 0], 0
+    je      .pfc_ret_ok
+    mov     rax, [rsp + 8]              ; out_tok
+    test    rax, rax
+    jz      .pfc_ret_ok
+    mov     ecx, [rsp + 4]              ; last_tok
+    mov     [rax], ecx
+.pfc_ret_ok:
+    xor     eax, eax
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.pfc_err:
+    mov     rax, -1
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.pfc_ok_fast:
+    xor     eax, eax
+    ret
+.pfc_err_fast:
+    mov     rax, -1
+    ret
 
 ; ============================================================================
 ; void lfm3_vk_free(void)

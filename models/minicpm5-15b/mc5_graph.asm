@@ -77,6 +77,8 @@ extern eng_vk_dispatch_3d
 extern eng_vk_dispatch_q4_gemm
 extern eng_vk_dispatch_rmsnorm
 extern eng_vk_dispatch_lmhead_argmax
+extern eng_vk_kv_xfer
+extern eng_vk_kv_copy_slot
 
 extern eng_strata_init
 extern eng_strata_reset
@@ -816,8 +818,8 @@ mc5_vk_kv_page_bytes:
 ;                        uint32 n_toks [edx], void *dst_ram [rcx])
 ; int64 mc5_vk_import_kv(uint32 seq_id [edi], uint32 pos_start [esi],
 ;                        uint32 n_toks [edx], const void *src_ram [rcx])
-; Copies 28 contiguous per-layer KV slices between MC5S_KV_BUF and host RAM:
-;   - export (is_import=0): via 8 MiB HOST_CACHED MC5S_READBACK_BUF (fast CPU reads)
+; Delegates 28-layer KV export/import to shared eng_vk_kv_xfer:
+;   - export (is_import=0): via 32 MiB HOST_CACHED MC5S_READBACK_BUF (fast CPU reads)
 ;   - import (is_import=1): via 32 MiB WC MC5S_STAGING_BUF (fast CPU writes)
 ; ============================================================================
 mc5_vk_export_kv:
@@ -828,273 +830,93 @@ mc5_vk_import_kv:
     mov     r8d, 1                      ; is_import = 1
 
 _mc5_vk_xfer_kv:
-    push    rbx
-    push    rbp
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    ; Frame (72B; 8B ret + 6 pushes + 72B = 128B -> 16B aligned):
-    ;   [rsp +  0] : uint64 tok_b
-    ;   [rsp +  8] : uint64 layer_stride_b
-    ;   [rsp + 16] : uint64 seq_off_b
-    ;   [rsp + 24] : uint64 max_blk_toks
-    ;   [rsp + 32] : uint64 layer_chunk_b
-    ;   [rsp + 40] : uint64 block_total_b
-    ;   [rsp + 48] : uint64 pos_off_b
-    ;   [rsp + 56] : uint32 is_import
-    ;   [rsp + 60] : uint32 blk_toks
-    ;   [rsp + 64] : uint64 pad
-    sub     rsp, 72
+    sub     rsp, EKV_STRUCT_SIZE + 8    ; 88B (+ 8B ret = 96B -> 16B aligned)
 
-    lea     rbx, [g_mc5]
     test    edx, edx
     jz      .ok
     test    rcx, rcx
     jz      .err_args
 
-    mov     eax, edi                    ; seq_id
-    cmp     rax, [rbx + MC5S_N_SLOTS]
+    lea     r11, [g_mc5]
+    mov     eax, edi                    ; seq_id (zero-extended)
+    cmp     rax, [r11 + MC5S_N_SLOTS]
     jae     .err_args
-    mov     r9d, esi                    ; pos_start
-    mov     r10d, edx                   ; n_toks
+    mov     r9d, esi                    ; pos_start (zero-extended)
+    mov     r10d, edx                   ; n_toks (zero-extended)
     add     r9, r10
-    cmp     r9, [rbx + MC5S_CAP_PER_SLOT]
+    cmp     r9, [r11 + MC5S_CAP_PER_SLOT]
     ja      .err_args
 
-    mov     [rsp + 56], r8d             ; is_import
-    mov     r12, [rbx + MC5S_CMD_DEC_B8] ; aux cmd buffer
-    test    r12, r12
-    jz      .fail
+    lea     rax, [r11 + MC5S_VKCTX]
+    mov     [rsp + EKV_VKRT_PTR], rax
+    mov     rax, [r11 + MC5S_KV_BUF]
+    mov     [rsp + EKV_KV_BUF], rax
 
-    mov     r13, rcx                    ; cur_ram
-    mov     r14d, esi                   ; cur_pos (zero-extended)
-    mov     r15d, edx                   ; rem_toks (zero-extended)
-
-    ; Precompute strides & max_blk_toks = floor(buf_bytes / (tok_b * 28))
-    ; (export uses MC5S_READBACK_BUF = 8 MiB HOST_CACHED; import uses MC5S_STAGING_BUF = 32 MiB WC)
-    mov     rcx, [rbx + MC5S_KV_TOK_STRIDE_W]
-    shl     rcx, 2
-    mov     [rsp + 0], rcx              ; tok_b
-
-    mov     rax, [rbx + MC5S_KV_LAYER_STRIDE_W]
+    test    r8d, r8d
+    jnz     .use_staging
+    mov     rax, [r11 + MC5S_READBACK_BUF]
+    mov     [rsp + EKV_XFER_BUF], rax
+    mov     rax, [r11 + MC5S_READBACK_PTR]
+    mov     [rsp + EKV_XFER_PTR], rax
+    mov     qword [rsp + EKV_XFER_CAP], MC5_RB_TOTAL_BYTES
+    jmp     .xfer_buf_set
+.use_staging:
+    mov     rax, [r11 + MC5S_STAGING_BUF]
+    mov     [rsp + EKV_XFER_BUF], rax
+    mov     rax, [r11 + MC5S_STAGING_PTR]
+    mov     [rsp + EKV_XFER_PTR], rax
+    mov     qword [rsp + EKV_XFER_CAP], MC5_STAGING_BYTES
+.xfer_buf_set:
+    mov     rax, [r11 + MC5S_CMD_DEC_B8]
+    mov     [rsp + EKV_CMD_BUF], rax
+    mov     dword [rsp + EKV_N_LAYERS], MC5_N_LAYERS
+    mov     rax, [r11 + MC5S_KV_TOK_STRIDE_W]
     shl     rax, 2
-    mov     [rsp + 8], rax              ; layer_stride_b
-
-    mov     rax, [rbx + MC5S_KV_SEQ_STRIDE_W]
+    mov     [rsp + EKV_TOK_STRIDE_B], eax
+    mov     rax, [r11 + MC5S_KV_SEQ_STRIDE_W]
     shl     rax, 2
-    mov     ebp, edi                    ; seq_id (zero-extended)
-    imul    rax, rbp
-    mov     [rsp + 16], rax             ; seq_off_b
+    mov     [rsp + EKV_SEQ_STRIDE_B], rax
+    mov     rax, [r11 + MC5S_KV_LAYER_STRIDE_W]
+    shl     rax, 2
+    mov     [rsp + EKV_LAYER_STRIDE_B], rax
+    mov     qword [rsp + EKV_BASE_OFF_B], 0
 
-    imul    rcx, MC5_N_LAYERS           ; bytes per token across all 28 layers
-    mov     rax, MC5_RB_TOTAL_BYTES
-    mov     rdx, MC5_STAGING_BYTES
-    cmp     dword [rsp + 56], 0
-    cmovne  rax, rdx
-    xor     edx, edx
-    div     rcx                         ; rax = max_blk_toks
-    test    rax, rax
-    jz      .fail
-    mov     [rsp + 24], rax             ; max_blk_toks
-
-.blk_lp:
-    test    r15, r15
-    jz      .ok
-
-    mov     rax, [rsp + 24]             ; max_blk_toks
-    cmp     r15, rax
-    cmovb   rax, r15                    ; blk_toks = min(rem_toks, max_blk_toks)
-    mov     [rsp + 60], eax
-
-    imul    rax, [rsp + 0]              ; layer_chunk_b = blk_toks * tok_b
-    mov     [rsp + 32], rax
-    imul    rax, MC5_N_LAYERS           ; block_total_b = layer_chunk_b * 28
-    mov     [rsp + 40], rax
-
-    mov     rax, r14                    ; cur_pos
-    imul    rax, [rsp + 0]              ; pos_off_b = cur_pos * tok_b
-    mov     [rsp + 48], rax
-
-    cmp     dword [rsp + 56], 0
-    je      .do_export
-
-    ; --- IMPORT: cur_ram -> STAGING_PTR, then 28 VkBufferCopy STAGING -> KV ---
-    mov     rdi, [rbx + MC5S_STAGING_PTR]
-    mov     rsi, r13
-    mov     rcx, [rsp + 40]             ; block_total_b
-    mov     rdx, rcx
-    shr     rcx, 3
-    rep     movsq
-    mov     ecx, edx
-    and     ecx, 7
-    rep     movsb
-
-    mov     rdi, r12
-    call    eng_vk_cmd_begin
-    test    rax, rax
-    js      .fail
-
-    mov     rdi, r12
-    mov     esi, MC5_VK_STAGE_HOST_BIT
-    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     ecx, MC5_VK_ACCESS_HOST_WRITE_BIT
-    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
-    call    vkrt_barrier
-
-    xor     ebp, ebp                    ; l = 0..27
-.imp_layer_lp:
-    cmp     ebp, MC5_N_LAYERS
-    jae     .imp_layers_done
-
-    mov     rdx, rbp
-    imul    rdx, [rsp + 32]             ; src_off = l * layer_chunk_b
-    mov     r8, rbp
-    imul    r8, [rsp + 8]               ; l * layer_stride_b
-    add     r8, [rsp + 16]              ; + seq_off_b
-    add     r8, [rsp + 48]              ; + pos_off_b
-
-    mov     rdi, r12
-    mov     rsi, [rbx + MC5S_STAGING_BUF]
-    mov     rcx, [rbx + MC5S_KV_BUF]
-    mov     r9,  [rsp + 32]             ; layer_chunk_b
-    call    eng_vk_cmd_copy
-
-    inc     ebp
-    jmp     .imp_layer_lp
-.imp_layers_done:
-    mov     rdi, r12
-    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     edx, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
-    mov     r8d, VK_ACCESS_SHADER_RW_BITS
-    call    vkrt_barrier
-
-    mov     rdi, r12
-    call    vkEndCommandBuffer wrt ..plt
-    test    eax, eax
-    jnz     .fail
-
-    mov     rdi, rbx
-    mov     rsi, r12
-    call    vkrt_submit_wait
-    test    rax, rax
-    js      .fail
-    jmp     .blk_next
-
-.do_export:
-    ; --- EXPORT: 28 VkBufferCopy KV -> STAGING, submit_wait, then STAGING_PTR -> cur_ram ---
-    mov     rdi, r12
-    call    eng_vk_cmd_begin
-    test    rax, rax
-    js      .fail
-
-    mov     rdi, r12
-    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     ecx, VK_ACCESS_SHADER_WRITE_BIT
-    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
-    call    vkrt_barrier
-
-    xor     ebp, ebp                    ; l = 0..27
-.exp_layer_lp:
-    cmp     ebp, MC5_N_LAYERS
-    jae     .exp_layers_done
-
-    mov     rdx, rbp
-    imul    rdx, [rsp + 8]              ; l * layer_stride_b
-    add     rdx, [rsp + 16]             ; + seq_off_b
-    add     rdx, [rsp + 48]             ; + pos_off_b
-    mov     r8, rbp
-    imul    r8, [rsp + 32]              ; dst_off = l * layer_chunk_b
-
-    mov     rdi, r12
-    mov     rsi, [rbx + MC5S_KV_BUF]
-    mov     rcx, [rbx + MC5S_READBACK_BUF]
-    mov     r9,  [rsp + 32]             ; layer_chunk_b
-    call    eng_vk_cmd_copy
-
-    inc     ebp
-    jmp     .exp_layer_lp
-.exp_layers_done:
-    mov     rdi, r12
-    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     edx, MC5_VK_STAGE_HOST_BIT
-    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
-    mov     r8d, MC5_VK_ACCESS_HOST_READ_BIT
-    call    vkrt_barrier
-
-    mov     rdi, r12
-    call    vkEndCommandBuffer wrt ..plt
-    test    eax, eax
-    jnz     .fail
-
-    mov     rdi, rbx
-    mov     rsi, r12
-    call    vkrt_submit_wait
-    test    rax, rax
-    js      .fail
-
-    mov     rdi, r13                    ; cur_ram
-    mov     rsi, [rbx + MC5S_READBACK_PTR]
-    mov     rcx, [rsp + 40]             ; block_total_b
-    mov     rdx, rcx
-    shr     rcx, 3
-    rep     movsq
-    mov     ecx, edx
-    and     ecx, 7
-    rep     movsb
-
-.blk_next:
-    mov     eax, [rsp + 60]             ; blk_toks
-    add     r14, rax                    ; cur_pos += blk_toks
-    sub     r15, rax                    ; rem_toks -= blk_toks
-    add     r13, [rsp + 40]             ; cur_ram += block_total_b
-    jmp     .blk_lp
+    mov     r9d, r8d                    ; is_import
+    mov     r8, rcx                     ; ram_ptr
+    mov     ecx, edx                    ; n_toks
+    mov     edx, esi                    ; pos_start
+    mov     esi, edi                    ; seq_id
+    mov     rdi, rsp                    ; const EngKvGeom *g
+    call    eng_vk_kv_xfer
+    add     rsp, EKV_STRUCT_SIZE + 8
+    ret
 
 .ok:
     xor     eax, eax
-    jmp     .done
+    add     rsp, EKV_STRUCT_SIZE + 8
+    ret
 .err_args:
     mov     rax, -2
-    jmp     .done
-.fail:
-    mov     rax, -1
-.done:
-    add     rsp, 72
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbp
-    pop     rbx
+    add     rsp, EKV_STRUCT_SIZE + 8
     ret
 
 ; ============================================================================
 ; int64 mc5_vk_copy_kv_slot(uint32 dst_seq [edi], uint32 src_seq [esi],
 ;                           uint32 n_toks [edx])
-; Copies n_toks across all 28 layers directly inside MC5S_KV_BUF in 1 submit.
+; Delegates 28-layer VRAM->VRAM KV slot copy to shared eng_vk_kv_copy_slot.
 ; ============================================================================
 mc5_vk_copy_kv_slot:
-    push    rbx
-    push    rbp
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    sub     rsp, 24                     ; 8B ret + 6 pushes + 24B = 80B -> 16B aligned
-                                        ; [rsp + 0]: layer_stride_b
-                                        ; [rsp + 8]: copy_bytes
+    sub     rsp, EKV_STRUCT_SIZE + 8    ; 88B (+ 8B ret = 96B -> 16B aligned)
 
-    lea     rbx, [g_mc5]
-    mov     eax, edi                    ; dst_seq
-    cmp     rax, [rbx + MC5S_N_SLOTS]
+    lea     r11, [g_mc5]
+    mov     eax, edi                    ; dst_seq (zero-extended)
+    cmp     rax, [r11 + MC5S_N_SLOTS]
     jae     .err_args
-    mov     ecx, esi                    ; src_seq
-    cmp     rcx, [rbx + MC5S_N_SLOTS]
+    mov     ecx, esi                    ; src_seq (zero-extended)
+    cmp     rcx, [r11 + MC5S_N_SLOTS]
     jae     .err_args
-    mov     r8d, edx                    ; n_toks
-    cmp     r8, [rbx + MC5S_CAP_PER_SLOT]
+    mov     r8d, edx                    ; n_toks (zero-extended)
+    cmp     r8, [r11 + MC5S_CAP_PER_SLOT]
     ja      .err_args
 
     test    edx, edx
@@ -1102,91 +924,42 @@ mc5_vk_copy_kv_slot:
     cmp     edi, esi
     je      .ok
 
-    mov     r12, [rbx + MC5S_CMD_DEC_B8] ; aux cmd buffer
-    test    r12, r12
-    jz      .fail
-
-    mov     r13, [rbx + MC5S_KV_SEQ_STRIDE_W]
-    shl     r13, 2                      ; seq_stride_b
-    mov     r14, r13
-    imul    r14, rcx                    ; r14 = src_seq_b
-    mov     r15, r13
-    imul    r15, rax                    ; r15 = dst_seq_b
-
-    mov     rax, [rbx + MC5S_KV_LAYER_STRIDE_W]
+    lea     rax, [r11 + MC5S_VKCTX]
+    mov     [rsp + EKV_VKRT_PTR], rax
+    mov     rax, [r11 + MC5S_KV_BUF]
+    mov     [rsp + EKV_KV_BUF], rax
+    mov     qword [rsp + EKV_XFER_BUF], 0
+    mov     qword [rsp + EKV_XFER_PTR], 0
+    mov     qword [rsp + EKV_XFER_CAP], 0
+    mov     rax, [r11 + MC5S_CMD_DEC_B8]
+    mov     [rsp + EKV_CMD_BUF], rax
+    mov     dword [rsp + EKV_N_LAYERS], MC5_N_LAYERS
+    mov     rax, [r11 + MC5S_KV_TOK_STRIDE_W]
     shl     rax, 2
-    mov     [rsp + 0], rax              ; layer_stride_b
-
-    mov     rax, [rbx + MC5S_KV_TOK_STRIDE_W]
+    mov     [rsp + EKV_TOK_STRIDE_B], eax
+    mov     rax, [r11 + MC5S_KV_SEQ_STRIDE_W]
     shl     rax, 2
-    imul    rax, r8                     ; copy_bytes = n_toks * tok_b
-    mov     [rsp + 8], rax
+    mov     [rsp + EKV_SEQ_STRIDE_B], rax
+    mov     rax, [r11 + MC5S_KV_LAYER_STRIDE_W]
+    shl     rax, 2
+    mov     [rsp + EKV_LAYER_STRIDE_B], rax
+    mov     qword [rsp + EKV_BASE_OFF_B], 0
 
-    mov     rdi, r12
-    call    eng_vk_cmd_begin
-    test    rax, rax
-    js      .fail
-
-    mov     rdi, r12
-    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     ecx, VK_ACCESS_SHADER_WRITE_BIT
-    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
-    call    vkrt_barrier
-
-    xor     ebp, ebp                    ; l = 0..27
-.copy_lp:
-    cmp     ebp, MC5_N_LAYERS
-    jae     .copy_done
-
-    mov     rax, rbp
-    imul    rax, [rsp + 0]              ; l * layer_stride_b
-    lea     rdx, [rax + r14]            ; src_off
-    lea     r8,  [rax + r15]            ; dst_off
-
-    mov     rdi, r12
-    mov     rsi, [rbx + MC5S_KV_BUF]
-    mov     rcx, rsi
-    mov     r9,  [rsp + 8]              ; copy_bytes
-    call    eng_vk_cmd_copy
-
-    inc     ebp
-    jmp     .copy_lp
-.copy_done:
-    mov     rdi, r12
-    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov     edx, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
-    mov     r8d, VK_ACCESS_SHADER_RW_BITS
-    call    vkrt_barrier
-
-    mov     rdi, r12
-    call    vkEndCommandBuffer wrt ..plt
-    test    eax, eax
-    jnz     .fail
-
-    mov     rdi, rbx
-    mov     rsi, r12
-    call    vkrt_submit_wait
-    test    rax, rax
-    js      .fail
+    mov     ecx, edx                    ; n_toks
+    mov     edx, esi                    ; src_seq
+    mov     esi, edi                    ; dst_seq
+    mov     rdi, rsp                    ; const EngKvGeom *g
+    call    eng_vk_kv_copy_slot
+    add     rsp, EKV_STRUCT_SIZE + 8
+    ret
 
 .ok:
     xor     eax, eax
-    jmp     .done
+    add     rsp, EKV_STRUCT_SIZE + 8
+    ret
 .err_args:
     mov     rax, -2
-    jmp     .done
-.fail:
-    mov     rax, -1
-.done:
-    add     rsp, 24
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbp
-    pop     rbx
+    add     rsp, EKV_STRUCT_SIZE + 8
     ret
 
 ; ============================================================================

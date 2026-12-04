@@ -33,40 +33,44 @@ layout(push_constant) uniform PC {
 
 void main() {
     uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
-    uint b = gl_WorkGroupID.y;
-    if (b >= batch || c >= C) return;
-
-    uint seq    = floatBitsToUint(a[seq_ids_off + b]);
-    uint st_idx = state_off + seq * state_seq_stride + c * 3u;
-
-    float x_m3 = a[st_idx + 0u];
-    float x_m2 = a[st_idx + 1u];
-    float x_m1 = a[st_idx + 2u];
-    float x_0  = a[in_off + b * C + c];
+    if (gl_WorkGroupID.y != 0u || c >= C) return;
 
     // Static taps: W_conv[0]=lag3 (x_{t-3}), W_conv[1]=lag2, W_conv[2]=lag1, W_conv[3]=lag0 (x_t)
     vec4 wc = w4[(w_conv_off >> 2u) + c];
-    float y = fma(x_m3, wc.x, fma(x_m2, wc.y, fma(x_m1, wc.z, x_0 * wc.w)));
 
-    float inv_sqrt_s = 0.4472135955; // 1.0 / sqrt(5.0)
-    if (has_dyn != 0u) {
-        // Dynamic taps per head h = c / 128 (reverse lag order: dyn[0]=lag0 .. dyn[3]=lag3)
-        uint h = c >> 7u;
-        uint d_idx = dyn_off + b * 32u + h * 4u;
-        float d0 = a[d_idx + 0u];
-        float d1 = a[d_idx + 1u];
-        float d2 = a[d_idx + 2u];
-        float d3 = a[d_idx + 3u];
-        y += fma(x_0, d0, fma(x_m1, d1, fma(x_m2, d2, x_m3 * d3)));
-        inv_sqrt_s = 0.3333333433; // 1.0 / 3.0
+    // Sequential loop over b = 0..batch-1 so both distinct-seq decode batches and
+    // same-seq auto-chunked prefill batches maintain exact causal conv_state with zero race.
+    for (uint b = 0u; b < batch; ++b) {
+        uint seq    = floatBitsToUint(a[seq_ids_off + b]);
+        uint st_idx = state_off + seq * state_seq_stride + c * 3u;
+
+        float x_m3 = a[st_idx + 0u];
+        float x_m2 = a[st_idx + 1u];
+        float x_m1 = a[st_idx + 2u];
+        float x_0  = a[in_off + b * C + c];
+
+        float y = fma(x_m3, wc.x, fma(x_m2, wc.y, fma(x_m1, wc.z, x_0 * wc.w)));
+
+        float inv_sqrt_s = 0.4472135955; // 1.0 / sqrt(5.0)
+        if (has_dyn != 0u) {
+            // Dynamic taps per head h = c / 128 (reverse lag order: dyn[0]=lag0 .. dyn[3]=lag3)
+            uint h = c >> 7u;
+            uint d_idx = dyn_off + b * 32u + h * 4u;
+            float d0 = a[d_idx + 0u];
+            float d1 = a[d_idx + 1u];
+            float d2 = a[d_idx + 2u];
+            float d3 = a[d_idx + 3u];
+            y += fma(x_0, d0, fma(x_m1, d1, fma(x_m2, d2, x_m3 * d3)));
+            inv_sqrt_s = 0.3333333433; // 1.0 / 3.0
+        }
+
+        a[out_off + b * C + c] = (x_0 + y) * inv_sqrt_s;
+
+        // Shift causal conv_state to [x_{t-2}, x_{t-1}, x_t]
+        a[st_idx + 0u] = x_m2;
+        a[st_idx + 1u] = x_m1;
+        a[st_idx + 2u] = x_0;
     }
-
-    a[out_off + b * C + c] = (x_0 + y) * inv_sqrt_s;
-
-    // Shift causal conv_state to [x_{t-2}, x_{t-1}, x_t]
-    a[st_idx + 0u] = x_m2;
-    a[st_idx + 1u] = x_m1;
-    a[st_idx + 2u] = x_0;
 }
 
 #elif SHORTCONV_MODE == 1

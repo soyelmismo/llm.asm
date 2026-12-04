@@ -10,6 +10,7 @@ default rel
 
 %include "constants.inc"
 %include "g4_constants.inc"
+%include "vk_dispatch.inc"
 
 extern sys_openat_ro
 extern sys_close
@@ -46,6 +47,7 @@ extern eng_vk_dispatch_3d
 extern eng_vk_dispatch_3d_nobarrier
 extern eng_vk_dispatch_q4_gemm
 extern eng_vk_dispatch_lmhead_argmax
+extern eng_vk_kv_copy_slot
 
 extern vkEndCommandBuffer
 
@@ -56,6 +58,7 @@ global g4_model_free
 global g4_vk_init
 global g4_vk_free
 global g4_vk_step_batch
+global g4_vk_copy_kv_slot
 
 section .text
 
@@ -1154,6 +1157,147 @@ g4_vk_step_batch:
 ; ============================================================================
 ; Embedded SPIR-V Shaders (9 shared vk_*.spv + 4 Gemma-4-specific g4_*.spv)
 ; ============================================================================
+; ============================================================================
+; int64 g4_vk_copy_kv_slot(uint32 dst_seq [edi], uint32 src_seq [esi],
+;                          uint32 n_toks [edx])
+; VRAM-to-VRAM CoW copy of both SWA (20 unique layers, 520-slot ring) and
+; FULL (4 unique layers, 4 head/KV sub-buffers per slot) KV cache regions
+; from src_seq into dst_seq via shared eng_vk_kv_copy_slot.
+; Returns 0 on success, -1 on error.
+; ============================================================================
+g4_vk_copy_kv_slot:
+    test    edx, edx
+    jz      .ckv_ok_fast
+    cmp     edi, esi
+    je      .ckv_ok_fast
+
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; 6 pushes(48) + 88 + ret(8) = 144 (16B aligned)
+    ;   [rsp +  0..79] : EngKvGeom (80 bytes)
+    ;   [rsp + 80..87] : uint64 full_sub_stride_b (= cap_full * 136 * 4)
+    sub     rsp, 88
+
+    lea     rbx, [rel g_g4]
+    mov     r12d, edi                   ; dst_seq (zero-extended)
+    mov     r13d, esi                   ; src_seq (zero-extended)
+    mov     r14d, edx                   ; n_toks  (zero-extended)
+
+    ; Validate slot indices and initialized Vulkan handles
+    cmp     r12, [rbx + G4S_N_SLOTS]
+    jae     .ckv_err
+    cmp     r13, [rbx + G4S_N_SLOTS]
+    jae     .ckv_err
+    cmp     qword [rbx + G4S_KV_BUF], 0
+    je      .ckv_err
+    cmp     qword [rbx + G4S_CMD_PREFILL], 0
+    je      .ckv_err
+
+    ; Invalidate cached prefill command buffer before reusing G4S_CMD_PREFILL
+    mov     dword [rbx + G4S_REC_BATCH_PRE], 0
+
+    ; Common EngKvGeom fields
+    lea     rax, [rbx + G4S_VKCTX]
+    mov     [rsp + EKV_VKRT_PTR], rax
+    mov     rax, [rbx + G4S_KV_BUF]
+    mov     [rsp + EKV_KV_BUF], rax
+    mov     rax, [rbx + G4S_XFER_BUF]
+    mov     [rsp + EKV_XFER_BUF], rax
+    mov     rax, [rbx + G4S_XFER_PTR]
+    mov     [rsp + EKV_XFER_PTR], rax
+    mov     qword [rsp + EKV_XFER_CAP], G4_XFER_BUF_BYTES
+    mov     rax, [rbx + G4S_CMD_PREFILL]
+    mov     [rsp + EKV_CMD_BUF], rax
+
+    ; --- Pass A: 20 unique SWA layers (base offset 0, ring capacity 520) ---
+    ; Each SWA slot packs 4 sub-buffers (K0, K1, V0, V1) x 520 x 68 words = 565,760 B.
+    ; Copying the full 520-slot ring (520 * 1088 B = 565,760 B/layer, ~11.3 MiB total)
+    ; in one submit preserves all 4 sub-buffers and wrapped ring layout verbatim.
+    mov     dword [rsp + EKV_N_LAYERS], 20
+    mov     dword [rsp + EKV_TOK_STRIDE_B], 1088        ; 4 * 68 * 4 bytes
+    mov     rax, [rbx + G4S_SWA_SEQ_STRIDE_W]
+    shl     rax, 2                                      ; 565,760 bytes/slot
+    mov     [rsp + EKV_SEQ_STRIDE_B], rax
+    imul    rax, [rbx + G4S_N_SLOTS]
+    mov     [rsp + EKV_LAYER_STRIDE_B], rax
+    mov     qword [rsp + EKV_BASE_OFF_B], 0
+
+    mov     rdi, rsp
+    mov     esi, r12d                                   ; dst_seq
+    mov     edx, r13d                                   ; src_seq
+    mov     ecx, 520                                    ; full ring (520 * 1088 = slot)
+    call    eng_vk_kv_copy_slot
+    test    rax, rax
+    js      .ckv_err
+
+    ; --- Pass B: 4 unique FULL layers (base offset G4S_FULL_KV_BASE_W * 4) ---
+    ; Each FULL slot packs 4 head/KV sub-buffers (K0, K1, V0, V1), each separated by
+    ; cap_full * 136 * 4 (= G4S_FULL_SEQ_STRIDE_W) bytes, with 544 B/token per sub-buffer.
+    mov     rax, [rbx + G4S_CAP_FULL]
+    cmp     r14, rax
+    jbe     .ckv_full_nt_ok
+    mov     r14, rax                                    ; clamp n_toks to cap_full
+.ckv_full_nt_ok:
+    mov     dword [rsp + EKV_N_LAYERS], 4
+    mov     dword [rsp + EKV_TOK_STRIDE_B], 544         ; 136 * 4 bytes/tok/sub-buf
+    mov     rax, [rbx + G4S_FULL_SEQ_STRIDE_W]          ; = cap_full * 544 (= sub_stride_b)
+    mov     [rsp + 80], rax                             ; save full_sub_stride_b
+    shl     rax, 2                                      ; full slot bytes = cap_full * 2176
+    mov     [rsp + EKV_SEQ_STRIDE_B], rax
+    imul    rax, [rbx + G4S_N_SLOTS]
+    mov     [rsp + EKV_LAYER_STRIDE_B], rax
+
+    mov     r15, [rbx + G4S_FULL_KV_BASE_W]
+    shl     r15, 2                                      ; running EKV_BASE_OFF_B
+    xor     ebp, ebp                                    ; sub = 0..3 (K0, K1, V0, V1)
+.ckv_full_sub_lp:
+    cmp     ebp, 4
+    jae     .ckv_ok
+
+    mov     [rsp + EKV_BASE_OFF_B], r15
+    mov     rdi, rsp
+    mov     esi, r12d                                   ; dst_seq
+    mov     edx, r13d                                   ; src_seq
+    mov     ecx, r14d                                   ; n_toks (clamped to cap_full)
+    call    eng_vk_kv_copy_slot
+    test    rax, rax
+    js      .ckv_err
+
+    add     r15, [rsp + 80]                             ; next sub-buffer (+ cap_full * 544 B)
+    inc     ebp
+    jmp     .ckv_full_sub_lp
+
+.ckv_ok:
+    xor     eax, eax
+    add     rsp, 88
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.ckv_err:
+    mov     rax, -1
+    add     rsp, 88
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.ckv_ok_fast:
+    xor     eax, eax
+    ret
+
+
 section .rodata
 align 8
 g4_spv_table:

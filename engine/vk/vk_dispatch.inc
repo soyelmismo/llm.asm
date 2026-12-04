@@ -24,4 +24,20 @@
 %define ENG_Q4_FLAG_ADD_RESIDUAL 0x80000000 ; bit 31: add_residual in y_stride
 %define ENG_Q4_FLAG_NO_BARRIER   0x40000000 ; bit 30: omit trailing compute barrier
 
+
+; Agnostic KV cache geometry descriptor for eng_vk_kv_xfer / eng_vk_kv_copy_slot
+; (80 bytes, 8-byte aligned):
+EKV_VKRT_PTR            equ 0           ; void*           VkRuntimeState*
+EKV_KV_BUF              equ 8           ; VkBuffer        KV cache buffer
+EKV_XFER_BUF            equ 16          ; VkBuffer        staging/readback buffer
+EKV_XFER_PTR            equ 24          ; void*           mapped host ptr
+EKV_XFER_CAP            equ 32          ; uint64          bytes capacity of xfer buf
+EKV_CMD_BUF             equ 40          ; VkCommandBuffer command buffer
+EKV_N_LAYERS            equ 48          ; uint32          number of layers
+EKV_TOK_STRIDE_B        equ 52          ; uint32          bytes per token per layer
+EKV_SEQ_STRIDE_B        equ 56          ; uint64          bytes per sequence slot
+EKV_LAYER_STRIDE_B      equ 64          ; uint64          bytes per layer
+EKV_BASE_OFF_B          equ 72          ; uint64          base byte offset in EKV_KV_BUF
+EKV_STRUCT_SIZE         equ 80
+
 %endif ; ENG_VK_DISPATCH_INC

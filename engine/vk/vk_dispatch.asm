@@ -33,6 +33,11 @@
 ;                                       uint32 x_off [edx], uint32 pairs_off [ecx],
 ;                                       uint32 vocab_size [r8d], uint32 dim [r9d],
 ;                                       uint32 B [rsp+8])
+;   int64 eng_vk_kv_xfer(const EngKvGeom *g [rdi], uint32 seq_id [esi],
+;                        uint32 pos_start [edx], uint32 n_toks [ecx],
+;                        void *ram_ptr [r8], uint32 is_import [r9d])
+;   int64 eng_vk_kv_copy_slot(const EngKvGeom *g [rdi], uint32 dst_seq [esi],
+;                             uint32 src_seq [edx], uint32 n_toks [ecx])
 ; ============================================================================
 
 bits 64
@@ -42,6 +47,9 @@ default rel
 %include "vk_dispatch.inc"
 
 extern vkrt_barrier_compute
+extern vkrt_barrier
+extern vkrt_submit_wait
+extern vkEndCommandBuffer
 extern vkResetCommandBuffer
 extern vkBeginCommandBuffer
 extern vkCmdBindDescriptorSets
@@ -65,6 +73,8 @@ global eng_vk_dispatch_3d
 global eng_vk_dispatch_q4_gemm
 global eng_vk_dispatch_rmsnorm
 global eng_vk_dispatch_lmhead_argmax
+global eng_vk_kv_xfer
+global eng_vk_kv_copy_slot
 
 section .text
 
@@ -475,6 +485,394 @@ eng_vk_dispatch_lmhead_argmax:
     pop     r14
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+%define EKV_VK_STAGE_HOST_BIT           0x00004000
+%define EKV_VK_ACCESS_HOST_READ_BIT     0x00002000
+%define EKV_VK_ACCESS_HOST_WRITE_BIT    0x00004000
+
+; ============================================================================
+; int64 eng_vk_kv_xfer(const EngKvGeom *g [rdi], uint32 seq_id [esi],
+;                      uint32 pos_start [edx], uint32 n_toks [ecx],
+;                      void *ram_ptr [r8], uint32 is_import [r9d])
+; Copies n_toks tokens starting at pos_start of seq_id across all EKV_N_LAYERS
+; layers between EKV_KV_BUF and ram_ptr via EKV_XFER_BUF/EKV_XFER_PTR in blocks
+; of up to floor(EKV_XFER_CAP / (n_layers * tok_stride_b)) tokens per submit.
+; RAM layout per block chunk_toks:
+;   [layer 0: chunk_toks * tok_stride_b] ... [layer L-1: chunk_toks * tok_stride_b]
+; Returns 0 on success, -2 on invalid args, -1 on Vulkan/geometry failure.
+; ============================================================================
+eng_vk_kv_xfer:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Frame (72B; 8B ret + 6 pushes + 72B = 128B -> 16B aligned):
+    ;   [rsp +  0] : uint64 tok_stride_b
+    ;   [rsp +  8] : uint64 n_layers
+    ;   [rsp + 16] : uint64 seq_off_b
+    ;   [rsp + 24] : uint64 max_blk_toks
+    ;   [rsp + 32] : uint64 layer_chunk_b
+    ;   [rsp + 40] : uint64 block_total_b
+    ;   [rsp + 48] : uint64 pos_off_b
+    ;   [rsp + 56] : uint32 is_import
+    ;   [rsp + 60] : uint32 blk_toks
+    ;   [rsp + 64] : uint64 pad
+    sub     rsp, 72
+
+    test    ecx, ecx
+    jz      .ok
+    test    rdi, rdi
+    jz      .err_args
+    test    r8, r8
+    jz      .err_args
+
+    mov     rbx, rdi                    ; g (EngKvGeom*)
+    mov     [rsp + 56], r9d             ; is_import
+
+    mov     r12, [rbx + EKV_CMD_BUF]
+    test    r12, r12
+    jz      .fail
+    cmp     qword [rbx + EKV_VKRT_PTR], 0
+    je      .fail
+    cmp     qword [rbx + EKV_KV_BUF], 0
+    je      .fail
+    cmp     qword [rbx + EKV_XFER_BUF], 0
+    je      .fail
+    cmp     qword [rbx + EKV_XFER_PTR], 0
+    je      .fail
+
+    mov     r13, r8                     ; cur_ram
+    mov     r14d, edx                   ; cur_pos (zero-extended)
+    mov     r15d, ecx                   ; rem_toks (zero-extended)
+
+    mov     eax, [rbx + EKV_TOK_STRIDE_B]
+    test    eax, eax
+    jz      .fail
+    mov     [rsp + 0], rax              ; tok_stride_b
+
+    mov     ecx, [rbx + EKV_N_LAYERS]
+    test    ecx, ecx
+    jz      .fail
+    mov     [rsp + 8], rcx              ; n_layers
+
+    mov     ebp, esi                    ; seq_id (zero-extended)
+    imul    rbp, [rbx + EKV_SEQ_STRIDE_B]
+    add     rbp, [rbx + EKV_BASE_OFF_B] ; + base_off_b inside EKV_KV_BUF
+    mov     [rsp + 16], rbp             ; base_off_b + seq_off_b
+
+    ; max_blk_toks = floor(EKV_XFER_CAP / (n_layers * tok_stride_b))
+    imul    rcx, rax                    ; bytes per token across all layers
+    test    rcx, rcx
+    jz      .fail
+    mov     rax, [rbx + EKV_XFER_CAP]
+    xor     edx, edx
+    div     rcx                         ; rax = max_blk_toks
+    test    rax, rax
+    jz      .fail
+    mov     [rsp + 24], rax             ; max_blk_toks
+
+.blk_lp:
+    test    r15, r15
+    jz      .ok
+
+    mov     rax, [rsp + 24]             ; max_blk_toks
+    cmp     r15, rax
+    cmovb   rax, r15                    ; blk_toks = min(rem_toks, max_blk_toks)
+    mov     [rsp + 60], eax
+
+    imul    rax, [rsp + 0]              ; layer_chunk_b = blk_toks * tok_stride_b
+    mov     [rsp + 32], rax
+    imul    rax, [rsp + 8]              ; block_total_b = layer_chunk_b * n_layers
+    mov     [rsp + 40], rax
+
+    mov     rax, r14                    ; cur_pos
+    imul    rax, [rsp + 0]              ; pos_off_b = cur_pos * tok_stride_b
+    mov     [rsp + 48], rax
+
+    cmp     dword [rsp + 56], 0
+    je      .do_export
+
+    ; --- IMPORT: cur_ram -> EKV_XFER_PTR, then n_layers VkBufferCopy XFER -> KV ---
+    mov     rdi, [rbx + EKV_XFER_PTR]
+    mov     rsi, r13
+    mov     rcx, [rsp + 40]             ; block_total_b
+    mov     rdx, rcx
+    shr     rcx, 3
+    rep     movsq
+    mov     ecx, edx
+    and     ecx, 7
+    rep     movsb
+
+    mov     rdi, r12
+    call    eng_vk_cmd_begin
+    test    rax, rax
+    js      .fail
+
+    mov     rdi, r12
+    mov     esi, EKV_VK_STAGE_HOST_BIT
+    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     ecx, EKV_VK_ACCESS_HOST_WRITE_BIT
+    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
+    call    vkrt_barrier
+
+    xor     ebp, ebp                    ; l = 0 .. n_layers - 1
+.imp_layer_lp:
+    cmp     rbp, [rsp + 8]
+    jae     .imp_layers_done
+
+    mov     rdx, rbp
+    imul    rdx, [rsp + 32]             ; src_off = l * layer_chunk_b
+    mov     r8, rbp
+    imul    r8, [rbx + EKV_LAYER_STRIDE_B] ; l * layer_stride_b
+    add     r8, [rsp + 16]              ; + seq_off_b
+    add     r8, [rsp + 48]              ; + pos_off_b
+
+    mov     rdi, r12
+    mov     rsi, [rbx + EKV_XFER_BUF]
+    mov     rcx, [rbx + EKV_KV_BUF]
+    mov     r9,  [rsp + 32]             ; layer_chunk_b
+    call    eng_vk_cmd_copy
+
+    inc     rbp
+    jmp     .imp_layer_lp
+.imp_layers_done:
+    mov     rdi, r12
+    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     edx, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
+    mov     r8d, VK_ACCESS_SHADER_RW_BITS
+    call    vkrt_barrier
+
+    mov     rdi, r12
+    call    vkEndCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .fail
+
+    mov     rdi, [rbx + EKV_VKRT_PTR]
+    mov     rsi, r12
+    call    vkrt_submit_wait
+    test    rax, rax
+    js      .fail
+    jmp     .blk_next
+
+.do_export:
+    ; --- EXPORT: n_layers VkBufferCopy KV -> XFER, submit_wait, XFER_PTR -> cur_ram ---
+    mov     rdi, r12
+    call    eng_vk_cmd_begin
+    test    rax, rax
+    js      .fail
+
+    mov     rdi, r12
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     ecx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
+    call    vkrt_barrier
+
+    xor     ebp, ebp                    ; l = 0 .. n_layers - 1
+.exp_layer_lp:
+    cmp     rbp, [rsp + 8]
+    jae     .exp_layers_done
+
+    mov     rdx, rbp
+    imul    rdx, [rbx + EKV_LAYER_STRIDE_B] ; l * layer_stride_b
+    add     rdx, [rsp + 16]             ; + seq_off_b
+    add     rdx, [rsp + 48]             ; + pos_off_b
+    mov     r8, rbp
+    imul    r8, [rsp + 32]              ; dst_off = l * layer_chunk_b
+
+    mov     rdi, r12
+    mov     rsi, [rbx + EKV_KV_BUF]
+    mov     rcx, [rbx + EKV_XFER_BUF]
+    mov     r9,  [rsp + 32]             ; layer_chunk_b
+    call    eng_vk_cmd_copy
+
+    inc     rbp
+    jmp     .exp_layer_lp
+.exp_layers_done:
+    mov     rdi, r12
+    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     edx, EKV_VK_STAGE_HOST_BIT
+    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
+    mov     r8d, EKV_VK_ACCESS_HOST_READ_BIT
+    call    vkrt_barrier
+
+    mov     rdi, r12
+    call    vkEndCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .fail
+
+    mov     rdi, [rbx + EKV_VKRT_PTR]
+    mov     rsi, r12
+    call    vkrt_submit_wait
+    test    rax, rax
+    js      .fail
+
+    mov     rdi, r13                    ; cur_ram
+    mov     rsi, [rbx + EKV_XFER_PTR]
+    mov     rcx, [rsp + 40]             ; block_total_b
+    mov     rdx, rcx
+    shr     rcx, 3
+    rep     movsq
+    mov     ecx, edx
+    and     ecx, 7
+    rep     movsb
+
+.blk_next:
+    mov     eax, [rsp + 60]             ; blk_toks
+    add     r14, rax                    ; cur_pos += blk_toks
+    sub     r15, rax                    ; rem_toks -= blk_toks
+    add     r13, [rsp + 40]             ; cur_ram += block_total_b
+    jmp     .blk_lp
+
+.ok:
+    xor     eax, eax
+    jmp     .done
+.err_args:
+    mov     rax, -2
+    jmp     .done
+.fail:
+    mov     rax, -1
+.done:
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; int64 eng_vk_kv_copy_slot(const EngKvGeom *g [rdi], uint32 dst_seq [esi],
+;                           uint32 src_seq [edx], uint32 n_toks [ecx])
+; Copies n_toks tokens (from pos=0) from src_seq to dst_seq directly VRAM->VRAM
+; inside EKV_KV_BUF in 1 submit across all EKV_N_LAYERS layers.
+; Returns 0 if dst_seq == src_seq or n_toks == 0, 0 on success, -2/-1 on error.
+; ============================================================================
+eng_vk_kv_copy_slot:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Frame (24B; 8B ret + 6 pushes + 24B = 80B -> 16B aligned):
+    ;   [rsp +  0] : uint64 copy_bytes
+    ;   [rsp +  8] : uint64 n_layers
+    ;   [rsp + 16] : uint64 layer_stride_b
+    sub     rsp, 24
+
+    test    ecx, ecx
+    jz      .ok
+    cmp     esi, edx
+    je      .ok
+    test    rdi, rdi
+    jz      .err_args
+
+    mov     rbx, rdi                    ; g (EngKvGeom*)
+    mov     r12, [rbx + EKV_CMD_BUF]
+    test    r12, r12
+    jz      .fail
+    cmp     qword [rbx + EKV_VKRT_PTR], 0
+    je      .fail
+    cmp     qword [rbx + EKV_KV_BUF], 0
+    je      .fail
+
+    mov     eax, [rbx + EKV_N_LAYERS]
+    test    eax, eax
+    jz      .fail
+    mov     [rsp + 8], rax              ; n_layers
+
+    mov     eax, [rbx + EKV_TOK_STRIDE_B]
+    test    eax, eax
+    jz      .fail
+    mov     r8d, ecx                    ; n_toks (zero-extended)
+    imul    rax, r8                     ; copy_bytes = n_toks * tok_stride_b
+    mov     [rsp + 0], rax
+
+    mov     rax, [rbx + EKV_LAYER_STRIDE_B]
+    mov     [rsp + 16], rax             ; layer_stride_b
+
+    mov     r13, [rbx + EKV_SEQ_STRIDE_B]
+    mov     rcx, [rbx + EKV_BASE_OFF_B] ; base_off_b inside EKV_KV_BUF
+    mov     eax, edx                    ; src_seq (zero-extended)
+    mov     r14, r13
+    imul    r14, rax
+    add     r14, rcx                    ; r14 = base_off_b + src_seq_b
+    mov     eax, esi                    ; dst_seq (zero-extended)
+    mov     r15, r13
+    imul    r15, rax
+    add     r15, rcx                    ; r15 = base_off_b + dst_seq_b
+
+    mov     rdi, r12
+    call    eng_vk_cmd_begin
+    test    rax, rax
+    js      .fail
+
+    mov     rdi, r12
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     ecx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
+    call    vkrt_barrier
+
+    xor     ebp, ebp                    ; l = 0 .. n_layers - 1
+.copy_lp:
+    cmp     rbp, [rsp + 8]
+    jae     .copy_done
+
+    mov     rax, rbp
+    imul    rax, [rsp + 16]             ; l * layer_stride_b
+    lea     rdx, [rax + r14]            ; src_off
+    lea     r8,  [rax + r15]            ; dst_off
+
+    mov     rdi, r12
+    mov     rsi, [rbx + EKV_KV_BUF]
+    mov     rcx, rsi
+    mov     r9,  [rsp + 0]              ; copy_bytes
+    call    eng_vk_cmd_copy
+
+    inc     rbp
+    jmp     .copy_lp
+.copy_done:
+    mov     rdi, r12
+    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     edx, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     ecx, VK_ACCESS_TRANSFER_WRITE_BIT
+    mov     r8d, VK_ACCESS_SHADER_RW_BITS
+    call    vkrt_barrier
+
+    mov     rdi, r12
+    call    vkEndCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .fail
+
+    mov     rdi, [rbx + EKV_VKRT_PTR]
+    mov     rsi, r12
+    call    vkrt_submit_wait
+    test    rax, rax
+    js      .fail
+
+.ok:
+    xor     eax, eax
+    jmp     .done
+.err_args:
+    mov     rax, -2
+    jmp     .done
+.fail:
+    mov     rax, -1
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret
 

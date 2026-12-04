@@ -23,6 +23,9 @@ extern model_free
 extern vk_engine_init
 extern vk_engine_free
 extern vk_transformer_forward
+extern qwen3_vk_kv_page_bytes
+extern qwen3_vk_export_kv
+extern qwen3_vk_import_kv
 
 global qwen3_main
 
@@ -167,11 +170,17 @@ qwen3_model_ops:
     dq 0                                                    ; 240: EMO_FN_SERVE_STDIO
     dq qwen3_cli_get_vocab                                  ; 248: EMO_FN_GET_VOCAB
     dq qwen3_cli_get_max_seq                                ; 256: EMO_FN_GET_MAX_SEQ
-    dq 0                                                    ; 264: EMO_PAD1
+    dq 0                                                    ; 264: EMO_FN_PREFILL_CHUNK
+    dd 0                                                    ; 272: EMO_PREFILL_MAX_CHUNK
+    dd 0                                                    ; 276: pad to 280
+    dq qwen3_vk_kv_page_bytes                               ; 280: EMO_FN_KV_PAGE_BYTES
+    dq qwen3_vk_export_kv                                   ; 288: EMO_FN_EXPORT_KV
+    dq qwen3_vk_import_kv                                   ; 296: EMO_FN_IMPORT_KV
+    dq 0                                                    ; 304: EMO_FN_COPY_KV_SLOT
+    dq 0                                                    ; 312: EMO_PAD2 (total = 320 bytes)
 
-    times (EMO_STRUCT_SIZE - ($ - qwen3_model_ops)) db 0
 %if ($ - qwen3_model_ops) != EMO_STRUCT_SIZE
-%error "qwen3_model_ops size mismatch (expected 272 bytes)"
+%error "qwen3_model_ops size mismatch (expected 320 bytes)"
 %endif
 
 section .note.GNU-stack noalloc noexec nowrite progbits

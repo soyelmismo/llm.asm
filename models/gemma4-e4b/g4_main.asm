@@ -21,6 +21,7 @@ extern g4_model_free
 extern g4_vk_init
 extern g4_vk_free
 extern g4_vk_step_batch
+extern g4_vk_copy_kv_slot
 extern g4_run_spec_decode
 
 global g4_main
@@ -121,9 +122,15 @@ g4_model_ops:
     dq 0                                ; 240: EMO_FN_SERVE_STDIO
     dq g4_get_vocab                     ; 248: EMO_FN_GET_VOCAB
     dq g4_get_max_seq                   ; 256: EMO_FN_GET_MAX_SEQ
-    dq 0                                ; 264: EMO_PAD1 -> 272
+    dq 0                                ; 264: EMO_FN_PREFILL_CHUNK
+    dd 0                                ; 272: EMO_PREFILL_MAX_CHUNK
+    dd 0                                ; 276: pad to 280
+    dq 0                                ; 280: EMO_FN_KV_PAGE_BYTES
+    dq 0                                ; 288: EMO_FN_EXPORT_KV
+    dq 0                                ; 296: EMO_FN_IMPORT_KV
+    dq g4_vk_copy_kv_slot               ; 304: EMO_FN_COPY_KV_SLOT
+    dq 0                                ; 312: EMO_PAD2 (total = 320 bytes)
 
-    times (EMO_STRUCT_SIZE - ($ - g4_model_ops)) db 0
 %if ($ - g4_model_ops) != EMO_STRUCT_SIZE
     %error "g4_model_ops size mismatch with EMO_STRUCT_SIZE"
 %endif

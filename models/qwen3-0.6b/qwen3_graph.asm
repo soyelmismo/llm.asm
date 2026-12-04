@@ -14,6 +14,7 @@ default rel
 
 %include "constants.inc"
 %include "qwen3_constants.inc"
+%include "vk_dispatch.inc"
 
 extern g_ctx
 
@@ -39,10 +40,14 @@ extern eng_vk_cmd_begin
 extern eng_vk_cmd_copy
 extern eng_vk_dispatch
 extern eng_vk_dispatch_3d_nobarrier
+extern eng_vk_kv_xfer
 
 global vk_engine_init
 global vk_transformer_forward
 global vk_engine_free
+global qwen3_vk_kv_page_bytes
+global qwen3_vk_export_kv
+global qwen3_vk_import_kv
 
 section .text
 
@@ -328,7 +333,7 @@ vk_engine_init:
 
     lea     rdi, [rbx + VK_CTX]
     mov     rsi, [rbx + VK_ST_READBACK_SIZE]
-    mov     edx, VK_BUF_USAGE_READBACK
+    mov     edx, VK_BUF_USAGE_ARENA     ; STORAGE | TRANSFER_DST | TRANSFER_SRC (KV import/export)
     lea     rcx, [rbx + VK_ST_READBACK_BUF]
     lea     r8,  [rbx + VK_ST_READBACK_MEM]
     lea     r9,  [rbx + VK_ST_READBACK_MAP]
@@ -1068,6 +1073,163 @@ vk_engine_free:
 
     add     rsp, 16
     pop     rbx
+    ret
+
+
+; ============================================================================
+; uint64 qwen3_vk_kv_page_bytes(uint32 n_toks [edi])
+; Returns total bytes for K + V across all layers for n_toks tokens:
+;   2 * n_layers * kv_dim * 4 * n_toks  (= n_toks * n_layers * kv_dim * 8)
+; ============================================================================
+qwen3_vk_kv_page_bytes:
+    mov     eax, edi                    ; zero-extended uint64 n_toks
+    lea     rcx, [rel g_ctx]
+    imul    rax, [rcx + CTX_N_LAYERS]
+    imul    rax, [rcx + CTX_KV_DIM]
+    shl     rax, 3                      ; * 2 (K + V) * 4 (FP32)
+    ret
+
+; ============================================================================
+; int64 qwen3_vk_export_kv(uint32 seq_id [edi], uint32 pos_start [esi],
+;                          uint32 n_toks [edx], void *ram_ptr [rcx])
+; int64 qwen3_vk_import_kv(uint32 seq_id [edi], uint32 pos_start [esi],
+;                          uint32 n_toks [edx], const void *ram_ptr [rcx])
+; Transfers head-major FP32 K-cache and V-cache ([n_layers][n_kv_heads][max_seq][head_dim])
+; in VK_ST_ARENA_BUF via two eng_vk_kv_xfer calls (flattening n_layers * n_kv_heads slices).
+; Returns 0 on success, -1 on error.
+; ============================================================================
+qwen3_vk_export_kv:
+    xor     r8d, r8d                    ; is_import = 0 (VRAM -> RAM)
+    jmp     qwen3_vk_kv_xfer_common
+
+qwen3_vk_import_kv:
+    mov     r8d, 1                      ; is_import = 1 (RAM -> VRAM)
+
+qwen3_vk_kv_xfer_common:
+    test    edx, edx
+    jz      .qkv_ok_fast                ; n_toks == 0 -> no-op success
+    test    edi, edi
+    jnz     .qkv_err_fast               ; single-slot model: seq_id must be 0
+    test    rcx, rcx
+    jz      .qkv_err_fast               ; NULL ram_ptr
+
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; 6 pushes(48) + 88 + ret(8) = 144 (16B aligned)
+    ;   [rsp +  0..79] : EngKvGeom (80 bytes)
+    ;   [rsp + 80..83] : uint32 is_import
+    sub     rsp, 88
+
+    lea     rbx, [rel g_vk]
+    lea     rbp, [rel g_ctx]
+    mov     r12d, esi                   ; pos_start (zero-extended)
+    mov     r13d, edx                   ; n_toks    (zero-extended)
+    mov     r14, rcx                    ; ram_ptr
+    mov     [rsp + 80], r8d             ; is_import
+
+    ; Validate initialized Vulkan handles and bounds (pos_start + n_toks <= max_seq)
+    cmp     qword [rbx + VK_ST_ARENA_BUF], 0
+    je      .qkv_err
+    cmp     qword [rbx + VK_ST_READBACK_BUF], 0
+    je      .qkv_err
+    cmp     qword [rbx + VK_ST_READBACK_MAP], 0
+    je      .qkv_err
+    cmp     qword [rbx + VK_ST_CMD_BUF], 0
+    je      .qkv_err
+    lea     rax, [r12 + r13]
+    cmp     rax, [rbp + CTX_MAX_SEQ]
+    ja      .qkv_err
+
+    ; Populate shared EngKvGeom (head-major: flatten n_layers * n_kv_heads slices)
+    lea     rax, [rbx + VK_CTX]
+    mov     [rsp + EKV_VKRT_PTR], rax
+    mov     rax, [rbx + VK_ST_ARENA_BUF]
+    mov     [rsp + EKV_KV_BUF], rax
+    mov     rax, [rbx + VK_ST_READBACK_BUF]
+    mov     [rsp + EKV_XFER_BUF], rax
+    mov     rax, [rbx + VK_ST_READBACK_MAP]
+    mov     [rsp + EKV_XFER_PTR], rax
+    mov     rax, [rbx + VK_ST_READBACK_SIZE]
+    mov     [rsp + EKV_XFER_CAP], rax
+    mov     rax, [rbx + VK_ST_CMD_BUF]
+    mov     [rsp + EKV_CMD_BUF], rax
+
+    mov     rax, [rbp + CTX_N_LAYERS]
+    imul    rax, [rbp + CTX_N_KV_HEADS]
+    mov     [rsp + EKV_N_LAYERS], eax           ; n_layers * n_kv_heads
+    mov     rcx, [rbp + CTX_HEAD_DIM]
+    shl     rcx, 2                              ; head_dim * 4 bytes/tok/slice
+    mov     [rsp + EKV_TOK_STRIDE_B], ecx
+    mov     qword [rsp + EKV_SEQ_STRIDE_B], 0   ; single-slot (seq_id == 0)
+    imul    rcx, [rbp + CTX_MAX_SEQ]            ; max_seq * head_dim * 4 bytes/slice
+    mov     [rsp + EKV_LAYER_STRIDE_B], rcx
+
+    ; half_bytes = n_toks * n_layers * kv_dim * 4
+    mov     r15, r13
+    imul    r15, [rbp + CTX_N_LAYERS]
+    imul    r15, [rbp + CTX_KV_DIM]
+    shl     r15, 2
+
+    ; --- Pass 1: K-cache (base = VK_ST_OFF_K_CACHE * 4, ram = ram_ptr) ---
+    mov     eax, [rbx + VK_ST_OFF_K_CACHE]
+    shl     rax, 2
+    mov     [rsp + EKV_BASE_OFF_B], rax
+
+    mov     rdi, rsp
+    xor     esi, esi                            ; seq_id = 0
+    mov     edx, r12d                           ; pos_start
+    mov     ecx, r13d                           ; n_toks
+    mov     r8, r14                             ; ram_ptr
+    mov     r9d, [rsp + 80]                     ; is_import
+    call    eng_vk_kv_xfer
+    test    rax, rax
+    js      .qkv_err
+
+    ; --- Pass 2: V-cache (base = VK_ST_OFF_V_CACHE * 4, ram = ram_ptr + half_bytes) ---
+    mov     eax, [rbx + VK_ST_OFF_V_CACHE]
+    shl     rax, 2
+    mov     [rsp + EKV_BASE_OFF_B], rax
+
+    mov     rdi, rsp
+    xor     esi, esi                            ; seq_id = 0
+    mov     edx, r12d                           ; pos_start
+    mov     ecx, r13d                           ; n_toks
+    lea     r8, [r14 + r15]                     ; ram_ptr + half_bytes
+    mov     r9d, [rsp + 80]                     ; is_import
+    call    eng_vk_kv_xfer
+    test    rax, rax
+    js      .qkv_err
+
+    xor     eax, eax
+    add     rsp, 88
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.qkv_err:
+    mov     rax, -1
+    add     rsp, 88
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.qkv_ok_fast:
+    xor     eax, eax
+    ret
+.qkv_err_fast:
+    mov     rax, -1
     ret
 
 ; ============================================================================

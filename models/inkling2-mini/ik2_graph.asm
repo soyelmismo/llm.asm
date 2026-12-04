@@ -1316,7 +1316,7 @@ ik2_run_layer:
     mov     rdx, rsp
     mov     ecx, 40
     mov     r8d, IK2_KV_DIM / 64                 ; gx = 16
-    mov     r9d, [rsp + 76]                      ; gy = B
+    mov     r9d, 1                               ; gy = 1 (shader loops b=0..B-1)
     call    eng_vk_dispatch
 
     ; ShortConv V
@@ -1334,7 +1334,7 @@ ik2_run_layer:
     mov     rdx, rsp
     mov     ecx, 40
     mov     r8d, IK2_KV_DIM / 64                 ; gx = 16
-    mov     r9d, [rsp + 76]                      ; gy = B
+    mov     r9d, 1                               ; gy = 1 (shader loops b=0..B-1)
     call    eng_vk_dispatch
 
     ; 8. ik2_qkv_clip_kv (dispatch: 64, B, 1)
@@ -1446,7 +1446,7 @@ ik2_run_layer:
     mov     rdx, rsp
     mov     ecx, 40
     mov     r8d, IK2_DIM / 64                    ; gx = 36
-    mov     r9d, [rsp + 76]
+    mov     r9d, 1                               ; gy = 1 (shader loops b=0..B-1)
     call    eng_vk_dispatch
 
     ; 12. Block boundary vs residual add:
@@ -1914,7 +1914,7 @@ ik2_run_layer:
     mov     rdx, rsp
     mov     ecx, 40
     mov     r8d, IK2_DIM / 64                    ; gx = 36
-    mov     r9d, [rsp + 76]
+    mov     r9d, 1                               ; gy = 1 (shader loops b=0..B-1)
     call    eng_vk_dispatch
 
     ; Compute -> transfer barrier
