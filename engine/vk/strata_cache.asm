@@ -1,20 +1,26 @@
 ; ============================================================================
-; strata_cache.asm — Shared Strata CLOCK-2bit VRAM Cache, Async DMA Promotion
-;                    Queue, & 6-Bucket Micro-Profiler
+; strata_cache.asm — Shared Strata 8-bit TinyLFU / Freq-CLOCK VRAM Cache,
+;                    Async DMA Promotion Queue, & 6-Bucket Micro-Profiler
 ; Pure x86-64 NASM assembly (AVX1-safe, zero C, zero libc)
 ;
 ; Exported symbols:
 ;   void   eng_strata_init(const EngStrataCfg *cfg [rdi])
 ;   void   eng_strata_reset(void)
 ;   int32  eng_strata_lookup(uint32 flat_idx [edi])
-;          -> eax = slot (>=0 on hit; updates hits & clock_bits)
+;          -> updates 8-bit freq[flat_idx] (saturating at 255) & periodic SWAR aging
+;          -> eax = slot (>=0 on hit; updates hits)
 ;          -> eax = -1 on miss (updates misses & miss_cnt; edx = new miss_cnt)
 ;   uint32 eng_strata_promo_cap(uint32 miss_cnt [edi], uint32 k_fill [esi],
 ;                               uint32 k_full [edx]) -> eax (max promos allowed)
-;   uint32 eng_strata_evict_and_assign(uint32 flat_idx [edi]) -> eax = dst_slot
-;   uint32 eng_strata_stage_promo(uint32 flat_idx [edi], uint32 promo_idx [esi])
-;          -> evicts/assigns slot, copies expert via AVX1 into staging_ptr,
-;             enqueues DMA copy into pending_promos, returns dst_slot in eax.
+;   int32  eng_strata_evict_and_assign(uint32 flat_idx [edi]) -> eax = dst_slot or -1
+;   int32  eng_strata_stage_promo(uint32 flat_idx [edi], uint32 promo_idx [esi])
+;          -> evicts/assigns slot (or rejects with -1), copies expert via AVX1
+;             into staging_ptr, enqueues DMA copy into pending_promos, returns dst_slot or -1.
+;   void   eng_strata_stage_promos_batch(uint32 base_idx [edi],
+;                                        const uint32 *promo_ids [rsi],
+;                                        uint32 n_promos [edx])
+;   uint32 eng_strata_classify_batch(const EngStrataClassifyParams *p [rdi],
+;                                    uint32 *out_counts3 [rsi])
 ;   uint32 eng_strata_flush_promos(VkCommandBuffer cmd [rdi]) -> eax = count
 ;   void   eng_strata_get_stats(uint64 *out4 [rdi])
 ;   void   eng_strata_prof_reset(void)
@@ -94,6 +100,14 @@ eng_strata_reset:
     mov     rcx, [rel g_sc_total_experts]
     rep     stosb
 
+    ; freq[total_experts] = 0 (rounded up to 8B for SWAR aging)
+    lea     rdi, [rel g_sc_freq]
+    xor     eax, eax
+    mov     rcx, [rel g_sc_total_experts]
+    add     rcx, 7
+    and     rcx, ~7
+    rep     stosb
+
 .zero_meta:
     mov     rcx, [rel g_sc_n_slots]
     test    rcx, rcx
@@ -105,29 +119,59 @@ eng_strata_reset:
     shl     rcx, 1
     rep     stosb
 
-    ; clock_bits[n_slots] = 0
-    lea     rdi, [rel g_sc_clock_bits]
-    xor     eax, eax
-    mov     rcx, [rel g_sc_n_slots]
-    rep     stosb
-
 .zero_scalars:
     mov     dword [rel g_sc_clock_hand], 0
     mov     dword [rel g_sc_slots_used], 0
+    mov     dword [rel g_sc_pending_cnt], 0
+    mov     dword [rel g_sc_age_ctr], 0
     mov     qword [rel g_sc_hits], 0
     mov     qword [rel g_sc_misses], 0
     mov     qword [rel g_sc_promotions], 0
-    mov     dword [rel g_sc_pending_cnt], 0
     ret
 
 ; ============================================================================
 ; int32 eng_strata_lookup(uint32 flat_idx [edi])
-; On hit:  eax = slot (>= 0), hits++, clock_bits[slot] = min(3, +1).
+; Increments 8-bit g_sc_freq[flat_idx] (saturating at 255) on both hits and
+; misses, and halves all frequencies every 8192 lookups via 64-bit SWAR.
+; On hit:  eax = slot (>= 0), hits++.
 ; On miss: eax = -1, misses++, miss_cnt[flat_idx] = min(255, +1), edx = new miss_cnt.
-; Clobbers: eax, edx, rcx, r8.
+; Clobbers: eax, edx, rcx, r8, r10. Preserves r9, r11, rsi, rdi, callee-saved.
 ; ============================================================================
 eng_strata_lookup:
     mov     ecx, edi
+
+    ; Saturating 8-bit frequency increment on BOTH hits and misses
+    lea     r8, [rel g_sc_freq]
+    movzx   edx, byte [r8 + rcx]
+    cmp     edx, 255
+    jae     .freq_sat
+    inc     edx
+    mov     [r8 + rcx], dl
+.freq_sat:
+
+    ; Periodic aging every 8192 lookups via 64-bit SWAR halve
+    mov     eax, [rel g_sc_age_ctr]
+    inc     eax
+    mov     [rel g_sc_age_ctr], eax
+    test    eax, 8191
+    jnz     .no_age
+
+    mov     rdx, [rel g_sc_total_experts]
+    add     rdx, 7
+    shr     rdx, 3                      ; qword count (safe: g_sc_freq is 8192B)
+    test    rdx, rdx
+    jz      .no_age
+    mov     r10, 0x7F7F7F7F7F7F7F7F
+.age_lp:
+    mov     rax, [r8]
+    shr     rax, 1
+    and     rax, r10
+    mov     [r8], rax
+    add     r8, 8
+    dec     rdx
+    jnz     .age_lp
+.no_age:
+
     lea     r8, [rel g_sc_slot_table]
     movsx   eax, word [r8 + rcx * 2]
     test    eax, eax
@@ -135,13 +179,6 @@ eng_strata_lookup:
 
     ; HIT
     inc     qword [rel g_sc_hits]
-    lea     r8, [rel g_sc_clock_bits]
-    movzx   edx, byte [r8 + rax]
-    cmp     edx, 3
-    jae     .hit_ret
-    inc     edx
-    mov     [r8 + rax], dl
-.hit_ret:
     ret
 
 .miss:
@@ -170,8 +207,8 @@ eng_strata_promo_cap:
     cmova   eax, esi
     ret
 .full_cache:
-    ; Full cache: 2-hit gate (miss_cnt >= 2)
-    cmp     edi, 2
+    ; Full cache: miss_cnt >= 1 (TinyLFU cand_freq > vict_freq gates admission)
+    cmp     edi, 1
     jb      .zero
     mov     eax, edx
     ret
@@ -180,58 +217,83 @@ eng_strata_promo_cap:
     ret
 
 ; ============================================================================
-; uint32 eng_strata_evict_and_assign(uint32 flat_idx [edi])
-; CLOCK-2bit eviction + assignment. Returns allocated VRAM slot in eax.
+; int32 eng_strata_evict_and_assign(uint32 flat_idx [edi])
+; Warm-fill: direct sequential allocation with zero scan.
+; Full-cache: TinyLFU victim selection (min freq over K=16 window from clock_hand)
+;             with strict admission gate (cand_freq > vict_freq).
+; Returns allocated VRAM slot in eax, or -1 (0xFFFFFFFF) if rejected.
 ; ============================================================================
 eng_strata_evict_and_assign:
     mov     r8d, [rel g_sc_n_slots]
+    mov     ecx, [rel g_sc_slots_used]
+    lea     r10, [rel g_sc_slot_owner]
+    cmp     ecx, r8d
+    jae     .full_cache
+
+    ; Warm-fill path: allocate next free slot immediately
+    lea     eax, [rcx + 1]
+    mov     [rel g_sc_slots_used], eax
+    jmp     .assign
+
+.full_cache:
+    test    r8d, r8d
+    jz      .reject
+
     mov     ecx, [rel g_sc_clock_hand]
-    lea     r9, [rel g_sc_clock_bits]
-.scan:
-    movzx   eax, byte [r9 + rcx]
-    test    eax, eax
-    jz      .found
-    dec     eax
-    mov     [r9 + rcx], al
+    lea     r9, [rel g_sc_freq]
+    mov     esi, ecx                    ; best_slot
+    mov     r11d, 256                   ; best_freq (sentinel > 255)
+    mov     edx, 16                     ; sample window K = 16
+.sample_lp:
+    movzx   eax, word [r10 + rcx * 2]   ; owner = slot_owner[slot]
+    movzx   eax, byte [r9 + rax]        ; freq  = g_sc_freq[owner]
+    cmp     eax, r11d
+    jae     .not_better
+    mov     r11d, eax
+    mov     esi, ecx
+.not_better:
     inc     ecx
     cmp     ecx, r8d
-    jb      .scan
+    jb      .no_wrap
     xor     ecx, ecx
-    jmp     .scan
-.found:
-    lea     edx, [ecx + 1]
-    cmp     edx, r8d
-    jb      .hand_ok
-    xor     edx, edx
-.hand_ok:
-    mov     [rel g_sc_clock_hand], edx
+.no_wrap:
+    dec     edx
+    jnz     .sample_lp
 
-    lea     r10, [rel g_sc_slot_owner]
+    mov     [rel g_sc_clock_hand], ecx  ; advance hand by 16 mod n_slots
+
+    ; Admission gate: admit only if cand_freq > vict_freq
+    mov     eax, edi
+    movzx   eax, byte [r9 + rax]        ; cand_freq = g_sc_freq[flat_idx]
+    cmp     eax, r11d
+    jbe     .reject
+
+    ; Evict best_slot's current owner
+    mov     ecx, esi
     movzx   eax, word [r10 + rcx * 2]
-    cmp     eax, 0xFFFF
-    jne     .evict_old
-    inc     dword [rel g_sc_slots_used]
-    jmp     .assign
-.evict_old:
     lea     r11, [rel g_sc_slot_table]
     mov     word [r11 + rax * 2], -1
+
 .assign:
     mov     eax, edi
     mov     [r10 + rcx * 2], ax
     lea     r11, [rel g_sc_slot_table]
     mov     [r11 + rax * 2], cx
-    mov     byte [r9 + rcx], 1          ; initial CLOCK refcount = 1
     lea     r11, [rel g_sc_miss_cnt]
     mov     byte [r11 + rax], 0
     inc     qword [rel g_sc_promotions]
     mov     eax, ecx
     ret
 
+.reject:
+    mov     eax, -1
+    ret
+
 ; ============================================================================
-; uint32 eng_strata_stage_promo(uint32 flat_idx [edi], uint32 promo_idx [esi])
-; Evicts/assigns slot for flat_idx, AVX1-copies expert to staging_ptr +
-; promo_idx * expert_bytes, and enqueues DMA copy in g_sc_pending_promos.
-; Returns dst_slot in eax.
+; int32 eng_strata_stage_promo(uint32 flat_idx [edi], uint32 promo_idx [esi])
+; Evicts/assigns slot for flat_idx (or returns -1 on admission reject),
+; AVX1-copies expert to staging_ptr + promo_idx * expert_bytes, and enqueues
+; DMA copy in g_sc_pending_promos. Returns dst_slot in eax, or -1 if rejected.
 ; ============================================================================
 eng_strata_stage_promo:
     cmp     dword [rel g_sc_pending_cnt], ENG_STRATA_MAX_PROMOS
@@ -245,6 +307,8 @@ eng_strata_stage_promo:
     mov     r13d, esi                   ; promo_idx
 
     call    eng_strata_evict_and_assign
+    test    eax, eax
+    js      .reject
     mov     ebx, eax                    ; dst_slot
 
     mov     r9, [rel g_sc_expert_bytes] ; expert_bytes (multiple of 128)
@@ -295,6 +359,12 @@ eng_strata_stage_promo:
     pop     r12
     pop     rbx
     ret
+.reject:
+    mov     eax, -1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 .queue_full:
     mov     rax, -1
     ret
@@ -303,7 +373,8 @@ eng_strata_stage_promo:
 ; void eng_strata_stage_promos_batch(uint32 base_idx [edi],
 ;                                    const uint32 *promo_ids [rsi],
 ;                                    uint32 n_promos [edx])
-; Stages promo_ids[0..n_promos-1] by calling eng_strata_stage_promo(base_idx + id, p).
+; Stages promo_ids[0..n_promos-1] using compacted g_sc_pending_cnt as promo_idx
+; so admission rejections never leave holes in the staging buffer.
 ; ============================================================================
 eng_strata_stage_promos_batch:
     test    edx, edx
@@ -323,7 +394,7 @@ eng_strata_stage_promos_batch:
     jae     .done
     mov     edi, ebx
     add     edi, [r12 + r14 * 4]        ; flat_idx = base_idx + promo_ids[p]
-    mov     esi, r14d                   ; promo_idx = p
+    mov     esi, [rel g_sc_pending_cnt] ; compacted staging slot index
     call    eng_strata_stage_promo
     inc     r14d
     jmp     .lp
@@ -584,14 +655,15 @@ g_sc_exp_host_ptr:      resq 1
 
 g_sc_slot_table:        resw ENG_STRATA_MAX_EXPERTS
 g_sc_slot_owner:        resw ENG_STRATA_MAX_SLOTS
-g_sc_clock_bits:        resb ENG_STRATA_MAX_SLOTS
 g_sc_miss_cnt:          resb ENG_STRATA_MAX_EXPERTS
+alignb 8
+g_sc_freq:              resb ENG_STRATA_MAX_EXPERTS
 
 alignb 8
 g_sc_clock_hand:        resd 1
 g_sc_slots_used:        resd 1
 g_sc_pending_cnt:       resd 1
-                        resd 1
+g_sc_age_ctr:           resd 1
 g_sc_hits:              resq 1
 g_sc_misses:            resq 1
 g_sc_promotions:        resq 1
