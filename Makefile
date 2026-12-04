@@ -1,518 +1,351 @@
 .DELETE_ON_ERROR:
 
-# --- Cross-platform toolchain detection ---
-# Linux  : GNU binutils (ld, objcopy) supports all ELF and linker-script flags natively.
-# macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
-UNAME_S := $(shell uname -s)
+# ============================================================================
+# llm-asm — Unified Pure x86-64 NASM (AVX1, zero libc) + Vulkan 1.3 Makefile
+#
+# Architecture:
+#   engine/core/  — syscalls, math, tokenizer, cli_common, constants, isa
+#   engine/cpu/   — thread_pool, bf16_embed, moe_offload, q4_0_avx1, q2_0_avx1
+#   engine/vk/    — vk_runtime, vk_dispatch, strata_cache, shared Polaris shaders
+#   graphs/       — minicpm5, inkling2, gemma4, lfm3, qwen3
+# ============================================================================
 
+UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   LLVM_BIN := $(firstword \
     $(wildcard /opt/homebrew/opt/llvm/bin) \
     $(wildcard /usr/local/opt/llvm/bin) \
-    $(wildcard /opt/local/libexec/llvm-devel/bin) \
-    $(wildcard /opt/local/libexec/llvm-21/bin) \
-    $(wildcard /opt/local/libexec/llvm-19/bin) \
-    $(wildcard /opt/local/libexec/llvm-18/bin) \
-    $(wildcard /opt/local/libexec/llvm-17/bin) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
-  OS_LD   := $(if $(LLVM_BIN),$(LLVM_BIN)/ld.lld,ld.lld)
-  OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
-  LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
+  LD := $(if $(shell command -v mold 2>/dev/null),mold,$(if $(LLVM_BIN),$(LLVM_BIN)/ld.lld,ld.lld))
 else
-  LD      := ld
-  OBJCOPY := objcopy
-  OS_LD   := ld
+  LD := ld
 endif
 
-NASM := nasm
+NASM       := nasm
+GLSLC      := glslc
+SPIRV_AS   := spirv-as
+SPIRV_OPT  := spirv-opt
+SPIRV_VAL  := spirv-val
 
-LDFLAGS := --gc-sections -s -z noexecstack -z noseparate-code
-BUILD   := build
+BUILD      := build
+VK_LDFLAGS := --dynamic-linker /lib64/ld-linux-x86-64.so.2 --gc-sections -s -z noexecstack
 
-# Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
-FAST_Q8 ?= 1
-AVX1    ?= 0
-# F16C: hardware vcvtph2ps (Ivy Bridge / Haswell+). Defaults to 1 when AVX1=0, 0 when AVX1=1.
-# Pass AVX1=1 F16C=1 for Intel Ivy Bridge (e.g. Core i5-3470).
-ifeq ($(AVX1),1)
-F16C    ?= 0
-else
-F16C    ?= 1
-endif
-# SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
-# SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
-# FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
-#   make BUILD=build-sse2 SSE2=1 os
-SSE2    ?= 0
-ifeq ($(SSE2),1)
-FAST_Q8 := 1
-MATMUL_SRC := matmul_sse2
-ifeq ($(AVX1),1)
-$(error SSE2=1 and AVX1=1 are different baselines; pick one)
-endif
-else
-MATMUL_SRC := matmul
-endif
-MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
-DATA    ?= data/tinyshakespeare.txt
-SMP     ?= 16
-RAM     ?= 2G
-CMDLINE ?=
+# --- Shared Engine (`engine/`) ---
+ENG_DIR        := engine
+ENG_BUILD      := $(BUILD)/engine
+ENG_CORE_BUILD := $(ENG_BUILD)/core
+ENG_CPU_BUILD  := $(ENG_BUILD)/cpu
+ENG_VK_BUILD   := $(ENG_BUILD)/vk
+ENG_SHADER_SRC := $(ENG_DIR)/vk/shaders
+ENG_SHADER_OUT := $(ENG_VK_BUILD)/shaders
+ENG_AFLAGS     := -f elf64 -DAVX1=1 -DF16C=0 -I$(ENG_DIR)/core/ -I$(ENG_DIR)/cpu/ -I$(ENG_DIR)/vk/
 
-# Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_f16c_$(F16C)_sse2_$(SSE2)
+ENG_SHARED_SPVS := \
+	$(ENG_SHADER_OUT)/vk_rmsnorm.spv \
+	$(ENG_SHADER_OUT)/vk_swiglu.spv \
+	$(ENG_SHADER_OUT)/vk_swiglu_packed.spv \
+	$(ENG_SHADER_OUT)/vk_vec_add.spv \
+	$(ENG_SHADER_OUT)/vk_embed_q4.spv \
+	$(ENG_SHADER_OUT)/vk_q4_gemm_b1.spv \
+	$(ENG_SHADER_OUT)/vk_q4_gemm_b4.spv \
+	$(ENG_SHADER_OUT)/vk_q4_gemm_b8.spv \
+	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b1.spv \
+	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b4.spv \
+	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b8.spv \
+	$(ENG_SHADER_OUT)/vk_argmax_pairs.spv \
+	$(ENG_SHADER_OUT)/vk_argmax_raw.spv
 
-# --- Shared x86-64 NASM modules ---
-SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/
+ENG_BASE_OBJS := \
+	$(ENG_CORE_BUILD)/syscalls.o \
+	$(ENG_CORE_BUILD)/math.o \
+	$(ENG_CORE_BUILD)/tokenizer.o
 
-# --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
-P1_DIR  := 01-qwen3-inference
-TARGET  := $(BUILD)/asm-llm
-TEST    := $(BUILD)/test_math
+ENG_CORE_OBJS := \
+	$(ENG_BASE_OBJS) \
+	$(ENG_CORE_BUILD)/cli_common.o
 
-P1_SHARED_OBJS := \
-	$(BUILD)/syscalls.o \
-	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
-	$(BUILD)/threads.o \
-	$(BUILD)/tokenizer.o \
-	$(BUILD)/transformer.o
+ENG_CPU_COMMON_OBJS := \
+	$(ENG_CPU_BUILD)/thread_pool.o \
+	$(ENG_CPU_BUILD)/bf16_embed.o \
+	$(ENG_CPU_BUILD)/moe_offload.o
 
-P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
+ENG_VK_OBJS := \
+	$(ENG_VK_BUILD)/vk_runtime.o \
+	$(ENG_VK_BUILD)/vk_dispatch.o \
+	$(ENG_VK_BUILD)/strata_cache.o
 
-TEST_OBJS := \
-	$(BUILD)/syscalls.o \
-	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
-	$(BUILD)/test_math.o
+# --- Graph Targets ---
+G_MC5_TARGET   := $(BUILD)/asm-minicpm5
+G_IK2_TARGET   := $(BUILD)/asm-inkling2
+G_G4_TARGET    := $(BUILD)/asm-gemma4
+G_LFM3_TARGET  := $(BUILD)/asm-lfm3
+G_QWEN3_TARGET := $(BUILD)/asm-qwen3
 
-# --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
-P2_DIR     := 02-baremetal-os
-OS_BUILD   := $(BUILD)/os
-OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
-OS_ELF     := $(BUILD)/asm-llm-os.elf
-OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -DSSE2=$(SSE2) -I$(SHARED_DIR)/ -I$(P2_DIR)/
-OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
+ALL_TARGETS := $(G_MC5_TARGET) $(G_IK2_TARGET) $(G_G4_TARGET) $(G_LFM3_TARGET) $(G_QWEN3_TARGET)
 
-OS_OBJS := \
-	$(OS_BUILD)/boot.o \
-	$(OS_BUILD)/drivers.o \
-	$(OS_BUILD)/fbcon.o \
-	$(OS_BUILD)/runtime.o \
-	$(OS_BUILD)/smp.o \
-	$(OS_BUILD)/kernel.o \
-	$(OS_BUILD)/math.o \
-	$(OS_BUILD)/matmul.o \
-	$(OS_BUILD)/tokenizer.o \
-	$(OS_BUILD)/transformer.o
+.PHONY: all minicpm5 inkling2 gemma4 lfm3 qwen3 \
+        check-all minicpm5-check inkling2-check gemma4-check lfm3-check qwen3-check spirv-check \
+        clean
 
-# --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
-P3_DIR       := 03-minigpt-train
-TRAIN_BUILD  := $(BUILD)/train
-TRAIN_TARGET := $(BUILD)/asm-gpt-train
-TRAIN_AFLAGS := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P3_DIR)/
+all: minicpm5 inkling2 gemma4 lfm3 qwen3
 
-TRAIN_OBJS := \
-	$(BUILD)/syscalls.o \
-	$(BUILD)/math.o \
-	$(TRAIN_BUILD)/sgemm.o \
-	$(TRAIN_BUILD)/kernels.o \
-	$(TRAIN_BUILD)/model.o \
-	$(TRAIN_BUILD)/tui.o \
-	$(TRAIN_BUILD)/main.o
+minicpm5: $(G_MC5_TARGET)
+inkling2: $(G_IK2_TARGET)
+gemma4:   $(G_G4_TARGET)
+lfm3:     $(G_LFM3_TARGET)
+qwen3:    $(G_QWEN3_TARGET)
 
-.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check clean
+# --- Engine Build Rules ---
+$(ENG_CORE_BUILD) $(ENG_CPU_BUILD) $(ENG_VK_BUILD) $(ENG_SHADER_OUT):
+	mkdir -p $@
 
-all: inference $(TEST) os train
-
-# --- Phase 1 Targets ---
-inference: $(TARGET)
-
-test-math: $(TEST)
-
-$(BUILD):
-	mkdir -p $(BUILD)
-
-$(FAST_Q8_STAMP): | $(BUILD)
-	rm -f $(BUILD)/.cfg_* $(BUILD)/.fast_q8_* && touch $@
-
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
-
-$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
-
-$(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
-
-$(TARGET): $(P1_OBJS)
-	$(LD) $(LDFLAGS) $(P1_OBJS) -o $@
-
-$(TEST): $(TEST_OBJS)
-	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
-
-check: $(TARGET)
-	ls -la $(TARGET)
-	file $(TARGET)
-	readelf -d $(TARGET) || true
-	wc -l $(SHARED_DIR)/*.asm $(SHARED_DIR)/*.inc $(P1_DIR)/*.asm
-
-# --- Phase 2 Targets ---
-$(OS_BUILD):
-	mkdir -p $(OS_BUILD)
-
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
-
-$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
-	$(OS_LD) $(OS_LDFLAGS) $(OS_OBJS) -o $@
-
-$(OS_ELF): $(OS_ELF64)
-	$(OBJCOPY) -O elf32-i386 $< $@
-
-os: $(OS_ELF)
-
-os-check: $(OS_ELF)
-	ls -la $(OS_ELF)
-	file $(OS_ELF)
-	readelf -S $(OS_ELF)
-	readelf -l $(OS_ELF)
-	readelf -d $(OS_ELF) || true
-	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
-
-os-iso: $(OS_ELF)
-	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
-
-# Scan built binaries for instructions outside the selected baseline.
-#   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
-#   SSE2=1: the Phase 2 kernel against the x86-64 SSE2 profile
-# need-isa comes first, so a run without AVX1=1 / SSE2=1 stops before it rebuilds anything
-ifeq ($(SSE2),1)
-isa-check: need-isa $(OS_ELF)
-	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
-else ifeq ($(F16C),1)
-isa-check: need-isa $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
-	python3 scripts/check_isa.py --profile ivybridge $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
-else
-isa-check: need-isa $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
-	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF) $(TRAIN_TARGET)
-endif
-
-.PHONY: need-isa
-need-isa:
-	@test "$(AVX1)" = 1 -o "$(SSE2)" = 1 || { echo "isa-check needs AVX1=1 or SSE2=1 (it scans the AVX1 / SSE2 binaries)" >&2; exit 2; }
-
-os-run: $(OS_ELF)
-	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
-		-kernel $(OS_ELF) -initrd "$(MODEL)" \
-		-append '$(CMDLINE)' -nographic
-
-# --- Phase 3 Targets ---
-$(TRAIN_BUILD):
-	mkdir -p $(TRAIN_BUILD)
-
-$(TRAIN_BUILD)/%.o: $(P3_DIR)/%.asm $(P3_DIR)/train_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(TRAIN_BUILD)
-	$(NASM) $(TRAIN_AFLAGS) $< -o $@
-
-$(TRAIN_TARGET): $(TRAIN_OBJS)
-	$(LD) $(LDFLAGS) $(TRAIN_OBJS) -o $@
-
-train: $(TRAIN_TARGET)
-
-# Phase 3 supports both AVX2+FMA (AVX1=0) and Ivy/Sandy Bridge (AVX1=1)
-
-train-check: $(TRAIN_TARGET)
-	ls -la $(TRAIN_TARGET)
-	file $(TRAIN_TARGET)
-	readelf -d $(TRAIN_TARGET) || true
-	readelf -S $(TRAIN_TARGET)
-	wc -l $(P3_DIR)/*.asm $(P3_DIR)/*.inc
-
-check-all: check os-check train-check
-
-# Exporter on fabricated checkpoints (no real weights): single file vs shards,
-# tied lm_head.weight, untied lm_head refused, engine loads the result.
-export-check: $(TARGET)
-	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
-
-clean:
-	rm -rf $(BUILD)
-
-# --- Shared Vulkan 1.3 Runtime ASM & Polaris 10 Shaders (reused across all GPU engines) ---
-SPIRV_AS       := spirv-as
-SPIRV_VAL      := spirv-val
-GLSLC          := glslc
-SPIRV_OPT      := spirv-opt
-VK_SHADER_SRC  := $(SHARED_DIR)/vk/shaders
-VK_SHADER_OUT  := $(BUILD)/vk/shaders
-VK_RT_OBJ      := $(BUILD)/vk_runtime.o
-VK_LDFLAGS     := --dynamic-linker /lib64/ld-linux-x86-64.so.2 --gc-sections -s -z noexecstack
-
-VK_SHARED_SPVS := \
-	$(VK_SHADER_OUT)/vk_q4_gemm_b1.spv \
-	$(VK_SHADER_OUT)/vk_q4_gemm_b4.spv \
-	$(VK_SHADER_OUT)/vk_q4_gemm_b8.spv \
-	$(VK_SHADER_OUT)/vk_lmhead_argmax_b1.spv \
-	$(VK_SHADER_OUT)/vk_lmhead_argmax_b4.spv \
-	$(VK_SHADER_OUT)/vk_lmhead_argmax_b8.spv \
-	$(VK_SHADER_OUT)/vk_argmax_pairs.spv \
-	$(VK_SHADER_OUT)/vk_argmax_raw.spv \
-	$(VK_SHADER_OUT)/vk_rmsnorm.spv \
-	$(VK_SHADER_OUT)/vk_swiglu.spv \
-	$(VK_SHADER_OUT)/vk_embed_q4.spv
-
-$(VK_SHADER_OUT):
-	mkdir -p $(VK_SHADER_OUT)
-
-$(VK_SHADER_OUT)/%.spv: $(VK_SHADER_SRC)/%.comp | $(VK_SHADER_OUT)
+$(ENG_SHADER_OUT)/%.spv: $(ENG_SHADER_SRC)/%.comp | $(ENG_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(VK_SHADER_OUT)/vk_q4_gemm_b%.spv: $(VK_SHADER_SRC)/vk_q4_gemm.comp | $(VK_SHADER_OUT)
+$(ENG_SHADER_OUT)/vk_swiglu_packed.spv: $(ENG_SHADER_SRC)/vk_swiglu.comp | $(ENG_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DSWIGLU_PACKED_GU=1 $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(ENG_SHADER_OUT)/vk_q4_gemm_b%.spv: $(ENG_SHADER_SRC)/vk_q4_gemm.comp | $(ENG_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(VK_SHADER_OUT)/vk_lmhead_argmax_b%.spv: $(VK_SHADER_SRC)/vk_lmhead_argmax.comp | $(VK_SHADER_OUT)
+$(ENG_SHADER_OUT)/vk_lmhead_argmax_b%.spv: $(ENG_SHADER_SRC)/vk_lmhead_argmax.comp | $(ENG_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(VK_SHADER_OUT)/vk_argmax_pairs.spv: $(VK_SHADER_SRC)/vk_argmax.comp | $(VK_SHADER_OUT)
+$(ENG_SHADER_OUT)/vk_argmax_pairs.spv: $(ENG_SHADER_SRC)/vk_argmax.comp | $(ENG_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O -DARGMAX_PAIRS=1 $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(VK_SHADER_OUT)/vk_argmax_raw.spv: $(VK_SHADER_SRC)/vk_argmax.comp | $(VK_SHADER_OUT)
+$(ENG_SHADER_OUT)/vk_argmax_raw.spv: $(ENG_SHADER_SRC)/vk_argmax.comp | $(ENG_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O -DARGMAX_PAIRS=0 $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(VK_RT_OBJ): $(SHARED_DIR)/vk_runtime.asm $(SHARED_DIR)/vk_constants.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
+$(ENG_CORE_BUILD)/%.o: $(ENG_DIR)/core/%.asm $(ENG_DIR)/core/constants.inc $(ENG_DIR)/core/isa.inc $(ENG_DIR)/core/cli_common.inc | $(ENG_CORE_BUILD)
+	$(NASM) $(ENG_AFLAGS) $< -o $@
 
-# --- Phase 1 Vulkan GPU Target (Pure x86-64 NASM + shared vk_runtime & Polaris 10 shaders, zero libc) ---
-SHADER_SRC_DIR := $(P1_DIR)/shaders
-SHADER_OUT_DIR := $(BUILD)/shaders
-VK_SHADERS     := dequant_embed rmsnorm q8_gemv qk_norm_rope_kv gqa_attn
-VK_SPVS        := $(patsubst %,$(SHADER_OUT_DIR)/%.spv,$(VK_SHADERS)) $(VK_SHADER_OUT)/vk_swiglu.spv $(VK_SHADER_OUT)/vk_argmax_raw.spv
-VK_TARGET      := $(BUILD)/asm-llm-vk
-VK_AFLAGS      := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DF16C=$(F16C) -DVULKAN=1 -I$(SHARED_DIR)/ -I$(P1_DIR)/ -I$(SHADER_OUT_DIR)/ -I$(VK_SHADER_OUT)/
+$(ENG_CPU_BUILD)/%.o: $(ENG_DIR)/cpu/%.asm $(ENG_DIR)/core/constants.inc $(ENG_DIR)/cpu/cpu_common.inc | $(ENG_CPU_BUILD)
+	$(NASM) $(ENG_AFLAGS) $< -o $@
 
-$(SHADER_OUT_DIR):
-	mkdir -p $(SHADER_OUT_DIR)
+$(ENG_VK_BUILD)/%.o: $(ENG_DIR)/vk/%.asm $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/vk/vk_dispatch.inc $(ENG_DIR)/vk/strata_cache.inc | $(ENG_VK_BUILD)
+	$(NASM) $(ENG_AFLAGS) $< -o $@
 
-$(SHADER_OUT_DIR)/%.spv: $(SHADER_SRC_DIR)/%.spvasm | $(SHADER_OUT_DIR)
-	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+# ============================================================================
+# 1. MiniCPM5-15B-A2.5B (`build/asm-minicpm5`)
+# ============================================================================
+G_MC5_DIR        := graphs/minicpm5
+G_MC5_BUILD      := $(BUILD)/graphs/minicpm5
+G_MC5_SHADER_OUT := $(G_MC5_BUILD)/shaders
+G_MC5_SHADERS    := mc5_gqa_attn mc5_moe_q2_0 mc5_moe_router mc5_rope_kv
+G_MC5_SPVS       := $(patsubst %,$(G_MC5_SHADER_OUT)/%.spv,$(G_MC5_SHADERS)) $(ENG_SHARED_SPVS)
+G_MC5_AFLAGS     := $(ENG_AFLAGS) -I$(G_MC5_DIR)/ -I$(G_MC5_SHADER_OUT)/ -I$(ENG_SHADER_OUT)/
 
-$(BUILD)/vulkan.o: $(P1_DIR)/vulkan.asm $(P1_DIR)/vulkan_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(VK_SPVS) $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(VK_AFLAGS) $< -o $@
+$(G_MC5_BUILD) $(G_MC5_SHADER_OUT):
+	mkdir -p $@
 
-$(BUILD)/main_vk.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(VK_AFLAGS) $< -o $@
-
-$(VK_TARGET): $(P1_SHARED_OBJS) $(VK_RT_OBJ) $(BUILD)/vulkan.o $(BUILD)/main_vk.o
-	$(LD) $(VK_LDFLAGS) $(P1_SHARED_OBJS) $(VK_RT_OBJ) $(BUILD)/vulkan.o $(BUILD)/main_vk.o -lvulkan -o $@
-
-.PHONY: inference-vk vk-check
-inference-vk: $(VK_TARGET)
-
-vk-check: $(VK_TARGET)
-	ls -la $(VK_TARGET)
-	file $(VK_TARGET)
-	readelf -d $(VK_TARGET) | grep NEEDED || true
-ifeq ($(AVX1),1)
-ifeq ($(F16C),1)
-	python3 scripts/check_isa.py --profile ivybridge $(VK_TARGET)
-else
-	python3 scripts/check_isa.py --profile avx1 $(VK_TARGET)
-endif
-endif
-
-# --- Phase 7: LFM3-1.7B-Looped 256K Vulkan GPU Engine (Pure x86-64 NASM + shared vk_runtime & Polaris 10 shaders, zero libc) ---
-P7_DIR           := 07-lfm3-vulkan
-LFM3_BUILD       := $(BUILD)/lfm3
-LFM3_SHADER_SRC  := $(P7_DIR)/shaders
-LFM3_SHADER_OUT  := $(LFM3_BUILD)/shaders
-LFM3_SHADERS     := lfm3_embed_q4 lfm3_rmsnorm lfm3_short_conv lfm3_qk_norm_rope_kvq8 lfm3_gqa_attn_q8 lfm3_gqa_attn_splitk lfm3_gqa_reduce lfm3_rmsnorm_batch lfm3_short_conv_batch lfm3_gqa_attn_batch_q8 lfm3_embed_q4_batch lfm3_qk_norm_rope_kvq8_batch
-LFM3_SPVS        := $(patsubst %,$(LFM3_SHADER_OUT)/%.spv,$(LFM3_SHADERS)) $(VK_SHADER_OUT)/vk_q4_gemm_b1.spv $(VK_SHADER_OUT)/vk_q4_gemm_b8.spv $(VK_SHADER_OUT)/vk_argmax_raw.spv $(VK_SHADER_OUT)/vk_swiglu.spv
-LFM3_TARGET      := $(BUILD)/asm-lfm3-vk
-LFM3_AFLAGS      := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P7_DIR)/ -I$(LFM3_SHADER_OUT)/ -I$(VK_SHADER_OUT)/
-
-$(LFM3_BUILD):
-	mkdir -p $(LFM3_BUILD)
-
-$(LFM3_SHADER_OUT):
-	mkdir -p $(LFM3_SHADER_OUT)
-
-$(LFM3_SHADER_OUT)/%.spv: $(LFM3_SHADER_SRC)/%.spvasm | $(LFM3_SHADER_OUT)
-	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
-
-$(LFM3_BUILD)/lfm3_vulkan.o: $(P7_DIR)/lfm3_vulkan.asm $(P7_DIR)/lfm3_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(LFM3_SPVS) $(FAST_Q8_STAMP) | $(LFM3_BUILD)
-	$(NASM) $(LFM3_AFLAGS) $< -o $@
-
-$(LFM3_BUILD)/main.o: $(P7_DIR)/main.asm $(P7_DIR)/lfm3_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(LFM3_BUILD)
-	$(NASM) $(LFM3_AFLAGS) $< -o $@
-
-$(LFM3_TARGET): $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(LFM3_BUILD)/lfm3_vulkan.o $(LFM3_BUILD)/main.o
-	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(LFM3_BUILD)/lfm3_vulkan.o $(LFM3_BUILD)/main.o -lvulkan -o $@
-
-.PHONY: lfm3-vk lfm3-check
-lfm3-vk: $(LFM3_TARGET)
-
-lfm3-check: $(LFM3_TARGET)
-	ls -la $(LFM3_TARGET)
-	file $(LFM3_TARGET)
-	readelf -d $(LFM3_TARGET) | grep NEEDED || true
-ifeq ($(AVX1),1)
-ifeq ($(F16C),1)
-	python3 scripts/check_isa.py --profile ivybridge $(LFM3_TARGET)
-else
-	python3 scripts/check_isa.py --profile avx1 $(LFM3_TARGET)
-endif
-endif
-
-# --- Phase 9: Gemma 4 E4B 32K Batched Vulkan GPU Engine (Pure x86-64 NASM + shared vk_runtime & Polaris 10 shaders, zero libc) ---
-P9_DIR           := 09-gemma4-vulkan
-G4_BUILD         := $(BUILD)/gemma4
-G4_SHADER_SRC    := $(P9_DIR)/shaders
-G4_SHADER_OUT    := $(G4_BUILD)/shaders
-G4_SHADERS       := g4_ple_combine g4_geglu
-G4_SPEC_SPVS     := $(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd256.spv $(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd512.spv $(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd256.spv $(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd512.spv $(G4_SHADER_OUT)/g4_gqa_reduce_hd256.spv $(G4_SHADER_OUT)/g4_gqa_reduce_hd512.spv $(G4_SHADER_OUT)/g4_ffn_geglu_b1.spv $(G4_SHADER_OUT)/g4_ple_gate_geglu_b1.spv
-G4_SHARED_SPVS   := $(VK_SHADER_OUT)/vk_embed_q4.spv $(VK_SHADER_OUT)/vk_rmsnorm.spv $(VK_SHADER_OUT)/vk_q4_gemm_b1.spv $(VK_SHADER_OUT)/vk_q4_gemm_b4.spv $(VK_SHADER_OUT)/vk_q4_gemm_b8.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b1.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b4.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b8.spv $(VK_SHADER_OUT)/vk_argmax_pairs.spv
-G4_SPVS          := $(patsubst %,$(G4_SHADER_OUT)/%.spv,$(G4_SHADERS)) $(G4_SPEC_SPVS) $(G4_SHARED_SPVS)
-G4_TARGET        := $(BUILD)/asm-gemma4-vk
-G4_AFLAGS        := -f elf64 -DAVX1=$(AVX1) -DF16C=$(F16C) -I$(SHARED_DIR)/ -I$(P9_DIR)/ -I$(G4_SHADER_OUT)/ -I$(VK_SHADER_OUT)/
-
-$(G4_BUILD):
-	mkdir -p $(G4_BUILD)
-
-$(G4_SHADER_OUT):
-	mkdir -p $(G4_SHADER_OUT)
-
-$(G4_SHADER_OUT)/%.spv: $(G4_SHADER_SRC)/%.comp | $(G4_SHADER_OUT)
+$(G_MC5_SHADER_OUT)/%.spv: $(G_MC5_DIR)/shaders/%.comp | $(G_MC5_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd%.spv: $(G4_SHADER_SRC)/g4_qk_norm_rope_kv.comp | $(G4_SHADER_OUT)
-	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+$(G_MC5_BUILD)/mc5_graph.o: $(G_MC5_DIR)/mc5_graph.asm $(G_MC5_DIR)/mc5_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/vk/vk_dispatch.inc $(ENG_DIR)/vk/strata_cache.inc $(ENG_DIR)/cpu/cpu_common.inc $(G_MC5_SPVS) | $(G_MC5_BUILD)
+	$(NASM) $(G_MC5_AFLAGS) $< -o $@
 
-$(G4_SHADER_OUT)/g4_gqa_attn_splitk_hd%.spv: $(G4_SHADER_SRC)/g4_gqa_attn_splitk.comp | $(G4_SHADER_OUT)
-	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+$(G_MC5_BUILD)/main.o: $(G_MC5_DIR)/main.asm $(G_MC5_DIR)/mc5_constants.inc $(ENG_DIR)/core/cli_common.inc $(ENG_DIR)/core/constants.inc $(ENG_DIR)/vk/vk_constants.inc | $(G_MC5_BUILD)
+	$(NASM) $(G_MC5_AFLAGS) $< -o $@
 
-$(G4_SHADER_OUT)/g4_gqa_reduce_hd%.spv: $(G4_SHADER_SRC)/g4_gqa_reduce.comp | $(G4_SHADER_OUT)
-	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+$(G_MC5_TARGET): $(ENG_CORE_OBJS) $(ENG_CPU_COMMON_OBJS) $(ENG_CPU_BUILD)/q4_0_avx1.o $(ENG_VK_OBJS) $(G_MC5_BUILD)/mc5_graph.o $(G_MC5_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $^ -lvulkan -o $@
 
-$(G4_SHADER_OUT)/g4_ffn_geglu_b%.spv: $(G4_SHADER_SRC)/g4_ffn_geglu.comp | $(G4_SHADER_OUT)
-	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+# ============================================================================
+# 2. Inkling-2-Mini (`build/asm-inkling2`)
+# ============================================================================
+G_IK2_DIR        := graphs/inkling2
+G_IK2_BUILD      := $(BUILD)/graphs/inkling2
+G_IK2_SHADER_OUT := $(G_IK2_BUILD)/shaders
+G_IK2_SHADERS    := ik2_attn_res_mix ik2_f32_gemv ik2_loop_ctrl ik2_moe_q2_0 ik2_moe_router ik2_qkv_clip_kv ik2_rel_gqa_attn ik2_shortconv
+G_IK2_SPVS       := $(patsubst %,$(G_IK2_SHADER_OUT)/%.spv,$(G_IK2_SHADERS)) $(ENG_SHARED_SPVS)
+G_IK2_AFLAGS     := $(ENG_AFLAGS) -I$(G_IK2_DIR)/ -I$(G_IK2_SHADER_OUT)/ -I$(ENG_SHADER_OUT)/
 
-$(G4_SHADER_OUT)/g4_ple_gate_geglu_b%.spv: $(G4_SHADER_SRC)/g4_ple_gate_geglu.comp | $(G4_SHADER_OUT)
-	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
-	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
-	mv $@.tmp $@
+$(G_IK2_BUILD) $(G_IK2_SHADER_OUT):
+	mkdir -p $@
 
-$(G4_BUILD)/g4_vulkan.o: $(P9_DIR)/g4_vulkan.asm $(P9_DIR)/g4_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(G4_SPVS) | $(G4_BUILD)
-	$(NASM) $(G4_AFLAGS) $< -o $@
-
-$(G4_BUILD)/main.o: $(P9_DIR)/main.asm $(P9_DIR)/g4_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc | $(G4_BUILD)
-	$(NASM) $(G4_AFLAGS) $< -o $@
-
-$(G4_TARGET): $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(G4_BUILD)/g4_vulkan.o $(G4_BUILD)/main.o
-	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(G4_BUILD)/g4_vulkan.o $(G4_BUILD)/main.o -lvulkan -o $@
-
-.PHONY: gemma4-vk gemma4-check vk-all vk-check-all
-gemma4-vk: $(G4_TARGET)
-
-gemma4-check: $(G4_TARGET)
-	ls -la $(G4_TARGET)
-	file $(G4_TARGET)
-	readelf -d $(G4_TARGET) | grep NEEDED || true
-ifeq ($(AVX1),1)
-ifeq ($(F16C),1)
-	python3 scripts/check_isa.py --profile ivybridge $(G4_TARGET)
-else
-	python3 scripts/check_isa.py --profile avx1 $(G4_TARGET)
-endif
-endif
-
-# --- Phase 10: Inkling-2-Mini 32K Hybrid MoE Vulkan GPU Engine (Pure x86-64 NASM, AVX1, zero libc) ---
-P10_DIR           := 10-inkling2-vulkan
-IK2_BUILD         := $(BUILD)/inkling2
-IK2_SHADER_SRC    := $(P10_DIR)/shaders
-IK2_SHADER_OUT    := $(IK2_BUILD)/shaders
-IK2_SHADERS       := ik2_attn_res_mix ik2_f32_gemv ik2_loop_ctrl ik2_moe_q2_0 ik2_moe_router ik2_qkv_clip_kv ik2_rel_gqa_attn ik2_shortconv
-IK2_SHARED_SPVS   := $(VK_SHADER_OUT)/vk_rmsnorm.spv $(VK_SHADER_OUT)/vk_swiglu.spv $(VK_SHADER_OUT)/vk_q4_gemm_b1.spv $(VK_SHADER_OUT)/vk_q4_gemm_b4.spv $(VK_SHADER_OUT)/vk_q4_gemm_b8.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b1.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b4.spv $(VK_SHADER_OUT)/vk_lmhead_argmax_b8.spv $(VK_SHADER_OUT)/vk_argmax_pairs.spv
-IK2_SPVS          := $(patsubst %,$(IK2_SHADER_OUT)/%.spv,$(IK2_SHADERS)) $(IK2_SHARED_SPVS)
-IK2_TARGET        := $(BUILD)/asm-inkling2-vk
-IK2_AFLAGS        := -f elf64 -DAVX1=1 -DF16C=0 -I$(SHARED_DIR)/ -I$(P10_DIR)/ -I$(IK2_SHADER_OUT)/ -I$(VK_SHADER_OUT)/
-
-$(IK2_BUILD):
-	mkdir -p $(IK2_BUILD)
-
-$(IK2_SHADER_OUT):
-	mkdir -p $(IK2_SHADER_OUT)
-
-$(IK2_SHADER_OUT)/%.spv: $(IK2_SHADER_SRC)/%.comp | $(IK2_SHADER_OUT)
+$(G_IK2_SHADER_OUT)/%.spv: $(G_IK2_DIR)/shaders/%.comp | $(G_IK2_SHADER_OUT)
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
 	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
 
-$(IK2_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc | $(IK2_BUILD)
-	$(NASM) $(IK2_AFLAGS) $< -o $@
+$(G_IK2_BUILD)/ik2_graph.o: $(G_IK2_DIR)/ik2_graph.asm $(G_IK2_DIR)/ik2_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/vk/vk_dispatch.inc $(ENG_DIR)/vk/strata_cache.inc $(ENG_DIR)/cpu/cpu_common.inc $(G_IK2_SPVS) | $(G_IK2_BUILD)
+	$(NASM) $(G_IK2_AFLAGS) $< -o $@
 
-$(IK2_BUILD)/ik2_cpu_q2_0.o: $(P10_DIR)/ik2_cpu_q2_0.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc | $(IK2_BUILD)
-	$(NASM) $(IK2_AFLAGS) $< -o $@
+$(G_IK2_BUILD)/main.o: $(G_IK2_DIR)/main.asm $(G_IK2_DIR)/ik2_constants.inc $(ENG_DIR)/core/cli_common.inc $(ENG_DIR)/core/constants.inc $(ENG_DIR)/vk/vk_constants.inc | $(G_IK2_BUILD)
+	$(NASM) $(G_IK2_AFLAGS) $< -o $@
 
-$(IK2_BUILD)/ik2_vulkan.o: $(P10_DIR)/ik2_vulkan.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc $(IK2_SPVS) | $(IK2_BUILD)
-	$(NASM) $(IK2_AFLAGS) $< -o $@
+$(G_IK2_TARGET): $(ENG_CORE_OBJS) $(ENG_CPU_COMMON_OBJS) $(ENG_CPU_BUILD)/q2_0_avx1.o $(ENG_VK_OBJS) $(G_IK2_BUILD)/ik2_graph.o $(G_IK2_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $^ -lvulkan -o $@
 
-$(IK2_BUILD)/main.o: $(P10_DIR)/main.asm $(P10_DIR)/ik2_constants.inc $(SHARED_DIR)/vk_constants.inc $(SHARED_DIR)/constants.inc | $(IK2_BUILD)
-	$(NASM) $(IK2_AFLAGS) $< -o $@
+# ============================================================================
+# 3. Gemma 4 E4B (`build/asm-gemma4`)
+# ============================================================================
+G_G4_DIR        := graphs/gemma4
+G_G4_BUILD      := $(BUILD)/graphs/gemma4
+G_G4_SHADER_OUT := $(G_G4_BUILD)/shaders
+G_G4_SHADERS    := g4_ple_combine g4_geglu
+G_G4_SPEC_SPVS  := \
+	$(G_G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd256.spv \
+	$(G_G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd512.spv \
+	$(G_G4_SHADER_OUT)/g4_gqa_attn_splitk_hd256.spv \
+	$(G_G4_SHADER_OUT)/g4_gqa_attn_splitk_hd512.spv \
+	$(G_G4_SHADER_OUT)/g4_gqa_reduce_hd256.spv \
+	$(G_G4_SHADER_OUT)/g4_gqa_reduce_hd512.spv \
+	$(G_G4_SHADER_OUT)/g4_ffn_geglu_b1.spv \
+	$(G_G4_SHADER_OUT)/g4_ple_gate_geglu_b1.spv
+G_G4_SPVS       := $(patsubst %,$(G_G4_SHADER_OUT)/%.spv,$(G_G4_SHADERS)) $(G_G4_SPEC_SPVS) $(ENG_SHARED_SPVS)
+G_G4_AFLAGS     := $(ENG_AFLAGS) -I$(G_G4_DIR)/ -I$(G_G4_SHADER_OUT)/ -I$(ENG_SHADER_OUT)/
 
-$(IK2_TARGET): $(BUILD)/syscalls.o $(IK2_BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(IK2_BUILD)/ik2_cpu_q2_0.o $(IK2_BUILD)/ik2_vulkan.o $(IK2_BUILD)/main.o
-	$(LD) $(VK_LDFLAGS) $(BUILD)/syscalls.o $(IK2_BUILD)/math.o $(BUILD)/tokenizer.o $(VK_RT_OBJ) $(IK2_BUILD)/ik2_cpu_q2_0.o $(IK2_BUILD)/ik2_vulkan.o $(IK2_BUILD)/main.o -lvulkan -o $@
+$(G_G4_BUILD) $(G_G4_SHADER_OUT):
+	mkdir -p $@
 
-.PHONY: inkling2-vk inkling2-vk-check
-inkling2-vk: $(IK2_TARGET)
+$(G_G4_SHADER_OUT)/%.spv: $(G_G4_DIR)/shaders/%.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
 
-inkling2-vk-check: $(IK2_TARGET)
-	ls -la $(IK2_TARGET)
-	file $(IK2_TARGET)
-	readelf -d $(IK2_TARGET) | grep NEEDED
-	@test "$$(readelf -d $(IK2_TARGET) | grep -c '(NEEDED)')" -eq 1 && readelf -d $(IK2_TARGET) | grep -q '\[libvulkan\.so\.1\]' || { echo "ERROR: expected ONLY NEEDED: libvulkan.so.1" >&2; exit 1; }
-	python3 scripts/check_isa.py --profile avx1 $(IK2_TARGET)
+$(G_G4_SHADER_OUT)/g4_qk_norm_rope_kv_hd%.spv: $(G_G4_DIR)/shaders/g4_qk_norm_rope_kv.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
 
-vk-all: inference-vk lfm3-vk gemma4-vk inkling2-vk
+$(G_G4_SHADER_OUT)/g4_gqa_attn_splitk_hd%.spv: $(G_G4_DIR)/shaders/g4_gqa_attn_splitk.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
 
-vk-check-all: vk-check lfm3-check gemma4-check inkling2-vk-check
+$(G_G4_SHADER_OUT)/g4_gqa_reduce_hd%.spv: $(G_G4_DIR)/shaders/g4_gqa_reduce.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DHEAD_DIM=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G_G4_SHADER_OUT)/g4_ffn_geglu_b%.spv: $(G_G4_DIR)/shaders/g4_ffn_geglu.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G_G4_SHADER_OUT)/g4_ple_gate_geglu_b%.spv: $(G_G4_DIR)/shaders/g4_ple_gate_geglu.comp | $(G_G4_SHADER_OUT)
+	$(GLSLC) --target-env=vulkan1.3 -O -DBATCH=$* $< -o $@.tmp && $(SPIRV_OPT) -O $@.tmp -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G_G4_BUILD)/g4_graph.o: $(G_G4_DIR)/g4_graph.asm $(G_G4_DIR)/g4_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/core/constants.inc $(G_G4_SPVS) | $(G_G4_BUILD)
+	$(NASM) $(G_G4_AFLAGS) $< -o $@
+
+$(G_G4_BUILD)/main.o: $(G_G4_DIR)/main.asm $(G_G4_DIR)/g4_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/core/constants.inc | $(G_G4_BUILD)
+	$(NASM) $(G_G4_AFLAGS) $< -o $@
+
+$(G_G4_TARGET): $(ENG_BASE_OBJS) $(ENG_VK_BUILD)/vk_runtime.o $(G_G4_BUILD)/g4_graph.o $(G_G4_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $^ -lvulkan -o $@
+
+# ============================================================================
+# 4. LFM3-1.7B-Looped (`build/asm-lfm3`)
+# ============================================================================
+G_LFM3_DIR        := graphs/lfm3
+G_LFM3_BUILD      := $(BUILD)/graphs/lfm3
+G_LFM3_SHADER_OUT := $(G_LFM3_BUILD)/shaders
+G_LFM3_SHADERS    := lfm3_embed_q4 lfm3_rmsnorm lfm3_short_conv lfm3_qk_norm_rope_kvq8 lfm3_gqa_attn_q8 lfm3_gqa_attn_splitk lfm3_gqa_reduce lfm3_rmsnorm_batch lfm3_short_conv_batch lfm3_gqa_attn_batch_q8 lfm3_embed_q4_batch lfm3_qk_norm_rope_kvq8_batch
+G_LFM3_SPVS       := $(patsubst %,$(G_LFM3_SHADER_OUT)/%.spv,$(G_LFM3_SHADERS)) $(ENG_SHARED_SPVS)
+G_LFM3_AFLAGS     := $(ENG_AFLAGS) -I$(G_LFM3_DIR)/ -I$(G_LFM3_SHADER_OUT)/ -I$(ENG_SHADER_OUT)/
+
+$(G_LFM3_BUILD) $(G_LFM3_SHADER_OUT):
+	mkdir -p $@
+
+$(G_LFM3_SHADER_OUT)/%.spv: $(G_LFM3_DIR)/shaders/%.spvasm | $(G_LFM3_SHADER_OUT)
+	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G_LFM3_BUILD)/lfm3_graph.o: $(G_LFM3_DIR)/lfm3_graph.asm $(G_LFM3_DIR)/lfm3_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/core/constants.inc $(G_LFM3_SPVS) | $(G_LFM3_BUILD)
+	$(NASM) $(G_LFM3_AFLAGS) $< -o $@
+
+$(G_LFM3_BUILD)/main.o: $(G_LFM3_DIR)/main.asm $(G_LFM3_DIR)/lfm3_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/core/constants.inc $(ENG_DIR)/core/isa.inc | $(G_LFM3_BUILD)
+	$(NASM) $(G_LFM3_AFLAGS) $< -o $@
+
+$(G_LFM3_TARGET): $(ENG_BASE_OBJS) $(ENG_VK_BUILD)/vk_runtime.o $(G_LFM3_BUILD)/lfm3_graph.o $(G_LFM3_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $^ -lvulkan -o $@
+
+# ============================================================================
+# 5. Qwen3-0.6B Q8_0 (`build/asm-qwen3`)
+# ============================================================================
+G_QWEN3_DIR        := graphs/qwen3
+G_QWEN3_BUILD      := $(BUILD)/graphs/qwen3
+G_QWEN3_SHADER_OUT := $(G_QWEN3_BUILD)/shaders
+G_QWEN3_SHADERS    := dequant_embed rmsnorm q8_gemv qk_norm_rope_kv gqa_attn
+G_QWEN3_SPVS       := $(patsubst %,$(G_QWEN3_SHADER_OUT)/%.spv,$(G_QWEN3_SHADERS)) $(ENG_SHARED_SPVS)
+G_QWEN3_AFLAGS     := $(ENG_AFLAGS) -I$(G_QWEN3_DIR)/ -I$(G_QWEN3_SHADER_OUT)/ -I$(ENG_SHADER_OUT)/
+
+$(G_QWEN3_BUILD) $(G_QWEN3_SHADER_OUT):
+	mkdir -p $@
+
+$(G_QWEN3_SHADER_OUT)/%.spv: $(G_QWEN3_DIR)/shaders/%.spvasm | $(G_QWEN3_SHADER_OUT)
+	$(SPIRV_AS) --target-env vulkan1.3 $< -o $@.tmp
+	$(SPIRV_VAL) --target-env vulkan1.3 $@.tmp || { rm -f $@.tmp; exit 1; }
+	mv $@.tmp $@
+
+$(G_QWEN3_BUILD)/qwen3_loader.o: $(G_QWEN3_DIR)/qwen3_loader.asm $(ENG_DIR)/core/constants.inc | $(G_QWEN3_BUILD)
+	$(NASM) $(G_QWEN3_AFLAGS) $< -o $@
+
+$(G_QWEN3_BUILD)/qwen3_graph.o: $(G_QWEN3_DIR)/qwen3_graph.asm $(G_QWEN3_DIR)/qwen3_constants.inc $(ENG_DIR)/vk/vk_constants.inc $(ENG_DIR)/core/constants.inc $(G_QWEN3_SPVS) | $(G_QWEN3_BUILD)
+	$(NASM) $(G_QWEN3_AFLAGS) $< -o $@
+
+$(G_QWEN3_BUILD)/main.o: $(G_QWEN3_DIR)/main.asm $(ENG_DIR)/core/constants.inc $(ENG_DIR)/core/isa.inc | $(G_QWEN3_BUILD)
+	$(NASM) $(G_QWEN3_AFLAGS) $< -o $@
+
+$(G_QWEN3_TARGET): $(ENG_BASE_OBJS) $(ENG_VK_BUILD)/vk_runtime.o $(G_QWEN3_BUILD)/qwen3_loader.o $(G_QWEN3_BUILD)/qwen3_graph.o $(G_QWEN3_BUILD)/main.o
+	$(LD) $(VK_LDFLAGS) $^ -lvulkan -o $@
+
+# ============================================================================
+# Verification Gates: SPIR-V 1.3 + AVX1 ISA (0 non-AVX1) + ONLY libvulkan.so.1
+# ============================================================================
+define CHECK_BIN
+	@echo "=== Checking $(1) ==="
+	ls -la $(1)
+	file $(1)
+	readelf -d $(1) | grep NEEDED
+	@test "$$(readelf -d $(1) | grep -c '(NEEDED)')" -eq 1 && readelf -d $(1) | grep -q '\[libvulkan\.so\.1\]' || { echo "ERROR: $(1) must have ONLY NEEDED: libvulkan.so.1" >&2; exit 1; }
+	python3 scripts/check_isa.py --profile avx1 $(1)
+endef
+
+spirv-check: all
+	@echo "=== Validating all SPIR-V 1.3 shaders ==="
+	@count=0; for spv in $$(find $(BUILD) -name '*.spv' | sort); do \
+		$(SPIRV_VAL) --target-env vulkan1.3 "$$spv" || exit 1; \
+		count=$$((count + 1)); \
+	done; echo "spirv-val OK: $$count shaders passed (vulkan1.3)"
+
+minicpm5-check: $(G_MC5_TARGET)
+	$(call CHECK_BIN,$(G_MC5_TARGET))
+
+inkling2-check: $(G_IK2_TARGET)
+	$(call CHECK_BIN,$(G_IK2_TARGET))
+
+gemma4-check: $(G_G4_TARGET)
+	$(call CHECK_BIN,$(G_G4_TARGET))
+
+lfm3-check: $(G_LFM3_TARGET)
+	$(call CHECK_BIN,$(G_LFM3_TARGET))
+
+qwen3-check: $(G_QWEN3_TARGET)
+	$(call CHECK_BIN,$(G_QWEN3_TARGET))
+
+check-all: spirv-check minicpm5-check inkling2-check gemma4-check lfm3-check qwen3-check
+
+clean:
+	rm -rf $(BUILD)

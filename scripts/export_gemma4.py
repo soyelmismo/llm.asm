@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Export Gemma 4 E4B GGUF (Q4_K_M) into a 64-byte aligned, directly mmap-able
-.g4bin v1 file for 09-gemma4-vulkan (pure x86-64 NASM + Vulkan 1.3):
+.g4bin v1 file for graphs/gemma4 (pure x86-64 NASM + Vulkan 1.3):
   - GPU-resident weights region (from off_gpu_weights .. off_ple_host): ~2.43 GB Q4_0 + F32 norms
   - Host-RAM-resident PLE table (per_layer_token_embd, Q4_0, ~1.58 GB)
   - Tokenizer vocab (262,144 tokens) + BPE merges hash table

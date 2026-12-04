@@ -1,0 +1,272 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// mc5_moe_q2_0.comp — Strata VRAM Q4_0 SwiGLU MoE Kernel for MiniCPM5-15B-A2.5B
+// Target: Polaris 10 (GCN 4, Wave64, local_size_x=64, 100% uniform control flow)
+//
+// Strata Q4_0 expert layout in expert_cache_buf (binding 4, uint32 words):
+//   Per expert slot: 442,368 u32 (1,769,472 bytes)
+//     +0       : gate_up [1024 rows x 288 u32/row = 294,912 u32] (1,179,648 B)
+//                  rows 0..511 = gate, rows 512..1023 = up (K = 2048)
+//     +294,912 : down    [2048 rows x  72 u32/row = 147,456 u32] (  589,824 B) (K = 512)
+//   Per row of length K (multiple of 64; 2048 or 512):
+//     [0 .. K/8 - 1]           : packed 4-bit nibbles q+8 (8 per u32, lo=even, hi=odd)
+//     [K/8 .. K/8 + K/64 - 1]  : packed fp16 block scales (2 per u32, block=32)
+//
+// Modes (via push constant `mode`, preserving pc[0..11] contract):
+//   mode == 0 (gate_up + fused SwiGLU):
+//     g = W_gu[r] . x, u = W_gu[r + N] . x -> silu(g) * u -> y[hit_idx*y_stride + r]
+//     - Direct mode   (hit_list_off == 0xFFFFFFFFu): dispatch (512, 1, 1)
+//     - Hit-list mode (hit_list_off != 0xFFFFFFFFu): dispatch (512, n_hits, 1)
+//     For K=2048 (64 blocks of 32): each lane tid (0..63) processes 1 full Q4_0
+//     block (4 u32 nibbles + 1 fp16 scale) in 1 single iteration.
+//
+//   mode == 1 (down + deterministic weighted accumulation, zero atomics):
+//     val = weight * (W_down[r] . hidden) -> y[b*y_stride + r] (overwrite or +=)
+//     - Direct mode   (hit_list_off == 0xFFFFFFFFu): dispatch (2048, 1, 1)
+//     - Hit-list mode (hit_list_off != 0xFFFFFFFFu): dispatch (2048, B, 1)
+//     For K=512 (16 blocks of 32): each group of 4 lanes processes 1 Q4_0 block
+//     (8 weights = 1 u32 nibble word per lane) in 1 single iteration.
+//
+// Hit-list entry in arena_buf at hit_list_off + h * 4 (4 words):
+//   [0] b_idx    (uint via floatBitsToUint)
+//   [1] hit_idx  (uint via floatBitsToUint)
+//   [2] slot_idx (uint via floatBitsToUint)
+//   [3] weight   (float; normalized router weight)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1)          buffer Arena    { float a[];  };
+layout(set = 0, binding = 4) readonly buffer ExpCache { uint  ec[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;         // pc[0]:  0 = gate_up+SwiGLU, 1 = down+accum
+    uint  x_off;        // pc[1]:  Mode 0: moe_x; Mode 1: moe_h
+    uint  y_off;        // pc[2]:  Mode 0: moe_h; Mode 1: moe_out
+    uint  slot_idx;     // pc[3]:  Direct mode Strata slot index
+    uint  N;            // pc[4]:  Mode 0: 512; Mode 1: 2048
+    uint  K;            // pc[5]:  Mode 0: 2048; Mode 1: 512 (multiple of 64)
+    uint  add_flag;     // pc[6]:  Mode 1: 0 = overwrite y, 1 = add (+=) to y
+    float weight;       // pc[7]:  Direct mode router weight
+    uint  hit_list_off; // pc[8]:  0xFFFFFFFFu = direct; else float offset in arena_buf
+    uint  n_hits;       // pc[9]:  Hit count (hit-list mode)
+    uint  x_stride;     // pc[10]: Mode 0: 2048; Mode 1: 512
+    uint  y_stride;     // pc[11]: Mode 0: 512; Mode 1: 2048
+};                      // 48 bytes (<= 64 B)
+
+const uint EXP_STRIDE_W   = 442368u; // 1,769,472 bytes
+const uint EXP_DOWN_OFF_W = 294912u; // 1,179,648 bytes
+
+float swiglu(float g, float u) {
+    return (g / (1.0 + exp(-clamp(g, -88.0, 88.0)))) * u;
+}
+
+float dot_q4_8_unscaled(uint qw, vec4 xe, vec4 xo, float zp) {
+    uint lo = qw & 0x0F0F0F0Fu;
+    uint hi = (qw >> 4u) & 0x0F0F0F0Fu;
+    vec4 we = vec4(
+        float(lo & 0xFFu),
+        float((lo >> 8u) & 0xFFu),
+        float((lo >> 16u) & 0xFFu),
+        float(lo >> 24u)
+    );
+    vec4 wo = vec4(
+        float(hi & 0xFFu),
+        float((hi >> 8u) & 0xFFu),
+        float((hi >> 16u) & 0xFFu),
+        float(hi >> 24u)
+    );
+    return dot(we, xe) + dot(wo, xo) + zp;
+}
+
+float dot_q4_row_down(uint d_row, uint q_words, uint x_base, uint K_len, uint tid) {
+    float acc = 0.0;
+    for (uint k0 = 0u; k0 < K_len; k0 += 512u) {
+        uint kk = k0 + (tid << 3u);
+        if (kk < K_len) {
+            uint x_idx = x_base + kk;
+            float x0 = a[x_idx + 0u];
+            float x1 = a[x_idx + 1u];
+            float x2 = a[x_idx + 2u];
+            float x3 = a[x_idx + 3u];
+            float x4 = a[x_idx + 4u];
+            float x5 = a[x_idx + 5u];
+            float x6 = a[x_idx + 6u];
+            float x7 = a[x_idx + 7u];
+            vec4 xe  = vec4(x0, x2, x4, x6);
+            vec4 xo  = vec4(x1, x3, x5, x7);
+            float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+
+            uint qw  = ec[d_row + (kk >> 3u)];
+            uint blk = kk >> 5u;
+            vec2 sc2 = unpackHalf2x16(ec[d_row + q_words + (blk >> 1u)]);
+            float d  = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
+
+            acc = fma(dot_q4_8_unscaled(qw, xe, xo, zp), d, acc);
+        }
+    }
+    return acc;
+}
+
+void main() {
+    uint r   = gl_WorkGroupID.x;
+    uint gy  = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Workgroup-uniform bounds check
+    if (r >= N) {
+        return;
+    }
+
+    uint q_words   = K >> 3u;           // 256 (K=2048) or 64 (K=512)
+    uint s_words   = K >> 6u;           //  32 (K=2048) or  8 (K=512)
+    uint row_words = q_words + s_words; // 288 (K=2048) or 72 (K=512)
+
+    if (mode == 0u) {
+        // --- MODE 0: Fused Q4_0 gate_up + SwiGLU ---
+        uint cur_slot;
+        uint x_base;
+        uint y_base;
+
+        if (hit_list_off == 0xFFFFFFFFu) {
+            cur_slot = slot_idx;
+            x_base   = x_off;
+            y_base   = y_off;
+        } else {
+            if (gy >= n_hits) {
+                return;
+            }
+            uint hbase   = hit_list_off + gy * 4u;
+            uint b_idx   = floatBitsToUint(a[hbase + 0u]);
+            uint hit_idx = floatBitsToUint(a[hbase + 1u]);
+            cur_slot     = floatBitsToUint(a[hbase + 2u]);
+            x_base       = x_off + b_idx * x_stride;
+            y_base       = y_off + hit_idx * y_stride;
+        }
+
+        uint exp_base = cur_slot * EXP_STRIDE_W;
+        uint g_row    = exp_base + r * row_words;
+        uint u_row    = exp_base + (r + N) * row_words;
+
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+
+        if ((K & 2047u) == 0u) {
+            // Fast path for K = 2048 (64 blocks of 32): 1 full Q4_0 block per lane in 1 iter
+            for (uint k0 = 0u; k0 < K; k0 += 2048u) {
+                uint blk    = (k0 >> 5u) + tid;
+                uint s_idx  = blk >> 1u;
+                vec2 sc_g   = unpackHalf2x16(ec[g_row + q_words + s_idx]);
+                vec2 sc_u   = unpackHalf2x16(ec[u_row + q_words + s_idx]);
+                float dg    = ((blk & 1u) == 0u) ? sc_g.x : sc_g.y;
+                float du    = ((blk & 1u) == 0u) ? sc_u.x : sc_u.y;
+
+                uint w_base = blk << 2u;
+                uint x_blk  = x_base + (blk << 5u);
+                float bg    = 0.0;
+                float bu    = 0.0;
+
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint x_idx = x_blk + (j << 3u);
+                    float x0 = a[x_idx + 0u];
+                    float x1 = a[x_idx + 1u];
+                    float x2 = a[x_idx + 2u];
+                    float x3 = a[x_idx + 3u];
+                    float x4 = a[x_idx + 4u];
+                    float x5 = a[x_idx + 5u];
+                    float x6 = a[x_idx + 6u];
+                    float x7 = a[x_idx + 7u];
+                    vec4 xe  = vec4(x0, x2, x4, x6);
+                    vec4 xo  = vec4(x1, x3, x5, x7);
+                    float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+
+                    bg += dot_q4_8_unscaled(ec[g_row + w_base + j], xe, xo, zp);
+                    bu += dot_q4_8_unscaled(ec[u_row + w_base + j], xe, xo, zp);
+                }
+
+                acc_g = fma(bg, dg, acc_g);
+                acc_u = fma(bu, du, acc_u);
+            }
+        } else {
+            // General path for any K multiple of 64 (8 weights per lane per iter)
+            for (uint k0 = 0u; k0 < K; k0 += 512u) {
+                uint kk = k0 + (tid << 3u);
+                if (kk < K) {
+                    uint x_idx = x_base + kk;
+                    float x0 = a[x_idx + 0u];
+                    float x1 = a[x_idx + 1u];
+                    float x2 = a[x_idx + 2u];
+                    float x3 = a[x_idx + 3u];
+                    float x4 = a[x_idx + 4u];
+                    float x5 = a[x_idx + 5u];
+                    float x6 = a[x_idx + 6u];
+                    float x7 = a[x_idx + 7u];
+                    vec4 xe  = vec4(x0, x2, x4, x6);
+                    vec4 xo  = vec4(x1, x3, x5, x7);
+                    float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+
+                    uint w_idx = kk >> 3u;
+                    uint blk   = kk >> 5u;
+                    uint s_idx = blk >> 1u;
+                    vec2 sc_g  = unpackHalf2x16(ec[g_row + q_words + s_idx]);
+                    vec2 sc_u  = unpackHalf2x16(ec[u_row + q_words + s_idx]);
+                    float dg   = ((blk & 1u) == 0u) ? sc_g.x : sc_g.y;
+                    float du   = ((blk & 1u) == 0u) ? sc_u.x : sc_u.y;
+
+                    acc_g = fma(dot_q4_8_unscaled(ec[g_row + w_idx], xe, xo, zp), dg, acc_g);
+                    acc_u = fma(dot_q4_8_unscaled(ec[u_row + w_idx], xe, xo, zp), du, acc_u);
+                }
+            }
+        }
+
+        float g_val = subgroupAdd(acc_g);
+        float u_val = subgroupAdd(acc_u);
+
+        if (tid == 0u) {
+            a[y_base + r] = swiglu(g_val, u_val);
+        }
+    } else {
+        // --- MODE 1: Q4_0 down + weighted accumulation ---
+        if (hit_list_off == 0xFFFFFFFFu) {
+            uint d_row = slot_idx * EXP_STRIDE_W + EXP_DOWN_OFF_W + r * row_words;
+            float acc  = dot_q4_row_down(d_row, q_words, x_off, K, tid);
+            float val  = weight * subgroupAdd(acc);
+            if (tid == 0u) {
+                if (add_flag != 0u) {
+                    a[y_off + r] += val;
+                } else {
+                    a[y_off + r] = val;
+                }
+            }
+        } else {
+            // Batched hit-list mode: gy = target batch index b (0..B-1)
+            float total = 0.0;
+            for (uint h = 0u; h < n_hits; ++h) {
+                uint hbase = hit_list_off + h * 4u;
+                uint b_idx = floatBitsToUint(a[hbase + 0u]);
+                // Workgroup-uniform branch (same b_idx and gy for all 64 lanes)
+                if (b_idx != gy) {
+                    continue;
+                }
+                uint  hit_idx  = floatBitsToUint(a[hbase + 1u]);
+                uint  cur_slot = floatBitsToUint(a[hbase + 2u]);
+                float cur_w    = a[hbase + 3u];
+
+                uint  x_base = x_off + hit_idx * x_stride;
+                uint  d_row  = cur_slot * EXP_STRIDE_W + EXP_DOWN_OFF_W + r * row_words;
+                float acc    = dot_q4_row_down(d_row, q_words, x_base, K, tid);
+                total += cur_w * subgroupAdd(acc);
+            }
+
+            if (tid == 0u) {
+                uint y_idx = y_off + gy * y_stride + r;
+                if (add_flag != 0u) {
+                    a[y_idx] += total;
+                } else {
+                    a[y_idx] = total;
+                }
+            }
+        }
+    }
+}

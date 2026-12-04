@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scan a built binary for instruction forms outside a baseline ISA profile.
 
-Usage: python3 scripts/check_isa.py [--profile avx1|ivybridge|sse2] build/asm-llm [build/asm-llm-os.elf ...]
+Usage: python3 scripts/check_isa.py [--profile avx1|ivybridge|sse2] build/asm-qwen3 [build/asm-gemma4 ...]
 
 --profile avx1 (default): the AVX1 (Sandy Bridge) build, `make AVX1=1`.
 --profile ivybridge     : AVX1 + F16C + RDRAND + FSGSBASE (Ivy Bridge), allows
@@ -114,7 +114,7 @@ def main():
             sys.exit("usage: check_isa.py [--profile avx1|ivybridge|sse2] binary...")
         profile = args[1]
         args = args[2:]
-    paths = args or ["build/asm-llm"]
+    paths = args or ["build/asm-qwen3"]
     bad = []
     for p in paths:
         if profile == "sse2":

@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SERVER = Path("/home/rot/llama.cpp/build/bin/llama-server")
 DEFAULT_MODEL = REPO_ROOT / "models" / "inkling2-mini" / "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf"
 DEFAULT_DSPARK = REPO_ROOT / "models" / "inkling2-mini" / "dspark-Inkling-2-Mini-Q8_0.gguf"
-DEFAULT_LEDGER = REPO_ROOT / "10-inkling2" / "ledger.jsonl"
+DEFAULT_LEDGER = REPO_ROOT / "docs" / "inkling2" / "ledger.jsonl"
 GPU_LOCK_PATH = Path("/tmp/gemma4-gpu.lock")
 
 RE_DPM_ACTIVE = re.compile(r"^\s*\d+:\s+(\d+)\s*Mhz\s*\*", re.IGNORECASE)
@@ -371,7 +371,7 @@ def get_git_commit() -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Benchmark harness for Inkling-2-Mini IQ2_S on llama-server.")
     p.add_argument("--tag", required=True, help="Experiment tag written to ledger.jsonl.")
-    p.add_argument("--server", type=Path, default=DEFAULT_SERVER)
+    p.add_argument("--server-bin", "--server", dest="server", type=Path, default=DEFAULT_SERVER)
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     p.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     p.add_argument("--ctx", type=int, default=32768)
@@ -395,6 +395,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dspark-model", type=Path, default=DEFAULT_DSPARK)
     p.add_argument("--draft-n-max", type=int, default=8)
     p.add_argument("--poll", type=int, default=None)
+    p.add_argument("--moe-cache-mib", type=int, default=0, help="GPU MoE cache size in MiB (--moe-cache-mib N).")
+    p.add_argument("--moe-cache-cpu-share", type=float, default=None, help="CPU share for MoE cache misses (--moe-cache-cpu-share F).")
+    p.add_argument("--cpu-moe", action="store_true", help="Keep all MoE weights in CPU (-cmoe).")
+    p.add_argument("--n-cpu-moe", type=int, default=None, help="Keep first N layers MoE weights in CPU (-ncmoe N).")
+    p.add_argument("--override-kv", action="append", default=[], help="Override model metadata KV (--override-kv STR, repeatable).")
     p.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env var (repeatable).")
     return p
 
@@ -438,6 +443,16 @@ def main(argv: list[str] | None = None) -> int:
         cmd.append("--no-op-offload")
     if args.poll is not None:
         cmd.extend(["--poll", str(args.poll)])
+    if args.cpu_moe:
+        cmd.append("-cmoe")
+    if args.n_cpu_moe is not None:
+        cmd.extend(["-ncmoe", str(args.n_cpu_moe)])
+    if args.moe_cache_mib and args.moe_cache_mib > 0:
+        cmd.extend(["--moe-cache-mib", str(args.moe_cache_mib)])
+    if args.moe_cache_cpu_share is not None:
+        cmd.extend(["--moe-cache-cpu-share", str(args.moe_cache_cpu_share)])
+    for kv_ovr in args.override_kv:
+        cmd.extend(["--override-kv", kv_ovr])
     if args.dspark:
         cmd.extend([
             "--spec-draft-model", str(args.dspark_model),
@@ -578,6 +593,12 @@ def main(argv: list[str] | None = None) -> int:
                 "dspark": args.dspark,
                 "draft_n_max": args.draft_n_max if args.dspark else None,
                 "poll": args.poll,
+                "server_bin": str(args.server),
+                "cpu_moe": args.cpu_moe,
+                "n_cpu_moe": args.n_cpu_moe,
+                "moe_cache_mib": args.moe_cache_mib,
+                "moe_cache_cpu_share": args.moe_cache_cpu_share,
+                "override_kv": args.override_kv,
                 "env": args.env,
             },
             "telemetry": {

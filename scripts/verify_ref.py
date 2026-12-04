@@ -315,7 +315,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--think", action="store_true")
     ap.add_argument("--ref-dir", "--compare-pt", dest="compare_pt", default=None, help="Path to HuggingFace Qwen3-0.6B directory for PyTorch FP32 check")
-    ap.add_argument("--compare-asm", default=None, help="Path to compiled build/asm-llm binary")
+    ap.add_argument("--compare-asm", default=None, help="Path to compiled build/asm-qwen3 binary")
     ap.add_argument("--threads", type=int, default=16)
     args = ap.parse_args()
 

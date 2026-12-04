@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-export_inkling2.py — Offline GGUF -> .ik2bin v1 exporter for 10-inkling2-vulkan/
+export_inkling2.py — Offline GGUF -> .ik2bin v1 exporter for graphs/inkling2/
 
 Converts Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf into a flat, alignment-clean binary
 for the 100% NASM x86-64 ASM + Vulkan 1.3 SPIR-V runtime:
@@ -204,7 +204,7 @@ class GGUFReader:
 
 # --- Quantizers (zero LUTs, verified finite) ---
 def quantize_q4_0_rows(w: np.ndarray) -> bytes:
-    """Row-wise Q4_0 matching shared/vk/shaders/vk_q4_gemm: [K/2 nibbles][K/32 fp16 scales]."""
+    """Row-wise Q4_0 matching engine/vk/shaders/vk_q4_gemm: [K/2 nibbles][K/32 fp16 scales]."""
     M, K = w.shape
     assert K % 32 == 0, f"K={K} not divisible by 32"
     nb = K // 32
@@ -376,7 +376,7 @@ def main():
         out.write(b"\x00" * (HEADER_SIZE + n_phys_layers * LAYER_DESC_SIZE))
         assert out.tell() == 4096
 
-        # --- 1. Tokenizer section (GPT-2 byte-level BPE, compatible with shared/tokenizer.asm & export_gemma4.py) ---
+        # --- 1. Tokenizer section (GPT-2 byte-level BPE, compatible with engine/core/tokenizer.asm & export_gemma4.py) ---
         off_tok = pad_to(out, 64)
         b2u = bytes_to_unicode()
         u2b = {v: k for k, v in b2u.items()}

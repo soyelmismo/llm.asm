@@ -1,0 +1,48 @@
+#version 460
+// ============================================================================
+// mc5_vec_add.comp — MiniCPM5-15B-A2.5B Vector Residual & Zero-Copy CPU-Miss
+//                    Merge Kernel
+// Target: Polaris 10 (GCN 4, Wave64, local_size_x=64, 0 B LDS, 0 barrier())
+//
+// Dispatch: (ceil(N / 64), B, 1)
+// Modes (pc[0]):
+//   mode == 0 : arena[dst] += arena[src_a]
+//   mode == 1 : arena[dst] += readback[src_a]  (zero-copy GPU merge of y_cpu_misses)
+//   mode == 2 : arena[dst]  = arena[src_a] + arena[src_b] + readback[src_c]
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1)          buffer ArenaF    { float a[];  };
+layout(set = 0, binding = 2) readonly buffer ReadbackF { float rb[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;      // pc[0]: 0 = a[dst]+=a[a], 1 = a[dst]+=rb[a], 2 = a[dst]=a[a]+a[b]+rb[c]
+    uint dst_off;   // pc[1]: float offset of dst in arena_buf
+    uint src_a_off; // pc[2]: float offset of src_a (arena_buf in mode 0,2; readback_buf in mode 1)
+    uint src_b_off; // pc[3]: float offset of src_b in arena_buf (mode 2 only)
+    uint src_c_off; // pc[4]: float offset of src_c in readback_buf (mode 2 only)
+    uint N;         // pc[5]: vector length per batch item (e.g. 2048)
+    uint batch;     // pc[6]: B (1..8)
+    uint stride;    // pc[7]: float stride per batch item (0 -> N)
+};                  // 32 bytes (<= 64 B)
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+
+    if (i >= N || b >= batch) {
+        return;
+    }
+
+    uint eff_stride = (stride == 0u) ? N : stride;
+    uint off        = b * eff_stride + i;
+
+    if (mode == 0u) {
+        a[dst_off + off] += a[src_a_off + off];
+    } else if (mode == 1u) {
+        a[dst_off + off] += rb[src_a_off + off];
+    } else {
+        a[dst_off + off] = a[src_a_off + off] + a[src_b_off + off] + rb[src_c_off + off];
+    }
+}

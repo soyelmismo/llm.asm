@@ -180,7 +180,7 @@ def write_f32_tensor(out, st: SafetensorsReader, name: str, expected_shape) -> i
 
 def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
     """
-    Build tokenizer section 100% compatible with shared/tokenizer.asm:
+    Build tokenizer section 100% compatible with engine/core/tokenizer.asm:
       Header (64B): <QQQQ (off_b2t, off_offsets, off_bytes, off_ht)
       byte_to_tok[256] (u32)
       tok_offsets[vocab_size + 1] (u32)

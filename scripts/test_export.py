@@ -19,10 +19,10 @@ test_export.py -- scripts/export_weights.py on fabricated checkpoints
      outside the checkpoint directory (../, a subdirectory, an absolute
      path); a tensor whose data offsets are reversed, negative or past the
      end of its shard; a shard cut short
-  7. optionally (--engine build/asm-llm): the engine loads the exported files
+  7. optionally (--engine build/asm-qwen3): the engine loads the exported files
      and prints the same bytes at 1 and 3 threads
 
-Usage: test_export.py --work DIR [--old OLD_EXPORTER.py] [--engine build/asm-llm]
+Usage: test_export.py --work DIR [--old OLD_EXPORTER.py] [--engine build/asm-qwen3]
 """
 
 import argparse

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark, deep-context soak, and greedy parity harness for build/asm-gemma4-vk.
+"""Benchmark, deep-context soak, and greedy parity harness for build/asm-gemma4.
 
 Implements the inference-optimisation methodology for Gemma 4 E4B on AMD RX 470:
   - Serialized GPU lock via fcntl.flock on /tmp/gemma4-gpu.lock (1 GPU job at a time).
@@ -9,7 +9,7 @@ Implements the inference-optimisation methodology for Gemma 4 E4B on AMD RX 470:
     fragmentation.
   - --tag <name> --reps <N>: measures medians of c1, c4, c8 at --ctx 32768
     --prompt-len 64 --gen 64 --bench, reports % of theoretical ceiling (THEORY.md),
-    and appends one JSON line to 09-gemma4-vulkan/ledger.jsonl.
+    and appends one JSON line to docs/gemma4/ledger.jsonl.
   - --deep: runs deep-context soak at --ctx 32768 (c4 @ plen=768, c8 @ plen=512 with
     SWA-512 wrap-around), verifying zero crashes and zero GTT spill.
   - --parity: verifies greedy output parity on 3 fixed prompts with zero crashes,
@@ -35,12 +35,12 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BINARY = REPO_ROOT / "build" / "asm-gemma4-vk"
+DEFAULT_BINARY = REPO_ROOT / "build" / "asm-gemma4"
 DEFAULT_MODEL = REPO_ROOT / "models" / "gemma4-e4b" / "gemma4-e4b-q4_0.g4bin"
-DEFAULT_LEDGER = REPO_ROOT / "09-gemma4-vulkan" / "ledger.jsonl"
+DEFAULT_LEDGER = REPO_ROOT / "docs" / "gemma4" / "ledger.jsonl"
 GPU_LOCK_PATH = Path("/tmp/gemma4-gpu.lock")
 
-# Practical theoretical ceilings from 09-gemma4-vulkan/THEORY.md
+# Practical theoretical ceilings from docs/gemma4/THEORY.md
 # (RX 470 Polaris 10: 155 GB/s practical bandwidth, 2.13 TFLOPS @ 50% MFU)
 CEILINGS = {
     "c1": {"decode_tok_s": 59.3, "prefill_tok_s": 268.0, "step_ms_floor": 16.9, "step_ms_anom": 120.0},
@@ -257,7 +257,7 @@ def get_git_info() -> tuple[str, bool]:
 
 
 def parse_engine_output(stdout: str, stderr: str, expected_gen: int, expected_conc: int) -> dict[str, Any]:
-    """Parse banner, prefill/decode metrics, errors, and generated text from asm-gemma4-vk."""
+    """Parse banner, prefill/decode metrics, errors, and generated text from asm-gemma4."""
     combined = stdout + ("\n" + stderr if stderr else "")
     errors = [ln.strip() for ln in combined.splitlines() if "[gemma4-vk] ERROR:" in ln]
 
@@ -285,7 +285,7 @@ def parse_engine_output(stdout: str, stderr: str, expected_gen: int, expected_co
     elif decode_ms is not None and expected_gen > 0:
         step_ms = round(decode_ms / expected_gen, 3)
 
-    # Extract generated text: asm-gemma4-vk writes tokens to stdout and [gemma4-vk]
+    # Extract generated text: asm-gemma4 writes tokens to stdout and [gemma4-vk]
     # diagnostics/metrics to stderr (though we also handle mixed-stream fallback).
     stdout_clean_lines = [
         ln for ln in stdout.splitlines() if not ln.lstrip().startswith("[gemma4-vk]")
@@ -330,7 +330,7 @@ def run_single(
     prompt: str | None = None,
     timeout_s: int = 300,
 ) -> dict[str, Any]:
-    """Execute one asm-gemma4-vk run with before/during/after telemetry and GTT_SPILL checks."""
+    """Execute one asm-gemma4 run with before/during/after telemetry and GTT_SPILL checks."""
     cmd = [
         str(binary),
         "-m",
@@ -816,7 +816,7 @@ def run_parity_mode(args: argparse.Namespace, gpu_info: dict[str, Any]) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Inference-optimisation benchmark, deep-context soak, and parity harness for build/asm-gemma4-vk."
+        description="Inference-optimisation benchmark, deep-context soak, and parity harness for build/asm-gemma4."
     )
     p.add_argument("--tag", type=str, default=None, help="Run name/tag for ledger.jsonl (enables bench mode).")
     p.add_argument("--reps", type=int, default=None, help="Repetitions per concurrency (default: 3 bench, 1 deep).")

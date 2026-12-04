@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible HTTP server wrapping persistent build/asm-lfm3-vk --serve-stdio."""
+"""OpenAI-compatible HTTP server wrapping persistent build/asm-lfm3 --serve-stdio."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from lfm3_format import (  # noqa: E402
 )
 
 MODEL_ID = os.environ.get("LFM3_MODEL_ID", "lfm3-1.7b-looped")
-BIN_PATH = os.environ.get("LFM3_BIN", "/home/rot/llm-asm/build/asm-lfm3-vk")
+BIN_PATH = os.environ.get("LFM3_BIN", "/home/rot/llm-asm/build/asm-lfm3")
 MODEL_PATH = os.environ.get(
     "LFM3_MODEL_PATH", "/home/rot/llm-asm/models/lfm3-1.7b-looped-q4_0.lfm3bin"
 )
@@ -124,7 +124,7 @@ def _clamp_sampling(
 
 
 class Lfm3StdioEngine:
-    """Manages a persistent asm-lfm3-vk --serve-stdio subprocess (protocol v2)."""
+    """Manages a persistent asm-lfm3 --serve-stdio subprocess (protocol v2)."""
 
     def __init__(
         self,
@@ -142,7 +142,7 @@ class Lfm3StdioEngine:
     def _drain_stderr(self, pipe):
         try:
             for line in iter(pipe.readline, b""):
-                sys.stderr.write("[asm-lfm3-vk] " + line.decode("utf-8", "replace"))
+                sys.stderr.write("[asm-lfm3] " + line.decode("utf-8", "replace"))
                 sys.stderr.flush()
         except Exception:
             pass
@@ -160,15 +160,15 @@ class Lfm3StdioEngine:
         while len(buf) < n:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError("Timed out reading from asm-lfm3-vk")
+                raise TimeoutError("Timed out reading from asm-lfm3")
             r, _, _ = select.select([fd], [], [], min(rem, 1.0))
             if not r:
                 if self.proc.poll() is not None:
-                    raise RuntimeError("asm-lfm3-vk exited unexpectedly")
+                    raise RuntimeError("asm-lfm3 exited unexpectedly")
                 continue
             chunk = os.read(fd, n - len(buf))
             if not chunk:
-                raise RuntimeError("EOF from asm-lfm3-vk")
+                raise RuntimeError("EOF from asm-lfm3")
             buf.extend(chunk)
         return bytes(buf)
 
@@ -180,7 +180,7 @@ class Lfm3StdioEngine:
         while sent < len(data):
             n = os.write(fd, view[sent:])
             if n <= 0:
-                raise RuntimeError("Failed writing to asm-lfm3-vk stdin")
+                raise RuntimeError("Failed writing to asm-lfm3 stdin")
             sent += n
 
     def _close_pipes(self, proc: subprocess.Popen[bytes]) -> None:

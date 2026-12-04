@@ -1,0 +1,127 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// ik2_moe_router.comp — Inkling-2 MoE Top-8 Sigmoid+Bias Router + Readback
+// Polaris 10 (GCN 4, Wave64), local_size_x = 64, 100% uniform control flow.
+// Dispatch: (1, B, 1), B <= 8, n_experts = 128, top_k = 8.
+//
+// Exact inkling2 math:
+//   p[e]     = 1.0 / (1.0 + exp(-logits[e]))
+//   p_sel[e] = p[e] + router_b[e]
+//   E[0..7]  = Top-8 indices by p_sel (deterministic tie-break: smaller index)
+//   w_k      = p[E[k]]  (UNBIASED)
+//   w_norm[k]= w_scale * w_k / (sum(w_0..7) + norm_eps)   (w_scale=8.0, eps=1e-20)
+//
+// Writes ids (as uintBitsToFloat) and w_norm to arena_buf (ARENA_MOE_IDS /
+// ARENA_MOE_W) AND mirrors them to readback_buf (binding 2) for O(1) NASM
+// Strata lookup on the host.
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer Weights  { float w[];  };
+layout(set = 0, binding = 1)           buffer Arena    { float a[];  };
+layout(set = 0, binding = 2) writeonly buffer Readback { float rb[]; };
+
+layout(push_constant) uniform PC {
+    uint  logits_off;  // +0:  float offset in arena_buf (ARENA_MOE_ROUTER)
+    uint  bias_off;    // +4:  float offset in weights_buf (0xFFFFFFFFu = no bias)
+    uint  ids_off;     // +8:  float offset in arena_buf (ARENA_MOE_IDS)
+    uint  w_off;       // +12: float offset in arena_buf (ARENA_MOE_W)
+    uint  rb_ids_off;  // +16: float/u32 offset in readback_buf for ids[0..B*top_k-1]
+    uint  rb_w_off;    // +20: float offset in readback_buf for w_norm[0..B*top_k-1]
+    uint  n_experts;   // +24: 128
+    uint  top_k;       // +28: 8
+    uint  batch;       // +32: B (1..8)
+    float w_scale;     // +36: 8.0
+    float norm_eps;    // +40: 1e-20
+};                     // Total: 44 bytes (<= 64 B)
+
+shared float s_prob[128];
+
+void main() {
+    uint b   = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Workgroup-uniform bounds check
+    if (b >= batch) {
+        return;
+    }
+
+    uint e0 = tid;
+    uint e1 = tid + 64u;
+    uint base_l = logits_off + b * n_experts;
+
+    bool valid0 = (e0 < n_experts);
+    bool valid1 = (e1 < n_experts);
+
+    float l0 = valid0 ? a[base_l + e0] : -88.0;
+    float l1 = valid1 ? a[base_l + e1] : -88.0;
+    if (isnan(l0)) l0 = -88.0;
+    if (isnan(l1)) l1 = -88.0;
+
+    float p0 = valid0 ? (1.0 / (1.0 + exp(-clamp(l0, -88.0, 88.0)))) : 0.0;
+    float p1 = valid1 ? (1.0 / (1.0 + exp(-clamp(l1, -88.0, 88.0)))) : 0.0;
+
+    float b0 = (valid0 && bias_off != 0xFFFFFFFFu) ? w[bias_off + e0] : 0.0;
+    float b1 = (valid1 && bias_off != 0xFFFFFFFFu) ? w[bias_off + e1] : 0.0;
+
+    float s0 = p0 + b0;
+    float s1 = p1 + b1;
+
+    s_prob[e0] = p0;
+    s_prob[e1] = p1;
+    barrier();
+
+    bool alive0 = valid0;
+    bool alive1 = valid1;
+
+    uint  top_ids[8];
+    float top_w[8];
+    float w_sum = 0.0;
+
+    // Uniform loop over top_k (8): exact Wave64 subgroupMax + deterministic min-index tie-break
+    for (uint k = 0u; k < top_k; ++k) {
+        float v0 = alive0 ? s0 : -3.402823466e+38;
+        float v1 = alive1 ? s1 : -3.402823466e+38;
+
+        float gmax = subgroupMax(max(v0, v1));
+
+        uint cand = 0xFFFFFFFFu;
+        if (alive0 && v0 == gmax) {
+            cand = e0;
+        } else if (alive1 && v1 == gmax) {
+            cand = e1;
+        }
+        uint best_idx = subgroupMin(cand);
+
+        if (e0 == best_idx) {
+            alive0 = false;
+        }
+        if (e1 == best_idx) {
+            alive1 = false;
+        }
+
+        if (tid == 0u) {
+            if (best_idx >= n_experts) best_idx = 0u;
+            top_ids[k] = best_idx;
+            float pk = s_prob[best_idx];
+            top_w[k] = pk;
+            w_sum += pk;
+        }
+    }
+
+    if (tid == 0u) {
+        float inv_sum = w_scale / (w_sum + norm_eps);
+        uint out_base = b * top_k;
+        for (uint k = 0u; k < top_k; ++k) {
+            float id_bits = uintBitsToFloat(top_ids[k]);
+            float wk      = top_w[k] * inv_sum;
+
+            a[ids_off     + out_base + k] = id_bits;
+            a[w_off       + out_base + k] = wk;
+            rb[rb_ids_off + out_base + k] = id_bits;
+            rb[rb_w_off   + out_base + k] = wk;
+        }
+    }
+}

@@ -2,7 +2,7 @@
 """Exercise the .asmbin load checks (model_check) through the asm-llm CLI.
 
     make inference
-    python3 scripts/test_model_check.py [build/asm-llm]
+    python3 scripts/test_model_check.py [build/asm-qwen3]
 
 Builds a small valid .asmbin (dim 32, 1 layer, zero weights, ~14 MB) in a
 temporary directory, then damages one header or tokenizer field at a time:
@@ -18,7 +18,7 @@ import tempfile
 import unittest
 
 
-BINARY = Path(__file__).resolve().parents[1] / "build/asm-llm"
+BINARY = Path(__file__).resolve().parents[1] / "build/asm-qwen3"
 
 VOCAB = 151669                  # smallest vocabulary with the Qwen3 special tokens
 DIM = 32
