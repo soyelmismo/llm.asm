@@ -2,8 +2,9 @@
 ; moe_offload.asm — Unified Pure AVX1 CPU MoE Offload Dispatcher
 ; Supports both Q4_0 (MiniCPM5) and Q2_0 (Inkling-2) via EngMoeOps descriptor.
 ; Features:
-;   - Expert-deduplicated grouping (m = 1..8, up to 128 misses / 128 groups)
-;   - Insertion sort by m descending for optimal dynamic lock-xadd load balance
+;   - O(n_misses + 160..256) CSR expert grouping (m = 1..64, up to 1024 misses / 256 groups)
+;   - Flat CSR arrays moe_grp_b_idx[1024] / moe_grp_w[1024] (never splits M > 8 experts)
+;   - O(n_groups + B) counting sort by m descending for optimal dynamic lock-xadd load balance
 ;   - Group-parallel path (n_groups >= n_threads) with lazy TLS zeroing
 ;   - Row-parallel path (n_groups < n_threads) for both m == 1 and m >= 2
 ;   - Strictly AVX1 profile (zero AVX2, zero FMA, zero F16C, zero libc)
@@ -26,6 +27,8 @@ extern eng_tp_get_n_threads
 
 global eng_cpu_moe_set_ops
 global eng_cpu_moe_run_misses
+global moe_grp_b_idx
+global moe_grp_w
 
 ; ============================================================================
 ; Inline Macros (zero call overhead)
@@ -61,7 +64,10 @@ global eng_cpu_moe_run_misses
 %%lp:
     cmp     %3, [%1 + ENG_GRP_M]
     jae     %%done
-    movzx   eax, byte [%1 + ENG_GRP_B_IDX + %4]
+    mov     eax, [%1 + ENG_GRP_CSR_OFF]
+    add     rax, %4
+    lea     rcx, [rel moe_grp_b_idx]
+    movzx   eax, byte [rcx + rax]
     imul    rax, [rbp + EMOE_DIM_BYTES]
     add     rax, [rel moe_job_x_in]
     mov     rdi, rax
@@ -122,7 +128,7 @@ eng_cpu_moe_run_misses:
     test    rbp, rbp
     jz      .ret_zero
 
-    ; Clamp B to ENG_MAX_BATCH (8)
+    ; Clamp B to ENG_MAX_BATCH (64)
     test    r9, r9
     jz      .ret_zero
     cmp     r9, ENG_MAX_BATCH
@@ -180,65 +186,280 @@ eng_cpu_moe_run_misses:
     mov     [rel moe_job_B], r9
 
     ; ------------------------------------------------------------------------
-    ; Group / deduplicate jobs by expert_byte_offset into moe_groups[0..n_grp-1]
+    ; O(n_misses + max_eid) CSR grouping by exp_id (0..255) into moe_groups_tmp
+    ; + flat contiguous moe_grp_b_idx[1024] & moe_grp_w[1024] (never splits M>8).
+    ; Falls back safely to linear exp_off grouping if any exp_id >= 256.
     ; ------------------------------------------------------------------------
-    lea     r12, [rel moe_groups]
-    xor     r13d, r13d                  ; r13 = n_groups = 0
-    xor     r14d, r14d                  ; r14 = j = 0
-.grp_job_lp:
-    cmp     r14, rsi
-    jae     .grp_build_done
+    lea     r10, [rel moe_csr_cnt]
+    vxorps  ymm0, ymm0, ymm0
+    xor     eax, eax
+.csr_zero_cnt:
+    vmovaps [r10 + rax], ymm0
+    vmovaps [r10 + rax + 32], ymm0
+    vmovaps [r10 + rax + 64], ymm0
+    vmovaps [r10 + rax + 96], ymm0
+    add     rax, 128
+    cmp     rax, ENG_CSR_HIST_BINS * 2
+    jb      .csr_zero_cnt
 
+    ; Pass 1: count valid misses per exp_id, track max_eid in r11d
+    xor     r11d, r11d                  ; max_eid = 0
+    xor     r14d, r14d                  ; j = 0
+.csr_p1_lp:
+    cmp     r14, rsi
+    jae     .csr_p1_done
     mov     rax, r14
     shl     rax, 5                      ; j * 32
     add     rax, rdi
-
     mov     ebx, [rax + ENG_MJOB_BATCH_IDX]
     cmp     rbx, r9
-    jae     .grp_next_job
+    jae     .csr_p1_next
+    mov     ecx, [rax + ENG_MJOB_EXP_ID]
+    cmp     ecx, ENG_CSR_HIST_BINS
+    jae     .grp_fallback_linear
+    inc     word [r10 + rcx * 2]
+    cmp     ecx, r11d
+    cmova   r11d, ecx
+.csr_p1_next:
+    inc     r14
+    jmp     .csr_p1_lp
+.csr_p1_done:
 
+    ; Prefix sum over eid = 0..max_eid -> assign gid and csr_off
+    lea     r12, [rel moe_groups_tmp]
+    lea     r8,  [rel moe_csr_gid]
+    xor     r13d, r13d                  ; n_groups = 0
+    xor     r15d, r15d                  ; csr_cursor = 0
+    xor     edx, edx                    ; eid = 0
+.csr_pfx_lp:
+    cmp     edx, r11d
+    ja      .csr_pfx_done
+    movzx   ecx, word [r10 + rdx * 2]
+    test    ecx, ecx
+    jz      .csr_pfx_next
+    cmp     r13, ENG_MAX_GROUPS
+    jae     .csr_pfx_done
+    mov     word [r8 + rdx * 2], r13w
+    mov     rax, r13
+    shl     rax, 6
+    mov     dword [r12 + rax + ENG_GRP_M], 0
+    mov     dword [r12 + rax + ENG_GRP_CSR_OFF], r15d
+    add     r15d, ecx
+    inc     r13
+.csr_pfx_next:
+    inc     edx
+    jmp     .csr_pfx_lp
+.csr_pfx_done:
+    test    r13, r13
+    jz      .ret_zero_vzu
+
+    ; Pass 2: scatter b_idx & weight into flat CSR arrays + inline first min(M,8)
+    lea     r10, [rel moe_grp_b_idx]
+    lea     r11, [rel moe_grp_w]
+    xor     r14d, r14d                  ; j = 0
+.csr_p2_lp:
+    cmp     r14, rsi
+    jae     .grp_build_done
+    mov     rax, r14
+    shl     rax, 5
+    add     rax, rdi
+    mov     ebx, [rax + ENG_MJOB_BATCH_IDX]
+    cmp     rbx, r9
+    jae     .csr_p2_next
+    mov     ecx, [rax + ENG_MJOB_EXP_ID]
+    movzx   edx, word [r8 + rcx * 2]
+    shl     rdx, 6
+    add     rdx, r12                    ; rdx = &moe_groups_tmp[gid]
+    mov     r15d, [rdx + ENG_GRP_M]
+    cmp     r15d, ENG_MAX_BATCH
+    jae     .csr_p2_next
+    test    r15d, r15d
+    jnz     .csr_p2_has_off
     mov     rcx, [rax + ENG_MJOB_EXP_OFF]
-    mov     edx, [rax + ENG_MJOB_WEIGHT]
+    mov     [rdx + ENG_GRP_EXP_OFF], rcx
+.csr_p2_has_off:
+    mov     ecx, [rdx + ENG_GRP_CSR_OFF]
+    add     ecx, r15d
+    mov     byte [r10 + rcx], bl
+    mov     eax, [rax + ENG_MJOB_WEIGHT]
+    mov     dword [r11 + rcx * 4], eax
+    cmp     r15d, ENG_MAX_GRP_M
+    jae     .csr_p2_inc_m
+    mov     byte [rdx + ENG_GRP_B_IDX + r15], bl
+    mov     dword [rdx + ENG_GRP_WEIGHT + r15 * 4], eax
+.csr_p2_inc_m:
+    inc     r15d
+    mov     dword [rdx + ENG_GRP_M], r15d
+.csr_p2_next:
+    inc     r14
+    jmp     .csr_p2_lp
 
+    ; --- Safe fallback for models with exp_id >= 256 ---
+.grp_fallback_linear:
+    lea     r12, [rel moe_groups_tmp]
+    xor     r13d, r13d                  ; n_groups = 0
+    xor     r14d, r14d                  ; j = 0
+.fb_p1_lp:
+    cmp     r14, rsi
+    jae     .fb_pfx
+    mov     rax, r14
+    shl     rax, 5
+    add     rax, rdi
+    mov     ebx, [rax + ENG_MJOB_BATCH_IDX]
+    cmp     rbx, r9
+    jae     .fb_p1_next
+    mov     rcx, [rax + ENG_MJOB_EXP_OFF]
     xor     r10d, r10d
-.grp_scan_lp:
+.fb_scan1:
     cmp     r10, r13
-    jae     .grp_new
+    jae     .fb_new
     mov     r11, r10
     shl     r11, 6
     cmp     [r12 + r11 + ENG_GRP_EXP_OFF], rcx
-    jne     .grp_scan_next
+    jne     .fb_scan1_next
     mov     r15d, [r12 + r11 + ENG_GRP_M]
     cmp     r15d, ENG_MAX_BATCH
-    jae     .grp_scan_next
-    add     r11, r12
-    mov     byte [r11 + ENG_GRP_B_IDX + r15], bl
-    mov     dword [r11 + ENG_GRP_WEIGHT + r15*4], edx
+    jae     .fb_p1_next
     inc     r15d
-    mov     dword [r11 + ENG_GRP_M], r15d
-    jmp     .grp_next_job
-.grp_scan_next:
+    mov     dword [r12 + r11 + ENG_GRP_M], r15d
+    jmp     .fb_p1_next
+.fb_scan1_next:
     inc     r10
-    jmp     .grp_scan_lp
-
-.grp_new:
+    jmp     .fb_scan1
+.fb_new:
     cmp     r13, ENG_MAX_GROUPS
-    jae     .grp_next_job
+    jae     .fb_p1_next
     mov     r11, r13
     shl     r11, 6
     mov     [r12 + r11 + ENG_GRP_EXP_OFF], rcx
     mov     dword [r12 + r11 + ENG_GRP_M], 1
-    mov     byte [r12 + r11 + ENG_GRP_B_IDX], bl
-    mov     dword [r12 + r11 + ENG_GRP_WEIGHT], edx
     inc     r13
-
-.grp_next_job:
+.fb_p1_next:
     inc     r14
-    jmp     .grp_job_lp
+    jmp     .fb_p1_lp
+.fb_pfx:
+    test    r13, r13
+    jz      .ret_zero_vzu
+    xor     r10d, r10d                  ; g = 0
+    xor     r15d, r15d                  ; csr_cursor = 0
+.fb_pfx_lp:
+    cmp     r10, r13
+    jae     .fb_p2
+    mov     rax, r10
+    shl     rax, 6
+    mov     ecx, [r12 + rax + ENG_GRP_M]
+    mov     dword [r12 + rax + ENG_GRP_CSR_OFF], r15d
+    mov     dword [r12 + rax + ENG_GRP_M], 0
+    add     r15d, ecx
+    inc     r10
+    jmp     .fb_pfx_lp
+.fb_p2:
+    lea     r8,  [rel moe_grp_b_idx]
+    lea     rdx, [rel moe_grp_w]
+    xor     r14d, r14d
+.fb_p2_lp:
+    cmp     r14, rsi
+    jae     .grp_build_done
+    mov     rax, r14
+    shl     rax, 5
+    add     rax, rdi
+    mov     ebx, [rax + ENG_MJOB_BATCH_IDX]
+    cmp     rbx, r9
+    jae     .fb_p2_next
+    mov     rcx, [rax + ENG_MJOB_EXP_OFF]
+    xor     r10d, r10d
+.fb_scan2:
+    cmp     r10, r13
+    jae     .fb_p2_next
+    mov     r11, r10
+    shl     r11, 6
+    cmp     [r12 + r11 + ENG_GRP_EXP_OFF], rcx
+    jne     .fb_scan2_next
+    add     r11, r12
+    mov     r15d, [r11 + ENG_GRP_M]
+    cmp     r15d, ENG_MAX_BATCH
+    jae     .fb_p2_next
+    mov     ecx, [r11 + ENG_GRP_CSR_OFF]
+    add     ecx, r15d
+    mov     byte [r8 + rcx], bl
+    mov     eax, [rax + ENG_MJOB_WEIGHT]
+    mov     dword [rdx + rcx * 4], eax
+    cmp     r15d, ENG_MAX_GRP_M
+    jae     .fb_p2_inc_m
+    mov     byte [r11 + ENG_GRP_B_IDX + r15], bl
+    mov     dword [r11 + ENG_GRP_WEIGHT + r15 * 4], eax
+.fb_p2_inc_m:
+    inc     r15d
+    mov     dword [r11 + ENG_GRP_M], r15d
+    jmp     .fb_p2_next
+.fb_scan2_next:
+    inc     r10
+    jmp     .fb_scan2
+.fb_p2_next:
+    inc     r14
+    jmp     .fb_p2_lp
 
+    ; ------------------------------------------------------------------------
+    ; O(n_groups + B) counting sort by M descending: moe_groups_tmp -> moe_groups
+    ; ------------------------------------------------------------------------
 .grp_build_done:
     test    r13, r13
-    jz      .ret_zero
+    jz      .ret_zero_vzu
+
+    lea     r10, [rel moe_sort_cnt]
+    vxorps  ymm0, ymm0, ymm0
+    vmovaps [r10 + 0],   ymm0
+    vmovaps [r10 + 32],  ymm0
+    vmovaps [r10 + 64],  ymm0
+    vmovaps [r10 + 96],  ymm0
+    vmovaps [r10 + 128], ymm0
+
+    ; Count groups per M
+    xor     r14d, r14d
+.cs_cnt_lp:
+    cmp     r14, r13
+    jae     .cs_cnt_done
+    mov     rax, r14
+    shl     rax, 6
+    mov     ecx, [r12 + rax + ENG_GRP_M]
+    inc     word [r10 + rcx * 2]
+    inc     r14
+    jmp     .cs_cnt_lp
+.cs_cnt_done:
+
+    ; Descending prefix sum for m = ENG_MAX_BATCH .. 1
+    lea     r11, [rel moe_sort_off]
+    mov     ecx, ENG_MAX_BATCH
+    xor     edx, edx                    ; pos = 0
+.cs_pfx_lp:
+    movzx   eax, word [r10 + rcx * 2]
+    mov     word [r11 + rcx * 2], dx
+    add     edx, eax
+    dec     ecx
+    jnz     .cs_pfx_lp
+
+    ; Scatter 64B groups into moe_groups in descending-M order
+    lea     r8, [rel moe_groups]
+    xor     r14d, r14d
+.cs_scat_lp:
+    cmp     r14, r13
+    jae     .cs_done
+    mov     rax, r14
+    shl     rax, 6
+    mov     ecx, [r12 + rax + ENG_GRP_M]
+    movzx   edx, word [r11 + rcx * 2]
+    lea     r15d, [edx + 1]
+    mov     word [r11 + rcx * 2], r15w
+    shl     rdx, 6
+    vmovaps ymm0, [r12 + rax]
+    vmovaps ymm1, [r12 + rax + 32]
+    vmovaps [r8 + rdx], ymm0
+    vmovaps [r8 + rdx + 32], ymm1
+    inc     r14
+    jmp     .cs_scat_lp
+.cs_done:
+    vzeroupper
+
     mov     [rel moe_grp_count], r13
 
     call    eng_tp_get_n_threads
@@ -247,42 +468,6 @@ eng_cpu_moe_run_misses:
     jle     .single_thread
     cmp     r13, rbx
     jb      .row_parallel_loop
-
-    ; Sort moe_groups[0..r13-1] by m descending (insertion sort, 64B/group)
-    mov     r14, 1
-.sort_outer:
-    cmp     r14, r13
-    jae     .sort_done
-    mov     rax, r14
-    shl     rax, 6
-    vmovaps ymm0, [r12 + rax]
-    vmovaps ymm1, [r12 + rax + 32]
-    mov     ecx, [r12 + rax + ENG_GRP_M]
-    mov     r15, r14
-.sort_inner:
-    test    r15, r15
-    jz      .sort_place
-    lea     r10, [r15 - 1]
-    shl     r10, 6
-    cmp     dword [r12 + r10 + ENG_GRP_M], ecx
-    jae     .sort_place
-    vmovaps ymm2, [r12 + r10]
-    vmovaps ymm3, [r12 + r10 + 32]
-    mov     r11, r15
-    shl     r11, 6
-    vmovaps [r12 + r11], ymm2
-    vmovaps [r12 + r11 + 32], ymm3
-    dec     r15
-    jmp     .sort_inner
-.sort_place:
-    mov     r11, r15
-    shl     r11, 6
-    vmovaps [r12 + r11], ymm0
-    vmovaps [r12 + r11 + 32], ymm1
-    inc     r14
-    jmp     .sort_outer
-.sort_done:
-    vzeroupper
 
     ; Group-parallel dispatch (n_groups >= n_threads)
     mov     dword [rel moe_grp_next], 0
@@ -418,6 +603,8 @@ eng_cpu_moe_run_misses:
 .red_done:
     vzeroupper
 
+.ret_zero_vzu:
+    vzeroupper
 .ret_zero:
     xor     eax, eax
     pop     r15
@@ -772,6 +959,27 @@ moe_tls_used:       resb ENG_CPU_MAX_THREADS * 64
 
 alignb 64
 moe_groups:         resb ENG_MAX_GROUPS * ENG_GRP_SIZE
+
+alignb 64
+moe_groups_tmp:     resb ENG_MAX_GROUPS * ENG_GRP_SIZE
+
+alignb 64
+moe_grp_b_idx:      resb ENG_MAX_MISSES
+
+alignb 64
+moe_grp_w:          resd ENG_MAX_MISSES + 4
+
+alignb 64
+moe_csr_cnt:        resw ENG_CSR_HIST_BINS
+
+alignb 64
+moe_csr_gid:        resw ENG_CSR_HIST_BINS
+
+alignb 64
+moe_sort_cnt:       resb 160
+
+alignb 64
+moe_sort_off:       resb 160
 
 alignb 64
 moe_tls_y:          resb ENG_CPU_MAX_THREADS * ENG_TLS_Y_STRIDE

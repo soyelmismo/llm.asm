@@ -31,6 +31,8 @@ default rel
 
 extern eng_fp16_to_f32
 extern eng_expf_avx1
+extern moe_grp_b_idx
+extern moe_grp_w
 
 global eng_q4_row_dot8
 global eng_q4_row_dot4
@@ -112,35 +114,47 @@ global eng_moe_ops_q4_mc5
     vaddps      ymm3, ymm3, ymm1
 %endmacro
 
-; Grouped Gate/Up row dispatch in eng_q4_gu_range_grp:
+; Grouped Gate/Up row dispatch in eng_q4_gu_range_grp (tiled 8 tokens at a time):
 ;   %1 = row_ptr reg (r12 for gate, r13 for up)
 ;   %2 = scratch offset (ENG_SCR_G_OFF or ENG_SCR_U_OFF)
-; Uses r14 = m, r15 = scratch_ptr, rbx = r, rbp = pf_off, [rsp+0..127].
+; Reads row %1 (1152 B) ONCE from DDR3 into L1d and iterates tiles t=0,8,16..<m.
+; Uses r15 = scratch_ptr, rbx = r, rbp = pf_off, r14 = tile offset t,
+;      [rsp+0..511] = x_ptrs[64], [rsp+512..1023] = xsum_ptrs[64], [rsp+1032] = m.
 %macro Q4_GUG_ROW_DISPATCH 2
+    xor     r14d, r14d
+%%tile_lp:
+    mov     rax, [rsp + 1032]
+    sub     rax, r14
     mov     rdi, %1
-    lea     rsi, [rsp + 0]
-    lea     rdx, [rsp + 64]
+    lea     rsi, [rsp + r14*8]
+    lea     rdx, [rsp + 512 + r14*8]
     mov     ecx, Q4_GU_NB
     mov     r8d, Q4_GU_QBYTES
     lea     r9,  [%1 + rbp]
-    cmp     r14, 4
+    cmp     rax, 4
     ja      %%dot8
-    cmp     r14, 2
+    cmp     rax, 2
     jbe     %%dot2
     call    eng_q4_row_dot4
-    jmp     %%store
+    jmp     %%store4
 %%dot2:
     call    eng_q4_row_dot2
-%%store:
-    lea     rax, [r15 + %2 + rbx*4]
+%%store4:
+    mov     rcx, [rsp + 1032]
+    sub     rcx, r14
+    imul    rax, r14, Q4_FFN_BYTES
+    lea     rax, [r15 + rax + %2]
+    lea     rax, [rax + rbx*4]
     vmovss  [rax], xmm0
+    cmp     rcx, 2
+    jb      %%done
     vshufps xmm1, xmm0, xmm0, 1
     vmovss  [rax + Q4_FFN_BYTES], xmm1
-    cmp     r14, 3
+    cmp     rcx, 3
     jb      %%done
     vshufps xmm1, xmm0, xmm0, 2
     vmovss  [rax + Q4_FFN_BYTES*2], xmm1
-    cmp     r14, 4
+    cmp     rcx, 4
     jb      %%done
     vshufps xmm1, xmm0, xmm0, 3
     vmovss  [rax + Q4_FFN_BYTES*3], xmm1
@@ -148,7 +162,11 @@ global eng_moe_ops_q4_mc5
 
 %%dot8:
     call    eng_q4_row_dot8
-    lea     rax, [r15 + %2 + rbx*4]
+    mov     rcx, [rsp + 1032]
+    sub     rcx, r14
+    imul    rax, r14, Q4_FFN_BYTES
+    lea     rax, [r15 + rax + %2]
+    lea     rax, [rax + rbx*4]
     vmovss  [rax], xmm0
     vshufps xmm1, xmm0, xmm0, 1
     vmovss  [rax + Q4_FFN_BYTES], xmm1
@@ -157,20 +175,24 @@ global eng_moe_ops_q4_mc5
     vshufps xmm1, xmm0, xmm0, 3
     vmovss  [rax + Q4_FFN_BYTES*3], xmm1
     vextractf128 xmm0, ymm0, 1
-    lea     rax, [r15 + %2 + Q4_FFN_BYTES*4 + rbx*4]
+    add     rax, Q4_FFN_BYTES*4
     vmovss  [rax], xmm0
-    cmp     r14, 6
-    jb      %%done
+    cmp     rcx, 6
+    jb      %%tile_next
     vshufps xmm1, xmm0, xmm0, 1
     vmovss  [rax + Q4_FFN_BYTES], xmm1
-    cmp     r14, 7
-    jb      %%done
+    cmp     rcx, 7
+    jb      %%tile_next
     vshufps xmm1, xmm0, xmm0, 2
     vmovss  [rax + Q4_FFN_BYTES*2], xmm1
-    cmp     r14, 8
-    jb      %%done
+    cmp     rcx, 8
+    jb      %%tile_next
     vshufps xmm1, xmm0, xmm0, 3
     vmovss  [rax + Q4_FFN_BYTES*3], xmm1
+%%tile_next:
+    add     r14, 8
+    cmp     r14, [rsp + 1032]
+    jb      %%tile_lp
 %%done:
 %endmacro
 
@@ -732,58 +754,65 @@ eng_q4_gu_range_grp:
     push    r13
     push    r14
     push    r15
-    ; Stack frame (168 B -> 6*8 + 168 + 8 = 224, 16B aligned):
-    ;   [rsp +   0 ..  63] : x_ptrs[8]
-    ;   [rsp +  64 .. 127] : xsum_ptrs[8]
-    ;   [rsp + 128]        : r1
-    ;   [rsp + 136]        : m (u64)
-    ;   [rsp + 144]        : scratch_ptr
-    sub     rsp, 168
+    ; Stack frame (1048 B -> 6*8 + 1048 + 8 = 1104, 16B aligned):
+    ;   [rsp +    0 ..  511] : x_ptrs[64]
+    ;   [rsp +  512 .. 1023] : xsum_ptrs[64]
+    ;   [rsp + 1024]         : r1
+    ;   [rsp + 1032]         : m (u64, 1..64)
+    ;   [rsp + 1040]         : scratch_ptr
+    sub     rsp, 1048
 
-    mov     [rsp + 128], r9             ; r1
+    mov     [rsp + 1024], r9            ; r1
     mov     eax, [rsi + ENG_GRP_M]
-    mov     [rsp + 136], rax            ; m
-    mov     [rsp + 144], rcx            ; scratch_ptr
+    mov     [rsp + 1032], rax           ; m
+    mov     [rsp + 1040], rcx           ; scratch_ptr
+    test    rax, rax
+    jz      .gug_done
 
-    ; Build x_ptrs[0..7] and xsum_ptrs[0..7] (pad unused lanes with lane 0)
+    ; Build x_ptrs[0..m_pad-1] & xsum_ptrs[0..m_pad-1] from flat moe_grp_b_idx
+    mov     r14d, [rsi + ENG_GRP_CSR_OFF]
+    lea     rbp, [rel moe_grp_b_idx]
+    add     rbp, r14                    ; b_idx_base = &moe_grp_b_idx[csr_off]
+    lea     r9,  [rax + 7]
+    and     r9,  ~7                     ; m_pad = ceil(m/8)*8
     xor     r10d, r10d
 .gug_prep_lp:
-    cmp     r10, 8
+    cmp     r10, r9
     jae     .gug_prep_done
     mov     r11, r10
-    cmp     r11, [rsp + 136]
+    cmp     r11, [rsp + 1032]
     jb      .gug_valid_k
-    xor     r11d, r11d                  ; pad with k = 0
+    xor     r11d, r11d                  ; pad tail lanes with k = 0
 .gug_valid_k:
-    movzx   eax, byte [rsi + ENG_GRP_B_IDX + r11]
+    movzx   eax, byte [rbp + r11]
     imul    rax, rax, Q4_DIM_BYTES
     add     rax, rdx
     mov     [rsp + r10*8], rax
     imul    rax, r11, Q4_XSUM_STRIDE
     lea     rax, [rcx + rax + ENG_SCR_XSUM_OFF]
-    mov     [rsp + 64 + r10*8], rax
+    mov     [rsp + 512 + r10*8], rax
     inc     r10
     jmp     .gug_prep_lp
 .gug_prep_done:
 
     imul    rax, r8, Q4_GU_ROW_B
     lea     r12, [rdi + rax]            ; g_row_ptr = expert_ptr + r0 * 1152
-    lea     r13, [r12 + Q4_GU_HALF_B]  ; u_row_ptr = g_row_ptr + 512 * 1152
+    lea     r13, [r12 + Q4_GU_HALF_B]   ; u_row_ptr = g_row_ptr + 512 * 1152
     mov     rbx, r8                     ; r = r0 .. r1 - 1
-    mov     r15, [rsp + 144]            ; scratch_ptr
+    mov     r15, [rsp + 1040]           ; scratch_ptr
 
 .gug_row_lp:
-    cmp     rbx, [rsp + 128]
+    cmp     rbx, [rsp + 1024]
     jae     .gug_done
 
-    ; Compute prefetch pointer for next g_row / u_row (clamp at last row)
-    lea     r14, [rbx + 1]
+    ; Compute prefetch offset for next g_row / u_row (clamp at last row)
+    lea     rax, [rbx + 1]
     xor     ebp, ebp
-    cmp     r14, [rsp + 128]
+    cmp     rax, [rsp + 1024]
     jae     .gug_pf_zero
     mov     ebp, Q4_GU_ROW_B
 .gug_pf_zero:
-    mov     r14, [rsp + 136]            ; m (callee-saved across dot calls)
+    ; Each 1152 B row is read ONCE from DDR3 into L1d and reused across all M<=64 tokens
     Q4_GUG_ROW_DISPATCH r12, ENG_SCR_G_OFF
     Q4_GUG_ROW_DISPATCH r13, ENG_SCR_U_OFF
 
@@ -794,7 +823,7 @@ eng_q4_gu_range_grp:
 
 .gug_done:
     vzeroupper
-    add     rsp, 168
+    add     rsp, 1048
     pop     r15
     pop     r14
     pop     r13
@@ -812,8 +841,9 @@ eng_q4_gu_range_grp:
 ;     r8  = r0,
 ;     r9  = r1
 ; )
-; Reads each down row ONCE from RAM, evaluates all m vectors in tiles of up
-; to 4, scales by grp.weight[k], and accumulates into y_base_ptr[b_idx[k]][r].
+; Reads each down row (288 B) ONCE from DDR3 into L1d, evaluates all m<=64
+; vectors in tiles of up to 8 inside the row loop, scales by flat moe_grp_w,
+; and accumulates into y_base_ptr[b_idx[k]][r].
 ; ============================================================================
 eng_q4_dn_range_grp:
     push    rbx
@@ -822,27 +852,37 @@ eng_q4_dn_range_grp:
     push    r13
     push    r14
     push    r15
-    ; Stack frame (232 B -> 6*8 + 232 + 8 = 288, 16B aligned):
-    ;   [rsp +   0 ..  63] : h_ptrs[8]
-    ;   [rsp +  64 .. 127] : hsum_ptrs[8]
-    ;   [rsp + 128 .. 191] : y_ptrs[8]
-    ;   [rsp + 192]        : r1
-    ;   [rsp + 200]        : m (u64)
-    ;   [rsp + 208]        : grp_ptr
-    sub     rsp, 232
+    ; Stack frame (1576 B -> 6*8 + 1576 + 8 = 1632, 16B aligned):
+    ;   [rsp +    0 ..  511] : h_ptrs[64]
+    ;   [rsp +  512 .. 1023] : hsum_ptrs[64]
+    ;   [rsp + 1024 .. 1535] : y_ptrs[64]
+    ;   [rsp + 1536]         : r1
+    ;   [rsp + 1544]         : m (u64, 1..64)
+    ;   [rsp + 1552]         : w_base_ptr (&moe_grp_w[csr_off])
+    sub     rsp, 1576
 
-    mov     [rsp + 192], r9             ; r1
+    mov     [rsp + 1536], r9            ; r1
     mov     eax, [rsi + ENG_GRP_M]
-    mov     [rsp + 200], rax            ; m
-    mov     [rsp + 208], rsi            ; grp_ptr
+    mov     [rsp + 1544], rax           ; m
+    test    rax, rax
+    jz      .dng_done
 
-    ; Build h_ptrs[0..7], hsum_ptrs[0..7], y_ptrs[0..7]
+    mov     r14d, [rsi + ENG_GRP_CSR_OFF]
+    lea     rbp, [rel moe_grp_b_idx]
+    add     rbp, r14                    ; b_idx_base = &moe_grp_b_idx[csr_off]
+    lea     r13, [rel moe_grp_w]
+    lea     r13, [r13 + r14*4]
+    mov     [rsp + 1552], r13           ; w_base_ptr = &moe_grp_w[csr_off]
+
+    ; Build h_ptrs[0..m_pad-1], hsum_ptrs[0..m_pad-1], y_ptrs[0..m_pad-1]
+    lea     r9,  [rax + 7]
+    and     r9,  ~7                     ; m_pad = ceil(m/8)*8
     xor     r10d, r10d
 .dng_prep_lp:
-    cmp     r10, 8
+    cmp     r10, r9
     jae     .dng_prep_done
     mov     r11, r10
-    cmp     r11, [rsp + 200]
+    cmp     r11, [rsp + 1544]
     jb      .dng_valid_k
     xor     r11d, r11d
 .dng_valid_k:
@@ -851,11 +891,11 @@ eng_q4_dn_range_grp:
     mov     [rsp + r10*8], rax
     imul    rax, r11, Q4_XSUM_STRIDE
     lea     rax, [rdx + rax + ENG_SCR_XSUM_OFF]
-    mov     [rsp + 64 + r10*8], rax
-    movzx   eax, byte [rsi + ENG_GRP_B_IDX + r11]
+    mov     [rsp + 512 + r10*8], rax
+    movzx   eax, byte [rbp + r11]
     imul    rax, rax, Q4_DIM_BYTES
     add     rax, rcx
-    mov     [rsp + 128 + r10*8], rax
+    mov     [rsp + 1024 + r10*8], rax
     inc     r10
     jmp     .dng_prep_lp
 .dng_prep_done:
@@ -863,45 +903,121 @@ eng_q4_dn_range_grp:
     imul    rax, r8, Q4_DN_ROW_B
     lea     r12, [rdi + Q4_GU_TOTAL_B]
     add     r12, rax                    ; dn_row_ptr = down + r0 * 288
-    mov     r13, [rsp + 208]            ; grp_ptr (for weights)
-    mov     r14, [rsp + 200]            ; m
+    mov     r13, [rsp + 1552]           ; w_base_ptr
+    mov     r15, [rsp + 1544]           ; m
     mov     rbx, r8                     ; r = r0 .. r1 - 1
 
 .dng_row_lp:
-    cmp     rbx, [rsp + 192]
+    cmp     rbx, [rsp + 1536]
     jae     .dng_done
 
     lea     rax, [rbx + 1]
     xor     ebp, ebp
-    cmp     rax, [rsp + 192]
+    cmp     rax, [rsp + 1536]
     jae     .dng_pf_zero
     mov     ebp, Q4_DN_ROW_B
 .dng_pf_zero:
-    ; --- Down row: single pass via dot2 (m<=2), dot4 (m<=4), or dot8 (m=5..8) ---
+    ; Iterate tiles t = 0, 8, 16, ... < m while dn_row (288 B) stays hot in L1d
+    xor     r14d, r14d
+.dng_tile_lp:
+    mov     rax, r15
+    sub     rax, r14                    ; rem = m - t (>= 1)
     mov     rdi, r12
-    lea     rsi, [rsp + 0]
-    lea     rdx, [rsp + 64]
+    lea     rsi, [rsp + r14*8]
+    lea     rdx, [rsp + 512 + r14*8]
     mov     ecx, Q4_DN_NB
     mov     r8d, Q4_DN_QBYTES
     lea     r9,  [r12 + rbp]
-    cmp     r14, 4
+    cmp     rax, 4
     ja      .dng_dot8
-    cmp     r14, 2
+    cmp     rax, 2
     jbe     .dng_t0_dot2
     call    eng_q4_row_dot4
     jmp     .dng_t0_accum
 .dng_t0_dot2:
     call    eng_q4_row_dot2
 .dng_t0_accum:
-    AVX1_DNG_ACCUM4 0, 128, 1, .dng_next_row, 1
+    vmovups xmm4, [r13 + r14*4]
+    vmulps  xmm0, xmm0, xmm4
+    mov     rdx, r15
+    sub     rdx, r14                    ; rem (1..4)
+    lea     rcx, [rsp + 1024 + r14*8]
+    mov     rax, [rcx + 0]
+    vaddss  xmm1, xmm0, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 2
+    jb      .dng_next_row
+    vshufps xmm2, xmm0, xmm0, 1
+    mov     rax, [rcx + 8]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 3
+    jb      .dng_next_row
+    vshufps xmm2, xmm0, xmm0, 2
+    mov     rax, [rcx + 16]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 4
+    jb      .dng_next_row
+    vshufps xmm2, xmm0, xmm0, 3
+    mov     rax, [rcx + 24]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
     jmp     .dng_next_row
 
 .dng_dot8:
     call    eng_q4_row_dot8
     vextractf128 xmm3, ymm0, 1
-    AVX1_DNG_ACCUM4 0, 128, 1, .dng_next_row, 0
-    vmovaps xmm0, xmm3
-    AVX1_DNG_ACCUM4 16, 160, 5, .dng_next_row, 1
+    vmovups xmm4, [r13 + r14*4]
+    vmulps  xmm0, xmm0, xmm4
+    lea     rcx, [rsp + 1024 + r14*8]
+    mov     rax, [rcx + 0]
+    vaddss  xmm1, xmm0, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    vshufps xmm2, xmm0, xmm0, 1
+    mov     rax, [rcx + 8]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    vshufps xmm2, xmm0, xmm0, 2
+    mov     rax, [rcx + 16]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    vshufps xmm2, xmm0, xmm0, 3
+    mov     rax, [rcx + 24]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+
+    vmovups xmm4, [r13 + r14*4 + 16]
+    vmulps  xmm0, xmm3, xmm4
+    mov     rdx, r15
+    sub     rdx, r14                    ; rem (>= 5)
+    add     rcx, 32
+    mov     rax, [rcx + 0]
+    vaddss  xmm1, xmm0, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 6
+    jb      .dng_tile_next
+    vshufps xmm2, xmm0, xmm0, 1
+    mov     rax, [rcx + 8]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 7
+    jb      .dng_tile_next
+    vshufps xmm2, xmm0, xmm0, 2
+    mov     rax, [rcx + 16]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+    cmp     rdx, 8
+    jb      .dng_tile_next
+    vshufps xmm2, xmm0, xmm0, 3
+    mov     rax, [rcx + 24]
+    vaddss  xmm1, xmm2, [rax + rbx*4]
+    vmovss  [rax + rbx*4], xmm1
+
+.dng_tile_next:
+    add     r14, 8
+    cmp     r14, r15
+    jb      .dng_tile_lp
 
 .dng_next_row:
     add     r12, Q4_DN_ROW_B
@@ -910,7 +1026,7 @@ eng_q4_dn_range_grp:
 
 .dng_done:
     vzeroupper
-    add     rsp, 232
+    add     rsp, 1576
     pop     r15
     pop     r14
     pop     r13

@@ -66,6 +66,7 @@ ENG_SHARED_SPVS := \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b1.spv \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b4.spv \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b8.spv \
+	$(ENG_SHADER_OUT)/vk_q4_gemm_b32.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b1.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b4.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b8.spv \

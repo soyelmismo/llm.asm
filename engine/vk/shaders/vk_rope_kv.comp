@@ -253,23 +253,59 @@ void quantize_write_q4(float v0, float v1, uint dst_base, uint lane) {
     }
 }
 
-void quantize_write_q2(float v0, float v1, uint dst_base, uint lane) {
-    float mx = max(abs(v0), abs(v1));
-    mx = max(mx, subgroupShuffleXor(mx, 16u));
-    mx = max(mx, subgroupShuffleXor(mx, 8u));
-    mx = max(mx, subgroupShuffleXor(mx, 4u));
-    mx = max(mx, subgroupShuffleXor(mx, 2u));
-    mx = max(mx, subgroupShuffleXor(mx, 1u));
+// SealKV (arXiv:2612.02036) Randomized Hadamard Transform R = H_128 * D (0 B LDS, 0 barrier)
+float rht_sign(uint idx) {
+    uint h = (idx * 0x9e3779b9u) ^ 0x55555555u;
+    h ^= h >> 16u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
 
-    float sc = mx * (2.0 / 3.0);
+void wht_stage(inout float a, inout float b, uint lane, uint mask) {
+    float pa = subgroupShuffleXor(a, mask);
+    float pb = subgroupShuffleXor(b, mask);
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (pa - a) : (a + pa);
+    b = hi ? (pb - b) : (b + pb);
+}
+
+void wht128_rht(inout float a, inout float b, uint lane) {
+    a *= rht_sign(lane * 2u);
+    b *= rht_sign(lane * 2u + 1u);
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+    wht_stage(a, b, lane,  1u);
+    wht_stage(a, b, lane,  2u);
+    wht_stage(a, b, lane,  4u);
+    wht_stage(a, b, lane,  8u);
+    wht_stage(a, b, lane, 16u);
+    wht_stage(a, b, lane, 32u);
+    a *= 0.08838834764831845;
+    b *= 0.08838834764831845;
+}
+
+// Optimal Gaussian Lloyd-Max 2-bit quantization (block=64, 144 B/tok/layer, 0 B LDS)
+void quantize_write_q2(float v0, float v1, uint dst_base, uint lane) {
+    float ss = fma(v0, v0, v1 * v1);
+    ss += subgroupShuffleXor(ss, 16u);
+    ss += subgroupShuffleXor(ss,  8u);
+    ss += subgroupShuffleXor(ss,  4u);
+    ss += subgroupShuffleXor(ss,  2u);
+    ss += subgroupShuffleXor(ss,  1u);
+
+    float rms = sqrt(ss * (1.0 / 64.0));
+    float sc  = max(rms, 1e-8);
     float sc_pair = subgroupShuffleXor(sc, 32u);
     if (lane == 0u) {
         kv[dst_base + 8u] = packHalf2x16(vec2(sc, sc_pair));
     }
 
-    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
-    uint q0 = uint(clamp(int(roundEven(v0 * inv_sc + 1.5)), 0, 3));
-    uint q1 = uint(clamp(int(roundEven(v1 * inv_sc + 1.5)), 0, 3));
+    float inv_sc = 1.0 / sc;
+    float u0 = v0 * inv_sc;
+    float u1 = v1 * inv_sc;
+    uint q0 = (u0 < 0.0) ? ((u0 < -0.9816) ? 0u : 1u) : ((u0 < 0.9816) ? 2u : 3u);
+    uint q1 = (u1 < 0.0) ? ((u1 < -0.9816) ? 0u : 1u) : ((u1 < 0.9816) ? 2u : 3u);
     uint n0 = q0 | (q1 << 2u);
 
     uint n1  = subgroupShuffleXor(n0, 1u);
@@ -301,8 +337,22 @@ void main() {
         float angle = float(pos) * pow(rope_theta, -float(lane) * (1.0 / 64.0));
         float y0, y1;
         neox_rot_pair(x0, x1, cos(angle), sin(angle), y0, y1);
-        a[h_base + lane]       = y0;
-        a[h_base + lane + 64u] = y1;
+        if (kv_mode == 0u) {
+            a[h_base + lane]       = y0;
+            a[h_base + lane + 64u] = y1;
+        } else {
+            uint src0 = (lane & 31u) * 2u;
+            uint src1 = src0 + 1u;
+            float lo0 = subgroupShuffle(y0, src0);
+            float lo1 = subgroupShuffle(y0, src1);
+            float hi0 = subgroupShuffle(y1, src0);
+            float hi1 = subgroupShuffle(y1, src1);
+            float c0  = (lane < 32u) ? lo0 : hi0;
+            float c1  = (lane < 32u) ? lo1 : hi1;
+            wht128_rht(c0, c1, lane);
+            a[h_base + lane * 2u]      = c0;
+            a[h_base + lane * 2u + 1u] = c1;
+        }
     } else if (wg < 34u) {
         uint h_kv   = wg - 32u;
         uint k_base = b_base + 4096u + h_kv * 128u;
@@ -327,6 +377,7 @@ void main() {
             uint dst_k = kv_layer_off + seq * seq_stride_w + pos * 72u + h_kv * 36u;
             quantize_write_q4(c0, c1, dst_k, lane);
         } else {
+            wht128_rht(c0, c1, lane);
             uint dst_k = kv_layer_off + seq * seq_stride_w + pos * 36u + h_kv * 18u;
             quantize_write_q2(c0, c1, dst_k, lane);
         }
@@ -340,6 +391,7 @@ void main() {
             uint dst_v = kv_layer_off + seq * seq_stride_w + pos * 72u + h_kv * 36u + 18u;
             quantize_write_q4(c0, c1, dst_v, lane);
         } else {
+            wht128_rht(c0, c1, lane);
             uint dst_v = kv_layer_off + seq * seq_stride_w + pos * 36u + h_kv * 18u + 9u;
             quantize_write_q2(c0, c1, dst_v, lane);
         }

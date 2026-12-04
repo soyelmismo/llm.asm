@@ -133,6 +133,7 @@ lfm3_model_ops:
     dq lfm3_cli_get_max_seq             ; 256: EMO_FN_GET_MAX_SEQ
     dq 0                                ; 264: EMO_PAD1 (total = 272 bytes)
 
+    times (EMO_STRUCT_SIZE - ($ - lfm3_model_ops)) db 0
 %if ($ - lfm3_model_ops) != EMO_STRUCT_SIZE
 %error "lfm3_model_ops size mismatch (expected 272 bytes)"
 %endif

@@ -12,9 +12,11 @@
 %define ENG_SPIN_WAIT           8000
 %define ENG_SPIN_RETRY          32
 
-%define ENG_MAX_BATCH           8
-%define ENG_MAX_MISSES          128
-%define ENG_MAX_GROUPS          128
+%define ENG_MAX_BATCH           64
+%define ENG_MAX_MISSES          1024
+%define ENG_MAX_GROUPS          256
+%define ENG_MAX_GRP_M           8           ; internal microkernel tile width (dot8)
+%define ENG_CSR_HIST_BINS       256         ; O(n_misses + 160..256) CSR histogram bins
 
 ; MissJob struct (32 bytes, 8B aligned — identical across MiniCPM5 & Inkling-2)
 %define ENG_MJOB_BATCH_IDX      0           ; uint32 (0..B-1)
@@ -26,21 +28,26 @@
 %define ENG_MJOB_SIZE           32
 
 ; MissGroup struct (64 bytes, cache-line aligned)
+; Flat CSR arrays moe_grp_b_idx[1024] & moe_grp_w[1024] hold all M <= 64 tokens
+; contiguously starting at ENG_GRP_CSR_OFF; inline B_IDX/WEIGHT keep first min(M,8)
+; for 100% backward compatibility with Q2_0 (Inkling-2) & m==1 fast path.
 %define ENG_GRP_EXP_OFF         0           ; uint64
-%define ENG_GRP_M               8           ; uint32 (1..8)
-%define ENG_GRP_B_IDX           16          ; uint8[8]
-%define ENG_GRP_WEIGHT          32          ; float32[8]
+%define ENG_GRP_M               8           ; uint32 (1..64)
+%define ENG_GRP_CSR_OFF         12          ; uint32 (start index in moe_grp_b_idx / moe_grp_w)
+%define ENG_GRP_B_IDX           16          ; uint8[8] (first min(M,8) batch indices)
+%define ENG_GRP_WEIGHT          32          ; float32[8] (first min(M,8) weights)
 %define ENG_GRP_SIZE            64
 
-; Unified per-thread TLS layout (sized for max of Q4_0 MC5 & Q2_0 IK2, 64B aligned)
-;   Y stride   : max(8*2048*4=65536, 8*2304*4=73728) -> 73728 B
-;   SCR stride : g[8][1152]=36864 + u[8][1152]=36864 + h[8][1152]=36864 + xsum[8][64]=2048 = 112640 B
-%define ENG_TLS_Y_STRIDE        73728
-%define ENG_TLS_SCR_STRIDE      112640
-%define ENG_SCR_G_OFF           0           ; 36864 B
-%define ENG_SCR_U_OFF           36864       ; 36864 B
-%define ENG_SCR_H_OFF           73728       ; 36864 B
-%define ENG_SCR_XSUM_OFF        110592      ; 2048 B
+; Unified per-thread TLS layout (sized for B<=64 Q4_0 MC5 & B<=8 Q2_0 IK2, 64B aligned)
+;   Y stride   : 64 * 2304 * 4 = 589824 B (2.25 MiB total for 4 threads in .bss)
+;   SCR stride : g[64][512]=131072 + u[64][512]=131072 + h[64][512]=131072 + xsum[64][64]=16384 = 409600 B
+;                (also covers Q2_0 IK2 g/u/h[8][1152]=36864 & xsum[8][36]=1152)
+%define ENG_TLS_Y_STRIDE        589824
+%define ENG_TLS_SCR_STRIDE      409600
+%define ENG_SCR_G_OFF           0           ; 131072 B
+%define ENG_SCR_U_OFF           131072      ; 131072 B
+%define ENG_SCR_H_OFF           262144      ; 131072 B
+%define ENG_SCR_XSUM_OFF        393216      ; 16384 B
 
 ; EngMoeOps descriptor struct (88 bytes, read-only per model)
 %define EMOE_DIM_BYTES          0           ; uint64 (8192 or 9216)

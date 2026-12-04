@@ -281,7 +281,7 @@ layout(push_constant) uniform PC {
     uint seq_stride_w; // pc[7]:  u32 words per sequence slot in kv_buf
     uint kv_mode;      // pc[8]:  0 = Q4_0, 1 = Q2_0
     uint n_splits;     // pc[9]:  Split-K partition count
-    uint mode;         // pc[10]: 0 = partial Split-K, 1 = merge + * sigmoid(gate)
+    uint mode;         // pc[10]: 0 = partial Split-K, 1 = merge + gate, 2 = 1-pass fused (n_splits==1)
     uint batch;        // pc[11]: B (1..8)
 };
 
@@ -310,12 +310,44 @@ vec4 unpack_q4_hi(uint w) {
         float(int(bitfieldExtract(w, 28, 4)) - 8));
 }
 
+const float LM2[4] = float[4](-1.5104, -0.4528, 0.4528, 1.5104);
+
 vec4 unpack_q2_q(uint w, int base_bit) {
     return vec4(
-        float(bitfieldExtract(w, base_bit,      2)),
-        float(bitfieldExtract(w, base_bit + 2,  2)),
-        float(bitfieldExtract(w, base_bit + 4,  2)),
-        float(bitfieldExtract(w, base_bit + 6,  2))) - 1.5;
+        LM2[bitfieldExtract(w, base_bit,      2)],
+        LM2[bitfieldExtract(w, base_bit + 2,  2)],
+        LM2[bitfieldExtract(w, base_bit + 4,  2)],
+        LM2[bitfieldExtract(w, base_bit + 6,  2)]);
+}
+
+// SealKV (arXiv:2612.02036) Exact Inverse RHT R^T = D * H_128 (0 B LDS, 0 barrier)
+float rht_sign(uint idx) {
+    uint h = (idx * 0x9e3779b9u) ^ 0x55555555u;
+    h ^= h >> 16u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void wht_stage(inout float a, inout float b, uint lane, uint mask) {
+    float pa = subgroupShuffleXor(a, mask);
+    float pb = subgroupShuffleXor(b, mask);
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (pa - a) : (a + pa);
+    b = hi ? (pb - b) : (b + pb);
+}
+
+void wht128_rht_inv(inout float a, inout float b, uint lane) {
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+    wht_stage(a, b, lane,  1u);
+    wht_stage(a, b, lane,  2u);
+    wht_stage(a, b, lane,  4u);
+    wht_stage(a, b, lane,  8u);
+    wht_stage(a, b, lane, 16u);
+    wht_stage(a, b, lane, 32u);
+    a *= 0.08838834764831845 * rht_sign(lane * 2u);
+    b *= 0.08838834764831845 * rht_sign(lane * 2u + 1u);
 }
 
 void unpack_q4_16(uint w0, uint w1, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
@@ -390,7 +422,7 @@ void main() {
     uint eff_stride = (qkvg_stride == 0u) ? 8704u : qkvg_stride;
     uint e0         = lane * 2u;
 
-    if (mode == 0u) {
+    if (mode == 0u || mode == 2u) {
         uint g2 = wg_x;
         if (g2 >= 16u || s >= n_splits) {
             return;
@@ -612,12 +644,28 @@ void main() {
                 }
             }
 
-            uint p_off = p0 + hi * head_step;
-            a[p_off + e0]      = fa0;
-            a[p_off + e0 + 1u] = fa1;
-            if (lane == 0u) {
-                a[p_off + 128u] = fm;
-                a[p_off + 129u] = fl;
+            if (mode == 2u) {
+                float inv_l = (fl > 0.0) ? (1.0 / fl) : 0.0;
+                float o0 = fa0 * inv_l;
+                float o1 = fa1 * inv_l;
+                if (kv_mode != 0u) {
+                    wht128_rht_inv(o0, o1, lane);
+                }
+                uint h_out  = h_base + hi;
+                uint g_base = qkvg_off + b * eff_stride + 4608u + h_out * 128u + e0;
+                uint o_base = out_off  + b * 4096u + h_out * 128u + e0;
+                float g0 = 1.0 / (1.0 + exp(-clamp(a[g_base],      -88.0, 88.0)));
+                float g1 = 1.0 / (1.0 + exp(-clamp(a[g_base + 1u], -88.0, 88.0)));
+                a[o_base]      = o0 * g0;
+                a[o_base + 1u] = o1 * g1;
+            } else {
+                uint p_off = p0 + hi * head_step;
+                a[p_off + e0]      = fa0;
+                a[p_off + e0 + 1u] = fa1;
+                if (lane == 0u) {
+                    a[p_off + 128u] = fm;
+                    a[p_off + 129u] = fl;
+                }
             }
         }
     } else {
@@ -660,14 +708,20 @@ void main() {
         }
 
         float inv_l  = (l > 0.0) ? (1.0 / l) : 0.0;
+        float o0     = acc0 * inv_l;
+        float o1     = acc1 * inv_l;
+        if (kv_mode != 0u) {
+            wht128_rht_inv(o0, o1, lane);
+        }
+
         uint  g_base = qkvg_off + b * eff_stride + 4608u + h * 128u + e0;
         uint  o_base = out_off  + b * 4096u + h * 128u + e0;
 
         float g0 = 1.0 / (1.0 + exp(-clamp(a[g_base],      -88.0, 88.0)));
         float g1 = 1.0 / (1.0 + exp(-clamp(a[g_base + 1u], -88.0, 88.0)));
 
-        a[o_base]      = (acc0 * inv_l) * g0;
-        a[o_base + 1u] = (acc1 * inv_l) * g1;
+        a[o_base]      = o0 * g0;
+        a[o_base + 1u] = o1 * g1;
     }
 }
 

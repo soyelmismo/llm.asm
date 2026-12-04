@@ -29,6 +29,12 @@ SERVE_OPS_HT_SHIFT      equ 52          ; uint32 (for v2)
 SERVE_OPS_FN_STEP_BATCH equ 56          ; int64 (*)(u32 *toks, u32 *seqs, u32 *poss, u32 B, u32 need_logits, u32 *out_toks)
 SERVE_OPS_FN_RESET_SLOT equ 64          ; void (*)(u32 seq_id), NULL if no-op
 SERVE_OPS_FN_ENCODE     equ 72          ; uint64 (*)(const char *txt, uint64 len, u32 *out, uint64 max), NULL uses v1/v2
+SERVE_OPS_FN_PREFILL_CHUNK  equ 80      ; int64 (*)(u32 seq_id, const u32 *toks, u32 start_pos, u32 count, u32 need_last_logits, u32 *out_tok)
+SERVE_OPS_PREFILL_MAX_CHUNK equ 88      ; uint32 (0=disabled, 64 for mc5) + 4B pad
+SERVE_OPS_FN_KV_PAGE_BYTES  equ 96      ; uint64 (*)(u32 n_toks)
+SERVE_OPS_FN_EXPORT_KV      equ 104     ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, void *dst_ram)
+SERVE_OPS_FN_IMPORT_KV      equ 112     ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, const void *src_ram)
+SERVE_OPS_FN_COPY_KV_SLOT   equ 120     ; int64 (*)(u32 dst_seq, u32 src_seq, u32 n_toks)
 SERVE_OPS_SIZE          equ 128
 
 ; --- ServeParsedReq (256 bytes) ---

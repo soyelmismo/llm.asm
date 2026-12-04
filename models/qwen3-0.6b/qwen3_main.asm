@@ -169,6 +169,7 @@ qwen3_model_ops:
     dq qwen3_cli_get_max_seq                                ; 256: EMO_FN_GET_MAX_SEQ
     dq 0                                                    ; 264: EMO_PAD1
 
+    times (EMO_STRUCT_SIZE - ($ - qwen3_model_ops)) db 0
 %if ($ - qwen3_model_ops) != EMO_STRUCT_SIZE
 %error "qwen3_model_ops size mismatch (expected 272 bytes)"
 %endif

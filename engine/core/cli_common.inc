@@ -27,7 +27,7 @@ EMO_TOK_DEFAULT         equ 0       ; backward-compat default: SERVE_TOK_V2 (ht_
 EMO_TOK_V1              equ 1       ; SERVE_TOK_V1 (tok_encode_bpe, default ht_shift=45)
 EMO_TOK_V2              equ 2       ; SERVE_TOK_V2 (tok_encode_bpe_v2, default ht_shift=44)
 
-; --- EngModelOps (272 bytes, 16B aligned; offsets 0..175 frozen for MC5/IK2) ---
+; --- EngModelOps (320 bytes, 16B aligned; offsets 0..175 frozen for MC5/IK2) ---
 %define EMO_NAME_TAG            0   ; const char* (e.g. "[minicpm5-vk]")
 %define EMO_DEFAULT_MODEL       8   ; const char*
 %define EMO_EXT_LABEL           16  ; const char* (e.g. ".mc5bin")
@@ -72,10 +72,16 @@ ENG_OPS_SEQ_IS_TOTAL    equ 168 ; uint32 (0=opt_max_seq per-slot, 1=total/conc)
 %define EMO_FN_SERVE_STDIO      240 ; int64  (*)(uint64 ctx_len) [nullable]
 %define EMO_FN_GET_VOCAB        248 ; uint64 (*)(void) [nullable]
 %define EMO_FN_GET_MAX_SEQ      256 ; uint64 (*)(void) [nullable]
-%define EMO_PAD1                264 ; uint64 (padding to 16B align -> 272)
+%define EMO_FN_PREFILL_CHUNK    264 ; int64 (*)(u32 seq_id, const u32 *toks, u32 start_pos, u32 count, u32 need_last_logits, u32 *out_tok) [nullable]
+%define EMO_PREFILL_MAX_CHUNK   272 ; uint32 (0=disabled, 64 for mc5) + 4B pad
+%define EMO_FN_KV_PAGE_BYTES    280 ; uint64 (*)(u32 n_toks) [nullable]
+%define EMO_FN_EXPORT_KV        288 ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, void *dst_ram) [nullable]
+%define EMO_FN_IMPORT_KV        296 ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, const void *src_ram) [nullable]
+%define EMO_FN_COPY_KV_SLOT     304 ; int64 (*)(u32 dst_seq, u32 src_seq, u32 n_toks) [nullable]
+%define EMO_PAD2                312 ; uint64 (padding to 16B align -> 320)
 
-%define EMO_STRUCT_SIZE         272
-ENG_OPS_SIZE            equ 272     ; 16B aligned
+%define EMO_STRUCT_SIZE         320
+ENG_OPS_SIZE            equ 320     ; 16B aligned
 
 %define ENG_CLI_MAX_SEQ_CAP     65536
 %define ENG_CLI_MAX_GEN_LOG     8192

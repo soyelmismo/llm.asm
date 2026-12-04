@@ -1406,6 +1406,84 @@ eng_cli_run:
     mov     [t_prefill_start], rax
 
     xor     r13d, r13d                  ; pos = 0 .. P - 1
+    ; Fast-path 0: EMO_FN_PREFILL_CHUNK (conc==1 or prompt_len >= 16)
+    cmp     qword [rbp + EMO_FN_PREFILL_CHUNK], 0
+    je      .bp_chk_chunk8
+    cmp     r14, 1
+    je      .bp_use_pfc
+    cmp     r15, 16
+    jb      .bp_chk_chunk8
+.bp_use_pfc:
+    push    rbx                         ; save G; keep 16B stack alignment (+8 below)
+    sub     rsp, 8
+    mov     r12d, [rbp + EMO_PREFILL_MAX_CHUNK]
+    test    r12d, r12d
+    jnz     .bp_pfc_mc_ok
+    mov     r12d, 64
+.bp_pfc_mc_ok:
+    cmp     r12, ENG_CLI_MAX_SEQ_CAP
+    jbe     .bp_pfc_mc_clamped
+    mov     r12, ENG_CLI_MAX_SEQ_CAP
+.bp_pfc_mc_clamped:
+    xor     ebx, ebx                    ; s = 0 .. B - 1
+.bp_pfc_stream_lp:
+    cmp     rbx, r14
+    jae     .bp_pfc_all_done
+    xor     r13d, r13d                  ; pos = 0 .. P - 1
+.bp_pfc_chunk_lp:
+    cmp     r13, r15
+    jae     .bp_pfc_stream_next
+    mov     rcx, r15
+    sub     rcx, r13                    ; rem = P - pos
+    cmp     rcx, r12
+    jbe     .bp_pfc_cnt_ok
+    mov     rcx, r12                    ; chunk = min(rem, max_chunk)
+.bp_pfc_cnt_ok:
+    xor     edx, edx
+.bp_pfc_fill:
+    cmp     rdx, rcx
+    jae     .bp_pfc_fill_done
+    mov     rax, rbx
+    imul    rax, 13
+    add     rax, r13
+    add     rax, rdx
+    imul    rax, 17
+    add     rax, 100
+    and     eax, 0x3FFF
+    mov     [g_prompt_toks + rdx * 4], eax
+    inc     rdx
+    jmp     .bp_pfc_fill
+.bp_pfc_fill_done:
+    xor     r8d, r8d
+    lea     rax, [r13 + rcx]
+    cmp     rax, r15
+    jne     .bp_pfc_call
+    mov     r8d, 1
+.bp_pfc_call:
+    mov     [rsp + 0], rcx              ; save chunk count across call
+    mov     edi, ebx                    ; seq_id = s
+    lea     rsi, [g_prompt_toks]        ; const u32 *toks
+    mov     edx, r13d                   ; start_pos = pos
+    lea     r9, [batch_out + rbx * 4]   ; u32 *out_tok = &batch_out[s]
+    call    qword [rbp + EMO_FN_PREFILL_CHUNK]
+    test    rax, rax
+    jnz     .bp_pfc_err
+    add     r13, [rsp + 0]
+    jmp     .bp_pfc_chunk_lp
+.bp_pfc_stream_next:
+    inc     rbx
+    jmp     .bp_pfc_stream_lp
+.bp_pfc_err:
+    add     rsp, 8
+    pop     rbx
+    jmp     .err_step
+.bp_pfc_all_done:
+    add     rsp, 8
+    pop     rbx
+    mov     r13, r15                    ; pos = P for decode phase
+    jmp     .bench_prefill_done
+
+.bp_chk_chunk8:
     ; Fast-path: conc==1 + EMOF_PREFILL_CHUNK8 + ENG_OPS_FN_STEP_BATCH
     cmp     r14, 1
     jne     .bench_prefill_lp
@@ -1933,6 +2011,18 @@ eng_cli_run:
     mov     rax, [rbp + ENG_OPS_FN_RESET_SLOT]
     mov     [r14 + SERVE_OPS_FN_RESET_SLOT], rax
     mov     qword [r14 + SERVE_OPS_FN_ENCODE], 0
+    mov     rax, [rbp + EMO_FN_PREFILL_CHUNK]
+    mov     [r14 + SERVE_OPS_FN_PREFILL_CHUNK], rax
+    mov     eax, [rbp + EMO_PREFILL_MAX_CHUNK]
+    mov     [r14 + SERVE_OPS_PREFILL_MAX_CHUNK], eax
+    mov     rax, [rbp + EMO_FN_KV_PAGE_BYTES]
+    mov     [r14 + SERVE_OPS_FN_KV_PAGE_BYTES], rax
+    mov     rax, [rbp + EMO_FN_EXPORT_KV]
+    mov     [r14 + SERVE_OPS_FN_EXPORT_KV], rax
+    mov     rax, [rbp + EMO_FN_IMPORT_KV]
+    mov     [r14 + SERVE_OPS_FN_IMPORT_KV], rax
+    mov     rax, [rbp + EMO_FN_COPY_KV_SLOT]
+    mov     [r14 + SERVE_OPS_FN_COPY_KV_SLOT], rax
 
     mov     rdi, r14
     mov     rsi, [opt_port]
@@ -2138,7 +2228,7 @@ cli_prefill_tokens:
     ; Branch 1: EMO_FN_PREFILL_RANGE
     mov     rax, [rbp + EMO_FN_PREFILL_RANGE]
     test    rax, rax
-    jz      .chk_chunk8
+    jz      .chk_pfc
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
@@ -2150,6 +2240,58 @@ cli_prefill_tokens:
     cmp     eax, 0xFFFFFFFF
     je      .err
     mov     r15d, eax
+    jmp     .done
+
+.chk_pfc:
+    ; Branch 1b: EMO_FN_PREFILL_CHUNK (chunked prefill on seq_id=0)
+    cmp     qword [rbp + EMO_FN_PREFILL_CHUNK], 0
+    je      .chk_chunk8
+
+    mov     eax, [rbp + EMO_PREFILL_MAX_CHUNK]
+    test    eax, eax
+    jnz     .pfc_mc_ok
+    mov     eax, 64
+.pfc_mc_ok:
+    mov     [rsp + 16], rax             ; max_chunk
+    mov     rax, r14                    ; n_chunk_toks = count
+    cmp     dword [rsp + 0], 0          ; copy_last_logits?
+    je      .pfc_lim_ok
+    cmp     qword [rbp + EMO_FN_FORWARD_BATCH], 0
+    je      .pfc_lim_ok
+    dec     rax                         ; leave last token for FN_FORWARD_BATCH logits copy
+.pfc_lim_ok:
+    mov     [rsp + 8], rax              ; n_chunk_toks
+    xor     ebx, ebx                    ; i = 0
+.pfc_lp:
+    cmp     rbx, [rsp + 8]
+    jae     .pfc_after
+    mov     rcx, [rsp + 8]
+    sub     rcx, rbx                    ; rem = n_chunk_toks - i
+    cmp     rcx, [rsp + 16]
+    jbe     .pfc_cnt_ok
+    mov     rcx, [rsp + 16]
+.pfc_cnt_ok:
+    xor     r8d, r8d
+    lea     rax, [rbx + rcx]
+    cmp     rax, r14
+    jne     .pfc_call
+    mov     r8d, 1                      ; need_last_logits = 1 on final token
+.pfc_call:
+    mov     r15, rcx                    ; save chunk count in callee-saved r15
+    xor     edi, edi                    ; seq_id = 0
+    lea     rsi, [r12 + rbx * 4]        ; toks + i
+    lea     edx, [r13d + ebx]           ; start_pos + i
+    ; ecx = chunk, r8d = need_last_logits
+    lea     r9, [batch_out]             ; out_tok
+    call    qword [rbp + EMO_FN_PREFILL_CHUNK]
+    test    rax, rax
+    jnz     .err
+    add     rbx, r15
+    jmp     .pfc_lp
+.pfc_after:
+    cmp     rbx, r14
+    jb      .fb_lp                      ; finish final token via FN_FORWARD_BATCH for logits copy
+    mov     r15d, [batch_out]
     jmp     .done
 
 .chk_chunk8:

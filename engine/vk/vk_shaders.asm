@@ -1,6 +1,6 @@
 ; ============================================================================
 ; vk_shaders.asm — Centralized Shared Engine SPIR-V 1.3 Shader Blobs (.rodata)
-; Single copy of all 13 shared engine/vk/shaders/*.spv binaries for llm-asm.
+; Single copy of all 14 shared engine/vk/shaders/*.spv binaries for llm-asm.
 ; ============================================================================
 
 bits 64
@@ -26,6 +26,7 @@ ENG_SPV_BLOB vk_embed_q4
 ENG_SPV_BLOB vk_q4_gemm_b1
 ENG_SPV_BLOB vk_q4_gemm_b4
 ENG_SPV_BLOB vk_q4_gemm_b8
+ENG_SPV_BLOB vk_q4_gemm_b32
 ENG_SPV_BLOB vk_lmhead_argmax_b1
 ENG_SPV_BLOB vk_lmhead_argmax_b4
 ENG_SPV_BLOB vk_lmhead_argmax_b8

@@ -42,7 +42,10 @@
 %define MC5_BOS_ID                          0
 %define MC5_EOS_ID                          1
 %define MC5_EOS_ID2                         130073      ; <|im_end|>
-%define MC5_MAX_BATCH                       8
+%define MC5_MAX_SLOTS                       8           ; max concurrent KV slots
+%define MC5_MAX_BATCH                       8           ; alias for EMO_MAX_BATCH (concurrent slots)
+%define MC5_MAX_PREFILL_BATCH               1024        ; max chunked prefill batch (decoupled from slots)
+%define MC5_MAX_GROUP_DESCS                 1536        ; max MoE group_desc entries (160 + floor(16384/16) = 1184 <= 1536)
 
 %define MC5_HT_BITS                         19
 %define MC5_HT_SIZE                         524288      ; 1 << 19
@@ -126,7 +129,9 @@
 %define MC5_MOE_EXP_STRIDE                  1769472     ; alias for MC5_EXP_STRIDE_B
 %define MC5_MOE_EXP_STRIDE_W                442368      ; alias for MC5_EXP_STRIDE_W
 %define MC5_MAX_STRATA_SLOTS                1480
-%define MC5_STAGING_BYTES                   16777216    ; 16 MiB
+%define MC5_STAGING_BYTES                   33554432    ; 32 MiB (WC staging bank; 16 experts = 27.00 MiB)
+%define MC5_PREFILL_SCRATCH_SLOTS           32          ; 2 banks x 16 experts at top of expert_cache_buf
+%define MC5_PREFILL_WAVE_EXPS               16          ; experts per GPU-streamed prefill wave (27.00 MiB)
 
 ; --- KV Cache Geometry (kv_heads=2, hd=128 -> kv_dim=256 per K and per V) ---
 ; Q4_0: block=32, 18 B/block -> 4 blocks/head = 72 B/head (18 u32) -> K+V = 288 B/tok/layer (72 u32)
@@ -146,44 +151,59 @@
 %define MC5_KV_Q2_TOK_B                     144         ; K + V per token per layer
 %define MC5_KV_Q2_TOK_W                     36          ; 144 / 4
 
-; --- Arena Layout (float32 indices into arena_buf, binding 1; 16-float = 64 B aligned, B <= 8) ---
-%define MC5_ARENA_TOK_IDS                   0           ; 8 u32 (padded to 16)
-%define MC5_ARENA_POS_IDS                   16          ; 8 u32 (padded to 16)
-%define MC5_ARENA_SEQ_IDS                   32          ; 8 u32 (padded to 16)
-%define MC5_ARENA_X                         48          ; 8 * 2048 = 16384
-%define MC5_ARENA_XN                        16432       ; 8 * 2048 = 16384
-%define MC5_ARENA_QKVG                      32816       ; 8 * 8704 = 69632 (Q[4096]+K[256]+V[256]+G[4096])
-%define MC5_ARENA_ATT_OUT                   102448      ; 8 * 4096 = 32768
-%define MC5_ARENA_O_OUT                     135216      ; 8 * 2048 = 16384
-%define MC5_ARENA_DENSE_GU                  151600      ; 8 * 16384 = 131072 (blk.0 fused gate+up)
-%define MC5_ARENA_DENSE_H                   282672      ; 8 * 8192  = 65536  (blk.0 SwiGLU hidden)
-%define MC5_ARENA_SH_GU                     348208      ; 8 * 1024  = 8192   (blk.1..27 shared gate+up)
-%define MC5_ARENA_SH_H                      356400      ; 8 * 512   = 4096   (blk.1..27 shared hidden)
-%define MC5_ARENA_SH_OUT                    360496      ; 8 * 2048  = 16384  (blk.1..27 shared out)
-%define MC5_ARENA_MOE_ROUTER                376880      ; 8 * 160   = 1280
-%define MC5_ARENA_MOE_IDS                   378160      ; 8 * 16    = 128
-%define MC5_ARENA_MOE_W                     378288      ; 8 * 16    = 128
-%define MC5_ARENA_MOE_HIDDEN                378416      ; 8 * 16 * 512 = 65536
-%define MC5_ARENA_MOE_OUT                   443952      ; 8 * 2048  = 16384
-%define MC5_ARENA_MOE_CPU_ACC               460336      ; 8 * 2048  = 16384
-%define MC5_ARENA_LOGITS                    476720      ; 8 * 130560 = 1044480 (reused as Split-K / hit_list)
-%define MC5_ARENA_SPLITK_SCRATCH            MC5_ARENA_LOGITS
-%define MC5_ARENA_HIT_LIST                  MC5_ARENA_LOGITS
-%define MC5_ARENA_ARGMAX_PAIRS              1521200     ; 8 * 16384 = 131072
-%define MC5_ARENA_TOTAL_FLOATS              1652272     ; 6,609,088 B (6.30 MiB)
-%define MC5_ARENA_TOTAL_BYTES               6609088
+; --- Arena Layout (float32 indices into arena_buf, binding 1; 16-float = 64 B aligned, B <= 1024) ---
+; Phase-aliased layout with 0 live overlaps across Attention, Dense (blk.0), MoE (blk.1..27), & Final Output:
+;   Persistent (0..4197375):         TOK_IDS(1024), POS_IDS(1024), SEQ_IDS(1024), X(2097152), XN(2097152)
+;   Phase A Attention (4197376..):   QKVG(8912896) + ATT_OUT(4194304) + SPLITK_SCRATCH(1044480) -> end 18,349,056
+;   Phase B Dense     (4197376..):   DENSE_GU(16777216) + DENSE_H(8388608)                      -> end 29,363,200
+;   Phase C MoE       (4197376..):   HIT_LIST(65536) + GROUP_DESC(6144) + TOK_HITS(17408)
+;                                  + SH_GU(1048576) + SH_H(524288) + MOE_HIDDEN(8388608)
+;                                  + MOE_DOWN_TMP(33554432)                                     -> end 47,802,368
+;   Phase D Final Out (4197376..):   LOGITS(1044480) + ARGMAX_PAIRS(131072)                     -> end 5,372,928
+%define MC5_ARENA_TOK_IDS                   0           ; 1024 u32
+%define MC5_ARENA_POS_IDS                   1024        ; 1024 u32
+%define MC5_ARENA_SEQ_IDS                   2048        ; 1024 u32
+%define MC5_ARENA_X                         3072        ; 1024 * 2048 = 2097152
+%define MC5_ARENA_XN                        2100224     ; 1024 * 2048 = 2097152
 
-; --- Readback Buffer Layout (512 KiB HOST_VISIBLE | HOST_COHERENT, binding 2) ---
-%define MC5_RB_TOTAL_BYTES                  524288      ; 512 KiB
-%define MC5_RB_ARGMAX_W                     0           ; +0x00000: [8] u32 argmax tokens
-%define MC5_RB_ROUTER_IDS_W                 64          ; +0x00100: [128] u32 router top-16 IDs (B<=8)
-%define MC5_RB_ROUTER_W_W                   192         ; +0x00300: [128] f32 router top-16 weights (B<=8)
-%define MC5_RB_HIT_LIST_B                   0x00800     ; 128 * 16 B = 2048 B hit_list entries
-%define MC5_RB_META_IDS_B                   0x01000     ; 48 * 4 B = 192 B (tok_ids, pos_ids, seq_ids)
-%define MC5_RB_X_IO_B                       0x02000     ; 8 * 2048 * 4 = 65536 B
-%define MC5_RB_MOE_X_CPU_B                  0x12000     ; 8 * 2048 * 4 = 65536 B
-%define MC5_RB_CPU_MISS_Y_B                 0x22000     ; 8 * 2048 * 4 = 65536 B
-%define MC5_RB_CUR_CPU_B                    0x32000     ; 8 * 2048 * 4 = 65536 B
+; Phase A: Attention
+%define MC5_ARENA_QKVG                      4197376     ; 1024 * 8704 = 8912896 (Q[4096]+K[256]+V[256]+G[4096])
+%define MC5_ARENA_ATT_OUT                   13110272    ; 1024 * 4096 = 4194304
+%define MC5_ARENA_SPLITK_SCRATCH            17304576    ; 1044480 f (only used when B < 16 & n_splits > 1)
+
+; Phase B: Dense FFN (blk.0)
+%define MC5_ARENA_DENSE_GU                  4197376     ; 1024 * 16384 = 16777216
+%define MC5_ARENA_DENSE_H                   20974592    ; 1024 * 8192  = 8388608
+
+; Phase C: MoE FFN (blk.1..27) — HIT_LIST + GROUP_DESC + TOK_HITS match RB relative layout 1:1
+%define MC5_ARENA_HIT_LIST                  4197376     ; 16384 * 4    = 65536   (+0x00000 B)
+%define MC5_ARENA_GROUP_DESC                4262912     ; 1536  * 4    = 6144    (+0x40000 B)
+%define MC5_ARENA_TOK_HITS                  4269056     ; 1024  * 17   = 17408   (+0x46000 B)
+%define MC5_ARENA_SH_GU                     4286464     ; 1024  * 1024 = 1048576
+%define MC5_ARENA_SH_H                      5335040     ; 1024  * 512  = 524288
+%define MC5_ARENA_MOE_HIDDEN                5859328     ; 16384 * 512  = 8388608
+%define MC5_ARENA_MOE_DOWN_TMP              14247936    ; 16384 * 2048 = 33554432
+
+; Phase D: Final Output (after all 28 layers)
+%define MC5_ARENA_LOGITS                    4197376     ; 8 * 130560 = 1044480
+%define MC5_ARENA_ARGMAX_PAIRS              5241856     ; 8 * 16384  = 131072
+
+%define MC5_ARENA_TOTAL_FLOATS              47802368    ; 191,209,472 B (182.35 MiB)
+%define MC5_ARENA_TOTAL_BYTES               191209472
+
+; --- Readback Buffer Layout (32.00 MiB HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, binding 2) ---
+%define MC5_RB_TOTAL_BYTES                  33554432    ; 32.00 MiB
+%define MC5_RB_ARGMAX_W                     0           ; +0x00000: [1024] u32 argmax tokens (4 KiB -> 0x01000)
+%define MC5_RB_ROUTER_IDS_W                 1024        ; +0x01000: [1024 * 16 * 2] u32 interleaved (id, w) (128 KiB -> 0x21000)
+%define MC5_RB_HIT_LIST_B                   0x21000     ; 16384 * 16 B = 262144 B (256 KiB -> 0x61000)
+%define MC5_RB_GROUP_DESC_B                 0x61000     ; 1536 * 16 B  = 24576 B  (24 KiB -> 0x67000)
+%define MC5_RB_TOK_HITS_B                   0x67000     ; 1024 * 17 * 4 = 69632 B (-> 0x78000; total 348 KiB contiguous)
+%define MC5_RB_META_IDS_B                   0x79000     ; 3 * 1024 * 4 = 12288 B  (tok_ids[1024], pos_ids[1024], seq_ids[1024] -> 0x7C000)
+%define MC5_RB_WAVE_HITS_B                  0x7C000     ; 16384 * 16 B = 262144 B (miss sorted hits across waves -> 0xBC000)
+%define MC5_RB_WAVE_GDESC_B                 0xBC000     ; 1536 * 16 B  = 24576 B  (miss group descs across waves -> 0xC2000)
+%define MC5_RB_X_IO_B                       0x100000    ; 1024 * 2048 * 4 = 8388608 B (8 MiB -> 0x900000)
+%define MC5_RB_MOE_X_CPU_B                  0x900000    ; 1024 * 2048 * 4 = 8388608 B (8 MiB -> 0x1100000)
+%define MC5_RB_CPU_MISS_Y_B                 0x1100000   ; 1024 * 2048 * 4 = 8388608 B (8 MiB -> 0x1900000 = 25 MiB < 32 MiB)
 
 ; --- Mc5MissJob Struct (32 bytes, 8B aligned — CPU/GPU MoE overlap) ---
 %define MC5_MJOB_BATCH_IDX                  0           ; uint32 (0..B-1)
@@ -264,13 +284,13 @@ MC5S_KV_BUF                                 equ 864     ; VkBuffer (binding 3)
 MC5S_KV_MEM                                 equ 872     ; VkDeviceMemory
 MC5S_EXP_CACHE_BUF                          equ 880     ; VkBuffer (binding 4)
 MC5S_EXP_CACHE_MEM                          equ 888     ; VkDeviceMemory
-MC5S_STAGING_BUF                            equ 896     ; VkBuffer (16 MiB persistent host staging)
+MC5S_STAGING_BUF                            equ 896     ; VkBuffer (32 MiB WC staging bank 0)
 MC5S_STAGING_MEM                            equ 904     ; VkDeviceMemory
 MC5S_STAGING_PTR                            equ 912     ; void*
-MC5S_CMD_PREFILL                            equ 920     ; VkCommandBuffer (prefill)
-MC5S_CMD_DEC_B1                             equ 928     ; VkCommandBuffer (decode B=1)
-MC5S_CMD_DEC_B4                             equ 936     ; VkCommandBuffer (decode B=2..4)
-MC5S_CMD_DEC_B8                             equ 944     ; VkCommandBuffer (decode B=5..8)
+MC5S_CMD_PREFILL                            equ 920     ; VkCommandBuffer (main)
+MC5S_CMD_DEC_B1                             equ 928     ; VkCommandBuffer (moe)
+MC5S_CMD_DEC_B4                             equ 936     ; VkCommandBuffer (post/unused)
+MC5S_CMD_DEC_B8                             equ 944     ; VkCommandBuffer (aux: kv reset/fill/export/import/copy)
 MC5S_REC_BATCH_PRE                          equ 952     ; uint32 (0 = unrecorded)
 MC5S_REC_BATCH_DEC_B1                       equ 956     ; uint32 (0 = unrecorded)
 MC5S_REC_BATCH_DEC_B4                       equ 960     ; uint32 (0 = unrecorded)
@@ -287,6 +307,9 @@ MC5S_BOS_ID                                 equ 1192    ; uint32
 MC5S_EOS_ID                                 equ 1196    ; uint32
 MC5S_EOS_ID2                                equ 1200    ; uint32
 MC5S_HDR_FLAGS_CACHE                        equ 1204    ; uint32
-MC5S_STRUCT_SIZE                            equ 1216    ; 16B aligned (1208 -> 1216)
+MC5S_STAGING_BUF2                           equ 1208    ; VkBuffer (32 MiB WC staging bank 1 for GPU-streamed prefill)
+MC5S_STAGING_MEM2                           equ 1216    ; VkDeviceMemory
+MC5S_STAGING_PTR2                           equ 1224    ; void*
+MC5S_STRUCT_SIZE                            equ 1232    ; 16B aligned
 
 %endif ; MC5_CONSTANTS_INC

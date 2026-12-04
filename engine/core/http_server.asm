@@ -100,7 +100,27 @@ SLOT_GEN_COUNT          equ 40          ; uint64
 SLOT_CACHED_TOKENS      equ 48          ; uint64
 SLOT_NEXT_TOK           equ 56          ; uint32
 SLOT_FINISH_REASON      equ 60          ; uint32 (FIN_*)
+SLOT_SAVED_TOKS         equ 64          ; uint64 (tokens already exported to RAM pool, mult of 64)
 SLOT_SIZE               equ 128
+
+; KVHawk 64-Token Paged RAM Prefix-Cache Pool constants
+KV_PAGE_TOKS            equ 64
+KV_POOL_DEFAULT_BYTES   equ 1073741824  ; 1 GiB
+KV_HT_BUCKETS           equ 8192        ; power of 2
+KV_HT_MASK              equ 8191
+KV_HT_EMPTY             equ -1
+KV_MAX_PAGES_CAP        equ 4096        ; <= 50% load factor in 8192-bucket HT
+KV_MAX_WALK_BLOCKS      equ 1024        ; up to 65536 tokens prefix walk
+
+; KVPageMeta struct (320 bytes, 64B aligned)
+KVP_HASH                equ 0           ; uint64 (chained FNV-1a 64-bit hash)
+KVP_PARENT_HASH         equ 8           ; uint64 (prev block hash, or FNV_OFFSET_BASIS)
+KVP_LAST_TICK           equ 16          ; uint64 (LRU timestamp)
+KVP_DATA_PTR            equ 24          ; void*  (RAM KV data pointer)
+KVP_VALID               equ 32          ; uint32 (0/1)
+KVP_BLOCK_IDX           equ 36          ; uint32 (pos / 64)
+KVP_TOKS                equ 64          ; uint32[64] (256 bytes: 64..319)
+KVP_META_SIZE           equ 320
 
 ; struct pollfd (8 bytes): { int32 fd (+0), int16 events (+4), int16 revents (+6) }
 PFD_FD                  equ 0
@@ -236,7 +256,11 @@ eng_http_serve:
 
     mov     qword [rel g_srv_tick], 1
     mov     qword [rel g_srv_next_req_id], 0
+    mov     dword [rel g_srv_pf_rr_cursor], 0
+    mov     dword [rel g_srv_phase], 0
+    mov     dword [rel g_kv_pool_enabled], 0
     call    srv_init_special_tokens
+    call    srv_kv_pool_init
 
     ; Print banner to stderr:
     ; [http] listening on 0.0.0.0:<port> model=<name> slots=<max_slots> max_seq=<max_seq>\n
@@ -1404,7 +1428,18 @@ srv_schedule_queued:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 40                     ; 6 pushes (48) + 40 + ret(8) = 96 -> 16B aligned
+    sub     rsp, 88                     ; 6 pushes (48) + 88 + ret(8) = 144 -> 16B aligned
+    ; Stack layout:
+    ;   [rsp +  0]: best_idle_slot (int32)
+    ;   [rsp +  4]: lru_slot       (int32)
+    ;   [rsp +  8]: best_idle_lcp  (uint64)
+    ;   [rsp + 16]: lru_tick       (uint64)
+    ;   [rsp + 24]: best_busy_slot (int32)
+    ;   [rsp + 28]: chosen_slot    (int32)
+    ;   [rsp + 32]: best_busy_lcp  (uint64)
+    ;   [rsp + 40]: ram_blocks     (uint64)
+    ;   [rsp + 48]: ram_lcp        (uint64)
+    ;   [rsp + 56]: tmp_blk        (uint64)
 
     xor     r12d, r12d                  ; conn_idx = 0..31
 .conn_lp:
@@ -1416,11 +1451,15 @@ srv_schedule_queued:
     cmp     dword [rbx + CONN_STATE], CONN_QUEUED
     jne     .conn_next
 
-    ; Search idle slots for best LCP and LRU fallback
-    mov     dword [rsp + 0], -1         ; best_lcp_slot
-    mov     qword [rsp + 8], 0          ; best_lcp = 0
-    mov     dword [rsp + 16], -1        ; lru_slot
-    mov     qword [rsp + 24], -1        ; lru_tick = UINT64_MAX
+    ; Init Tier 1 (idle VRAM), Tier 1b (busy VRAM CoW), Tier 2 (RAM Pool) candidates
+    mov     dword [rsp + 0], -1         ; best_idle_slot
+    mov     dword [rsp + 4], -1         ; lru_slot
+    mov     qword [rsp + 8], 0          ; best_idle_lcp
+    mov     qword [rsp + 16], -1        ; lru_tick = UINT64_MAX
+    mov     dword [rsp + 24], -1        ; best_busy_slot
+    mov     qword [rsp + 32], 0         ; best_busy_lcp
+    mov     qword [rsp + 40], 0         ; ram_blocks
+    mov     qword [rsp + 48], 0         ; ram_lcp
 
     mov     r14, [rbx + CONN_PROMPT_TOKS]
     mov     r15, [rbx + CONN_PROMPT_TOK_LEN]
@@ -1433,38 +1472,66 @@ srv_schedule_queued:
     mov     rbp, rcx
     shl     rbp, 7
     add     rbp, [rel g_srv_slots]
+
     cmp     dword [rbp + SLOT_BUSY], 0
-    jne     .slot_scan_next
+    jne     .scan_busy_slot
 
-    ; Update LRU candidate
+    ; Idle slot: update LRU candidate
     mov     rax, [rbp + SLOT_LAST_TICK]
-    cmp     rax, [rsp + 24]
-    jae     .chk_lcp
-    mov     [rsp + 24], rax
-    mov     [rsp + 16], ecx
+    cmp     rax, [rsp + 16]
+    jae     .chk_idle_lcp
+    mov     [rsp + 16], rax
+    mov     [rsp + 4], ecx
 
-.chk_lcp:
+.chk_idle_lcp:
     ; Compute LCP of slot.kv_toks[0..kv_len-1] and conn.prompt_toks[0..max_lcp-1]
     mov     rdx, [rbp + SLOT_KV_LEN]
     cmp     rdx, r15
-    jbe     .lcp_lim_ok
+    jbe     .idle_lcp_lim
     mov     rdx, r15
-.lcp_lim_ok:
+.idle_lcp_lim:
     mov     rsi, [rbp + SLOT_KV_TOKS]
-    xor     r8d, r8d                    ; lcp = 0
-.lcp_lp:
+    xor     r8d, r8d
+.idle_lcp_lp:
     cmp     r8, rdx
-    jae     .lcp_done
+    jae     .idle_lcp_done
     mov     eax, [rsi + r8 * 4]
     cmp     eax, [r14 + r8 * 4]
-    jne     .lcp_done
+    jne     .idle_lcp_done
     inc     r8
-    jmp     .lcp_lp
-.lcp_done:
+    jmp     .idle_lcp_lp
+.idle_lcp_done:
     cmp     r8, [rsp + 8]
     jbe     .slot_scan_next
     mov     [rsp + 8], r8
     mov     [rsp + 0], ecx
+    jmp     .slot_scan_next
+
+.scan_busy_slot:
+    ; Tier 1b: scan active (BUSY==1) slots if FN_COPY_KV_SLOT != 0
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_COPY_KV_SLOT], 0
+    je      .slot_scan_next
+    mov     rdx, [rbp + SLOT_KV_LEN]
+    cmp     rdx, r15
+    jbe     .busy_lcp_lim
+    mov     rdx, r15
+.busy_lcp_lim:
+    mov     rsi, [rbp + SLOT_KV_TOKS]
+    xor     r8d, r8d
+.busy_lcp_lp:
+    cmp     r8, rdx
+    jae     .busy_lcp_done
+    mov     eax, [rsi + r8 * 4]
+    cmp     eax, [r14 + r8 * 4]
+    jne     .busy_lcp_done
+    inc     r8
+    jmp     .busy_lcp_lp
+.busy_lcp_done:
+    cmp     r8, [rsp + 32]
+    jbe     .slot_scan_next
+    mov     [rsp + 32], r8
+    mov     [rsp + 24], ecx
 
 .slot_scan_next:
     inc     rcx
@@ -1472,17 +1539,164 @@ srv_schedule_queued:
 
 .slot_scan_done:
     ; No idle slot available -> stop scheduling
-    cmp     dword [rsp + 16], -1
+    cmp     dword [rsp + 4], -1
     je      .done
 
-    mov     eax, [rsp + 0]              ; best_lcp_slot
-    mov     r13, [rsp + 8]              ; best_lcp
-    test    r13, r13
-    jnz     .use_lcp_slot
+    ; Tier 2: RAM Page Pool prefix walk (O(1) per 64-tok block)
+    cmp     dword [rel g_kv_pool_enabled], 0
+    je      .pick_winner
+    cmp     r15, KV_PAGE_TOKS
+    jb      .pick_winner
+    mov     rdi, r14
+    mov     rsi, r15
+    lea     rdx, [rel g_srv_ram_pages]
+    call    srv_kv_pool_walk_prefix
+    mov     [rsp + 40], rax             ; ram_blocks
+    shl     rax, 6                      ; * 64
+    mov     [rsp + 48], rax             ; ram_lcp
 
-    ; LRU slot with full reset
-    mov     eax, [rsp + 16]             ; lru_slot
-    mov     [rsp + 32], eax             ; save chosen slot_id
+.pick_winner:
+    ; Tier 1 wins if best_idle_lcp > 0 && best_idle_lcp >= best_busy_lcp && best_idle_lcp >= ram_lcp
+    mov     r13, [rsp + 8]              ; best_idle_lcp
+    test    r13, r13
+    jz      .use_lru_target
+    cmp     r13, [rsp + 32]
+    jb      .use_lru_target
+    cmp     r13, [rsp + 48]
+    jb      .use_lru_target
+
+    ; Tier 1: reuse idle VRAM slot directly (0 ms)
+    mov     eax, [rsp + 0]              ; best_idle_slot
+    mov     rbp, rax
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]
+    ; Clamp SLOT_SAVED_TOKS <= (best_idle_lcp & ~63)
+    mov     rdx, r13
+    and     rdx, -64
+    cmp     [rbp + SLOT_SAVED_TOKS], rdx
+    jbe     .bind_slot
+    mov     [rbp + SLOT_SAVED_TOKS], rdx
+    jmp     .bind_slot
+
+.use_lru_target:
+    ; Overwriting lru_slot -> first export its unsaved 64-tok pages to RAM pool
+    mov     eax, [rsp + 4]              ; lru_slot
+    mov     [rsp + 28], eax             ; chosen_slot = lru_slot
+    cmp     dword [rel g_kv_pool_enabled], 0
+    je      .cmp_t1b_t2
+    mov     edi, eax
+    call    srv_kv_pool_export_slot
+
+.cmp_t1b_t2:
+    ; Compare Tier 1b (best_busy_lcp) vs Tier 2 (ram_lcp)
+    mov     r13, [rsp + 32]             ; best_busy_lcp
+    test    r13, r13
+    jz      .try_tier2
+    cmp     r13, [rsp + 48]
+    jb      .try_tier2
+
+    ; Tier 1b: VRAM -> VRAM CoW copy from best_busy_slot into lru_slot
+    mov     rax, [rel g_srv_ops]
+    mov     edi, [rsp + 28]             ; dst_seq = lru_slot
+    mov     esi, [rsp + 24]             ; src_seq = best_busy_slot
+    mov     edx, r13d                   ; n_toks = best_busy_lcp
+    call    qword [rax + SERVE_OPS_FN_COPY_KV_SLOT]
+    test    rax, rax
+    js      .try_tier2                  ; fallback to Tier 2 or cold reset on error
+
+    ; Copy kv_toks[0..r13-1] from best_busy_slot to lru_slot
+    mov     eax, [rsp + 24]
+    shl     rax, 7
+    add     rax, [rel g_srv_slots]
+    mov     rsi, [rax + SLOT_KV_TOKS]
+    mov     eax, [rsp + 28]
+    shl     rax, 7
+    add     rax, [rel g_srv_slots]
+    mov     rdi, [rax + SLOT_KV_TOKS]
+    mov     qword [rax + SLOT_SAVED_TOKS], 0
+    xor     ecx, ecx
+.cow_tok_cp:
+    cmp     rcx, r13
+    jae     .cow_done
+    mov     edx, [rsi + rcx * 4]
+    mov     [rdi + rcx * 4], edx
+    inc     rcx
+    jmp     .cow_tok_cp
+.cow_done:
+    mov     eax, [rsp + 28]
+    jmp     .bind_slot
+
+.try_tier2:
+    cmp     qword [rsp + 48], 0
+    je      .cold_reset
+
+    ; Re-walk RAM pool after lru_slot export to ensure page indices are 100% fresh
+    mov     rdi, r14
+    mov     rsi, r15
+    lea     rdx, [rel g_srv_ram_pages]
+    call    srv_kv_pool_walk_prefix
+    mov     [rsp + 40], rax             ; ram_blocks
+    test    rax, rax
+    jz      .cold_reset
+
+    ; Reset lru_slot before importing RAM blocks
+    mov     rdx, [rel g_srv_ops]
+    mov     rcx, [rdx + SERVE_OPS_FN_RESET_SLOT]
+    test    rcx, rcx
+    jz      .t2_import_start
+    mov     edi, [rsp + 28]
+    call    rcx
+
+.t2_import_start:
+    mov     qword [rsp + 56], 0         ; blk = 0
+.t2_import_lp:
+    mov     rcx, [rsp + 56]
+    cmp     rcx, [rsp + 40]
+    jae     .t2_import_done
+    lea     rax, [rel g_srv_ram_pages]
+    mov     eax, [rax + rcx * 4]        ; page_idx
+    imul    rax, KVP_META_SIZE
+    add     rax, [rel g_kv_meta]
+    mov     rdx, [rax + KVP_DATA_PTR]   ; src_ram
+    mov     rdi, [rel g_srv_ops]
+    mov     r8, [rdi + SERVE_OPS_FN_IMPORT_KV]
+    mov     edi, [rsp + 28]             ; seq_id = lru_slot
+    mov     esi, ecx
+    shl     esi, 6                      ; pos_start = blk * 64
+    mov     rcx, rdx                    ; src_ram
+    mov     edx, KV_PAGE_TOKS           ; n_toks = 64
+    call    r8
+    test    rax, rax
+    js      .t2_import_done
+    inc     qword [rsp + 56]
+    jmp     .t2_import_lp
+
+.t2_import_done:
+    mov     r13, [rsp + 56]
+    shl     r13, 6                      ; actual_lcp = imported_blocks * 64
+    mov     eax, [rsp + 28]
+    mov     rbp, rax
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]
+    mov     [rbp + SLOT_SAVED_TOKS], r13
+    test    r13, r13
+    jz      .bind_slot
+    ; Copy prompt_toks[0..r13-1] into slot.kv_toks
+    mov     rdi, [rbp + SLOT_KV_TOKS]
+    xor     ecx, ecx
+.t2_tok_cp:
+    cmp     rcx, r13
+    jae     .t2_tok_done
+    mov     edx, [r14 + rcx * 4]
+    mov     [rdi + rcx * 4], edx
+    inc     rcx
+    jmp     .t2_tok_cp
+.t2_tok_done:
+    mov     eax, [rsp + 28]
+    jmp     .bind_slot
+
+.cold_reset:
+    mov     eax, [rsp + 28]             ; lru_slot
     mov     rdx, [rel g_srv_ops]
     mov     rcx, [rdx + SERVE_OPS_FN_RESET_SLOT]
     test    rcx, rcx
@@ -1490,13 +1704,12 @@ srv_schedule_queued:
     mov     edi, eax
     call    rcx
 .after_reset:
-    mov     eax, [rsp + 32]
+    mov     eax, [rsp + 28]
+    mov     rbp, rax
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]
+    mov     qword [rbp + SLOT_SAVED_TOKS], 0
     xor     r13d, r13d                  ; lcp = 0
-    jmp     .bind_slot
-
-.use_lcp_slot:
-    ; Reuse prefix directly (no fn_reset_slot)
-    nop
 
 .bind_slot:
     ; eax = slot_id, r13 = lcp (0 or >0)
@@ -1539,7 +1752,7 @@ srv_schedule_queued:
     mov     rdi, rbx
     lea     rsi, [rel s_delta_role]
     mov     edx, s_delta_role_end - s_delta_role
-    xor     ecx, ecx                    ; raw_delta_json = 1 (pass via helper)
+    xor     ecx, ecx
     call    srv_emit_sse_raw_delta
 
 .flush_sse_hdr:
@@ -1551,7 +1764,7 @@ srv_schedule_queued:
     jmp     .conn_lp
 
 .done:
-    add     rsp, 40
+    add     rsp, 88
     pop     r15
     pop     r14
     pop     r13
@@ -1863,6 +2076,16 @@ srv_finish_slot:
     mov     r12d, edx                   ; finish_reason
     mov     [rbp + SLOT_FINISH_REASON], edx
 
+    ; Export newly completed 64-token KV pages to RAM Prefix-Cache Pool
+    cmp     dword [rel g_kv_pool_enabled], 0
+    je      .fin_after_export
+    mov     rax, rbp
+    sub     rax, [rel g_srv_slots]
+    shr     rax, 7                      ; slot_id
+    mov     edi, eax
+    call    srv_kv_pool_export_slot
+.fin_after_export:
+
     cmp     dword [rbx + CONN_PARSED + SREQ_STREAM], 0
     je      .non_stream
 
@@ -2168,8 +2391,206 @@ srv_step_active_batch:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                     ; 6 pushes (48) + 24 + ret(8) = 80 -> 16B aligned
+    sub     rsp, 40                     ; 6 pushes (48) + 40 + ret(8) = 96 -> 16B aligned
+    ; [rsp +  0]: tok_ptr (in decode proc) / saved start_pos (in chunk prefill)
+    ; [rsp +  8]: tok_len (in decode proc) / saved chunk C (in chunk prefill)
+    ; [rsp + 16]: n_prefill (uint32)
+    ; [rsp + 20]: pf_slot   (int32)
+    ; [rsp + 24]: need_last_logits (uint32)
 
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_PREFILL_CHUNK], 0
+    je      .legacy_gather
+
+    ; --- Chunked Prefill Scheduler (zero decode starvation) ---
+    ; Scan active slots in round-robin order starting from g_srv_pf_rr_cursor
+    xor     r12d, r12d                  ; n_decode (B) = 0
+    mov     dword [rsp + 16], 0         ; n_prefill = 0
+    mov     dword [rsp + 20], -1        ; pf_slot = -1
+    mov     r14, [rel g_srv_max_slots]
+    mov     r15d, [rel g_srv_pf_rr_cursor]
+    cmp     r15, r14
+    jb      .cp_rr_ok
+    xor     r15d, r15d
+.cp_rr_ok:
+    xor     ecx, ecx                    ; k = 0 .. max_slots - 1
+.cp_scan_lp:
+    cmp     rcx, r14
+    jae     .cp_scan_done
+    mov     eax, r15d
+    add     eax, ecx
+    cmp     rax, r14
+    jb      .cp_sid_ok
+    sub     rax, r14
+.cp_sid_ok:
+    ; eax = slot_id s
+    mov     rbp, rax
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]
+    cmp     dword [rbp + SLOT_BUSY], 0
+    je      .cp_scan_next
+
+    mov     edx, [rbp + SLOT_CONN_IDX]
+    shl     rdx, 9
+    add     rdx, [rel g_srv_conns]      ; rdx = Conn*
+    cmp     qword [rdx + CONN_RESP_LEN], SERVE_RESP_BUF_CAP - 4096
+    ja      .cp_scan_next
+
+    mov     rsi, [rbp + SLOT_PROMPT_POS]
+    cmp     rsi, [rdx + CONN_PROMPT_TOK_LEN]
+    jae     .cp_is_decode
+
+    ; Prefill slot
+    inc     dword [rsp + 16]
+    cmp     dword [rsp + 20], -1
+    jne     .cp_scan_next
+    mov     [rsp + 20], eax             ; first RR prefill slot -> pf_slot
+    jmp     .cp_scan_next
+
+.cp_is_decode:
+    ; Gather decode slot into batch arrays
+    mov     r9d, [rbp + SLOT_NEXT_TOK]
+    lea     r8, [rel g_srv_batch_toks]
+    mov     [r8 + r12 * 4], r9d
+    lea     r8, [rel g_srv_batch_seqs]
+    mov     [r8 + r12 * 4], eax
+    lea     r8, [rel g_srv_batch_poss]
+    mov     [r8 + r12 * 4], esi
+    lea     r8, [rel g_srv_batch_sids]
+    mov     [r8 + r12 * 4], eax
+    inc     r12d
+
+.cp_scan_next:
+    inc     rcx
+    jmp     .cp_scan_lp
+
+.cp_scan_done:
+    mov     eax, [rsp + 16]             ; n_prefill
+    test    eax, eax
+    jnz     .cp_has_prefill
+    ; n_prefill == 0: decode-only path (100% identical to legacy)
+    test    r12d, r12d
+    jz      .done
+    mov     r13d, 1                     ; need_logits = 1
+    jmp     .call_step_batch
+
+.cp_has_prefill:
+    ; Check if decode slots are also active -> 1:1 alternation
+    test    r12d, r12d
+    jz      .cp_prefill_only
+
+    ; Mixed prefill + decode: toggle g_srv_phase (0 = decode, 1 = bounded prefill C_mix <= 32)
+    xor     dword [rel g_srv_phase], 1
+    cmp     dword [rel g_srv_phase], 0
+    jne     .cp_prefill_mixed
+    mov     r13d, 1                     ; need_logits = 1
+    jmp     .call_step_batch
+
+.cp_prefill_mixed:
+    mov     rax, [rel g_srv_ops]
+    mov     r13d, [rax + SERVE_OPS_PREFILL_MAX_CHUNK]
+    test    r13d, r13d
+    jnz     .cp_mix_cap
+    mov     r13d, 64
+.cp_mix_cap:
+    cmp     r13d, 32
+    jbe     .cp_run_chunk
+    mov     r13d, 32                    ; C_mix cap = 32
+    jmp     .cp_run_chunk
+
+.cp_prefill_only:
+    mov     rax, [rel g_srv_ops]
+    mov     r13d, [rax + SERVE_OPS_PREFILL_MAX_CHUNK]
+    test    r13d, r13d
+    jnz     .cp_run_chunk
+    mov     r13d, 64                    ; default max_chunk = 64
+
+.cp_run_chunk:
+    ; Execute 1 chunk of size C = min(rem, r13d) on pf_slot
+    mov     eax, [rsp + 20]             ; pf_slot
+    ; Advance RR cursor = (pf_slot + 1) % max_slots
+    lea     edx, [eax + 1]
+    cmp     rdx, [rel g_srv_max_slots]
+    jb      .cp_cur_ok
+    xor     edx, edx
+.cp_cur_ok:
+    mov     [rel g_srv_pf_rr_cursor], edx
+
+    mov     rbp, rax
+    shl     rbp, 7
+    add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
+    mov     edx, [rbp + SLOT_CONN_IDX]
+    shl     rdx, 9
+    add     rdx, [rel g_srv_conns]
+    mov     rbx, rdx                    ; rbx = Conn*
+
+    mov     rsi, [rbp + SLOT_PROMPT_POS] ; start_pos
+    mov     rcx, [rbx + CONN_PROMPT_TOK_LEN]
+    sub     rcx, rsi                    ; rem = prompt_tok_len - start_pos
+    cmp     rcx, r13
+    jbe     .cp_c_ok
+    mov     rcx, r13                    ; C = min(rem, max_c)
+.cp_c_ok:
+    mov     [rsp + 0], rsi              ; save start_pos
+    mov     [rsp + 8], rcx              ; save C
+
+    ; need_last_logits = (start_pos + C == prompt_tok_len) ? 1 : 0
+    xor     r8d, r8d
+    lea     rdx, [rsi + rcx]
+    cmp     rdx, [rbx + CONN_PROMPT_TOK_LEN]
+    jne     .cp_call_fn
+    mov     r8d, 1
+.cp_call_fn:
+    mov     [rsp + 24], r8d             ; save need_last_logits
+    mov     edi, [rsp + 20]             ; seq_id = pf_slot
+    mov     edx, esi                    ; start_pos (u32)
+    mov     r10, [rbx + CONN_PROMPT_TOKS]
+    lea     rsi, [r10 + rsi * 4]        ; &prompt_toks[start_pos]
+    ; ecx = C, r8d = need_last_logits
+    lea     r9, [rel g_srv_batch_out]   ; &out_tok
+    mov     rax, [rel g_srv_ops]
+    call    qword [rax + SERVE_OPS_FN_PREFILL_CHUNK]
+    test    rax, rax
+    js      .cp_chunk_err
+
+    ; Record C tokens into slot.kv_toks[start_pos .. start_pos+C-1]
+    mov     rsi, [rsp + 0]              ; start_pos
+    mov     rcx, [rsp + 8]              ; C
+    mov     r8, [rbx + CONN_PROMPT_TOKS]
+    mov     r9, [rbp + SLOT_KV_TOKS]
+    xor     edx, edx
+.cp_rec_lp:
+    cmp     rdx, rcx
+    jae     .cp_rec_done
+    lea     rax, [rsi + rdx]
+    mov     r10d, [r8 + rax * 4]
+    mov     [r9 + rax * 4], r10d
+    inc     rdx
+    jmp     .cp_rec_lp
+.cp_rec_done:
+    add     rsi, rcx                    ; new_pos = start_pos + C
+    mov     [rbp + SLOT_KV_LEN], rsi
+    mov     [rbp + SLOT_PROMPT_POS], rsi
+    inc     qword [rel g_srv_tick]
+    mov     rax, [rel g_srv_tick]
+    mov     [rbp + SLOT_LAST_TICK], rax
+
+    cmp     dword [rsp + 24], 0         ; was this the final prefill chunk?
+    je      .done
+
+    ; Final chunk produced first decode token in g_srv_batch_out[0]
+    xor     r14d, r14d
+    mov     r12d, 1
+    jmp     .proc_decode_tok
+
+.cp_chunk_err:
+    mov     qword [rbp + SLOT_KV_LEN], 0
+    mov     qword [rbp + SLOT_SAVED_TOKS], 0
+    mov     rdi, rbx
+    call    srv_close_conn
+    jmp     .done
+
+.legacy_gather:
     ; 1. Gather all busy slots into batch arrays
     xor     r12d, r12d                  ; B = 0
     xor     r13d, r13d                  ; need_logits = 0
@@ -2221,6 +2642,7 @@ srv_step_active_batch:
     test    r12d, r12d
     jz      .done
 
+.call_step_batch:
     ; 2. Call ops->FN_STEP_BATCH(toks, seqs, poss, B, need_logits, out_toks)
     mov     rax, [rel g_srv_ops]
     lea     rdi, [rel g_srv_batch_toks]
@@ -2268,6 +2690,7 @@ srv_step_active_batch:
     cmp     rcx, [rbx + CONN_PROMPT_TOK_LEN]
     jb      .proc_next
 
+.proc_decode_tok:
     ; Decode output token
     lea     rax, [rel g_srv_batch_out]
     mov     r15d, [rax + r14 * 4]       ; out_tok
@@ -2364,6 +2787,7 @@ srv_step_active_batch:
     shl     rbp, 7
     add     rbp, [rel g_srv_slots]
     mov     qword [rbp + SLOT_KV_LEN], 0
+    mov     qword [rbp + SLOT_SAVED_TOKS], 0
     mov     eax, [rbp + SLOT_CONN_IDX]
     test    eax, eax
     js      .step_err_free_slot
@@ -2379,7 +2803,493 @@ srv_step_active_batch:
     jmp     .step_err_lp
 
 .done:
-    add     rsp, 24
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; KVHawk 64-Token Paged RAM Prefix-Cache Pool
+; ============================================================================
+
+; Internal: void srv_kv_pool_init(void)
+srv_kv_pool_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14                         ; 5 pushes (40) + ret(8) = 48 -> 16B aligned
+
+    mov     dword [rel g_kv_pool_enabled], 0
+    mov     rbx, [rel g_srv_ops]
+    mov     rax, [rbx + SERVE_OPS_FN_KV_PAGE_BYTES]
+    test    rax, rax
+    jz      .done
+    cmp     qword [rbx + SERVE_OPS_FN_EXPORT_KV], 0
+    je      .done
+    cmp     qword [rbx + SERVE_OPS_FN_IMPORT_KV], 0
+    je      .done
+
+    mov     edi, KV_PAGE_TOKS
+    call    rax                         ; page_bytes = FN_KV_PAGE_BYTES(64)
+    test    rax, rax
+    jz      .done
+    mov     [rel g_kv_page_bytes], rax
+
+    ; page_stride = (page_bytes + 63) & -64
+    lea     r12, [rax + 63]
+    and     r12, -64
+    mov     [rel g_kv_page_stride], r12
+
+    ; max_pages = min(KV_POOL_DEFAULT_BYTES / page_stride, KV_MAX_PAGES_CAP)
+    mov     rax, KV_POOL_DEFAULT_BYTES
+    xor     edx, edx
+    div     r12
+    test    rax, rax
+    jz      .done
+    cmp     rax, KV_MAX_PAGES_CAP
+    jbe     .mp_ok
+    mov     rax, KV_MAX_PAGES_CAP
+.mp_ok:
+    mov     r13, rax                    ; max_pages
+    mov     [rel g_kv_max_pages], r13
+
+    ; total_bytes = ht_bytes(32768) + align4k(max_pages*320) + align4k(max_pages*page_stride)
+    mov     r14, r13
+    imul    r14, KVP_META_SIZE
+    add     r14, 4095
+    and     r14, -4096                  ; meta_bytes
+
+    mov     rbp, r13
+    imul    rbp, r12
+    add     rbp, 4095
+    and     rbp, -4096                  ; data_bytes
+
+    lea     rdi, [r14 + rbp + (KV_HT_BUCKETS * 4)]
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .done
+
+    mov     [rel g_kv_ht], rax
+    lea     rcx, [rax + (KV_HT_BUCKETS * 4)]
+    mov     [rel g_kv_meta], rcx
+    lea     rdx, [rcx + r14]
+    mov     [rel g_kv_data], rdx
+
+    ; Fill hash table with KV_HT_EMPTY (-1)
+    mov     rdi, rax
+    xor     esi, esi
+.ht_init_lp:
+    cmp     esi, KV_HT_BUCKETS
+    jae     .ht_init_done
+    mov     dword [rdi + rsi * 4], KV_HT_EMPTY
+    inc     esi
+    jmp     .ht_init_lp
+.ht_init_done:
+
+    ; Pre-populate KVP_DATA_PTR for each page 0..max_pages-1
+    mov     rdi, rcx                    ; meta cursor
+    mov     rsi, rdx                    ; data cursor
+    xor     ecx, ecx
+.meta_init_lp:
+    cmp     rcx, r13
+    jae     .meta_init_done
+    mov     [rdi + KVP_DATA_PTR], rsi
+    add     rdi, KVP_META_SIZE
+    add     rsi, r12
+    inc     rcx
+    jmp     .meta_init_lp
+.meta_init_done:
+
+    mov     qword [rel g_kv_used_pages], 0
+    mov     dword [rel g_kv_pool_enabled], 1
+
+.done:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: uint64 srv_kv_hash_block(uint64 prev_hash [rdi], const uint32 *toks64 [rsi]) -> rax
+; Chained FNV-1a 64-bit hash over 256 bytes (64 uint32 tokens).
+srv_kv_hash_block:
+    mov     rax, rdi
+    mov     r8, 0x00000100000001b3      ; FNV-1a 64-bit prime
+    xor     ecx, ecx
+.lp:
+    movzx   edx, byte [rsi + rcx]
+    xor     rax, rdx
+    imul    rax, r8
+    inc     ecx
+    cmp     ecx, 256
+    jb      .lp
+    ret
+
+; Internal: int32 srv_kv_pool_find(uint64 hash [rdi], uint64 parent_hash [rsi],
+;                                  uint32 block_idx [edx], const uint32 *toks64 [rcx]) -> eax (page_idx or -1)
+srv_kv_pool_find:
+    push    rbx
+    push    r12
+    push    r13                         ; 3 pushes (24) + ret(8) = 32 -> 16B aligned
+
+    mov     r8, [rel g_kv_ht]
+    mov     r9, [rel g_kv_meta]
+    mov     r10d, edi
+    and     r10d, KV_HT_MASK            ; bucket = hash & MASK
+    xor     r11d, r11d                  ; probe_cnt = 0
+.probe_lp:
+    cmp     r11d, KV_HT_BUCKETS
+    jae     .not_found
+    mov     eax, [r8 + r10 * 4]         ; page_idx
+    cmp     eax, KV_HT_EMPTY
+    je      .not_found
+
+    mov     rbx, rax
+    imul    rbx, KVP_META_SIZE
+    add     rbx, r9                     ; rbx = &meta[page_idx]
+    cmp     [rbx + KVP_HASH], rdi
+    jne     .probe_next
+    cmp     [rbx + KVP_PARENT_HASH], rsi
+    jne     .probe_next
+    cmp     [rbx + KVP_BLOCK_IDX], edx
+    jne     .probe_next
+
+    ; Exact verification of all 64 uint32 tokens (32 qwords)
+    lea     r12, [rbx + KVP_TOKS]
+    xor     r13d, r13d
+.cmp_toks:
+    mov     rax, [r12 + r13 * 8]
+    cmp     rax, [rcx + r13 * 8]
+    jne     .probe_next
+    inc     r13d
+    cmp     r13d, 32
+    jb      .cmp_toks
+
+    ; Hit! Update LRU tick and return page_idx
+    inc     qword [rel g_srv_tick]
+    mov     rax, [rel g_srv_tick]
+    mov     [rbx + KVP_LAST_TICK], rax
+    mov     eax, [r8 + r10 * 4]
+    jmp     .ret
+
+.probe_next:
+    inc     r10d
+    and     r10d, KV_HT_MASK
+    inc     r11d
+    jmp     .probe_lp
+
+.not_found:
+    mov     eax, -1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: int32 srv_kv_pool_evict_lru(void) -> eax (freed page_idx)
+; Finds page with smallest KVP_LAST_TICK and removes it from g_kv_ht via backward-shift deletion.
+srv_kv_pool_evict_lru:
+    push    r12                         ; 1 push (8) + ret(8) = 16 -> 16B aligned
+
+    mov     rsi, [rel g_kv_meta]
+    mov     rdx, [rel g_kv_max_pages]
+    xor     r12d, r12d                  ; victim = 0
+    mov     r8, -1                      ; min_tick = UINT64_MAX
+    xor     ecx, ecx
+    mov     rdi, rsi
+.scan_lp:
+    cmp     rcx, rdx
+    jae     .scan_done
+    mov     rax, [rdi + KVP_LAST_TICK]
+    cmp     rax, r8
+    jae     .scan_next
+    mov     r8, rax
+    mov     r12d, ecx
+.scan_next:
+    add     rdi, KVP_META_SIZE
+    inc     rcx
+    jmp     .scan_lp
+
+.scan_done:
+    ; Locate victim r12d in g_kv_ht
+    mov     rax, r12
+    imul    rax, KVP_META_SIZE
+    add     rax, rsi
+    mov     rcx, [rax + KVP_HASH]
+    and     ecx, KV_HT_MASK             ; i = home bucket
+    mov     rdi, [rel g_kv_ht]
+    xor     r8d, r8d
+.find_bkt:
+    cmp     r8d, KV_HT_BUCKETS
+    jae     .mark_free
+    cmp     dword [rdi + rcx * 4], r12d
+    je      .do_bshift
+    inc     ecx
+    and     ecx, KV_HT_MASK
+    inc     r8d
+    jmp     .find_bkt
+
+.do_bshift:
+    ; Backward-shift deletion (zero tombstones)
+    mov     dword [rdi + rcx * 4], KV_HT_EMPTY
+    mov     edx, ecx
+    inc     edx
+    and     edx, KV_HT_MASK             ; j = (i + 1) & MASK
+.bshift_lp:
+    mov     r9d, [rdi + rdx * 4]        ; p = ht[j]
+    cmp     r9d, KV_HT_EMPTY
+    je      .mark_free
+    mov     rax, r9
+    imul    rax, KVP_META_SIZE
+    add     rax, rsi
+    mov     r10d, [rax + KVP_HASH]
+    and     r10d, KV_HT_MASK            ; home = meta[p].hash & MASK
+    mov     r11d, edx
+    sub     r11d, r10d
+    and     r11d, KV_HT_MASK            ; dist_home = (j - home) & MASK
+    mov     eax, edx
+    sub     eax, ecx
+    and     eax, KV_HT_MASK             ; dist_i = (j - i) & MASK
+    cmp     r11d, eax
+    jb      .bshift_next
+    mov     [rdi + rcx * 4], r9d
+    mov     dword [rdi + rdx * 4], KV_HT_EMPTY
+    mov     ecx, edx
+.bshift_next:
+    inc     edx
+    and     edx, KV_HT_MASK
+    jmp     .bshift_lp
+
+.mark_free:
+    mov     rax, r12
+    imul    rax, KVP_META_SIZE
+    add     rax, rsi
+    mov     dword [rax + KVP_VALID], 0
+    mov     eax, r12d
+    pop     r12
+    ret
+
+; Internal: void srv_kv_pool_export_slot(uint32 slot_id [edi])
+; Exports unsaved complete 64-token pages (SLOT_SAVED_TOKS .. floor(SLOT_KV_LEN/64)*64)
+; into the RAM pool, auto-deduplicating pages already present in g_kv_ht.
+srv_kv_pool_export_slot:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                     ; 6 pushes (48) + 40 + ret(8) = 96 -> 16B aligned
+    ; [rsp +  0]: slot_id (uint32)
+    ; [rsp +  4]: fresh_alloc (uint32: 1 if g_kv_used_pages was incremented)
+    ; [rsp +  8]: end_aligned (uint64)
+    ; [rsp + 16]: parent_h (uint64)
+    ; [rsp + 24]: cur_h (uint64)
+    ; [rsp + 32]: page_idx (int32)
+
+    cmp     dword [rel g_kv_pool_enabled], 0
+    je      .done
+    mov     [rsp + 0], edi
+    mov     eax, edi
+    shl     rax, 7
+    add     rax, [rel g_srv_slots]
+    mov     rbp, rax                    ; rbp = KvSlot*
+
+    mov     r12, [rbp + SLOT_SAVED_TOKS]
+    and     r12, -64                    ; saved (mult of 64)
+    mov     rax, [rbp + SLOT_KV_LEN]
+    and     rax, -64                    ; end_aligned = floor(kv_len / 64) * 64
+    cmp     r12, rax
+    jae     .done
+    mov     [rsp + 8], rax              ; end_aligned
+    mov     r13, [rbp + SLOT_KV_TOKS]   ; kv_toks
+
+    ; Compute chained FNV-1a hash through blocks 0 .. (saved/64 - 1)
+    mov     r14, 0xcbf29ce484222325     ; FNV_OFFSET_BASIS
+    xor     ebx, ebx                    ; pos = 0
+.prehash_lp:
+    cmp     rbx, r12
+    jae     .export_lp
+    mov     rdi, r14
+    lea     rsi, [r13 + rbx * 4]
+    call    srv_kv_hash_block
+    mov     r14, rax
+    add     rbx, KV_PAGE_TOKS
+    jmp     .prehash_lp
+
+.export_lp:
+    cmp     rbx, [rsp + 8]
+    jae     .export_done
+
+    mov     [rsp + 16], r14             ; parent_h
+    lea     r15, [r13 + rbx * 4]        ; toks_ptr = &kv_toks[pos]
+    mov     rdi, r14
+    mov     rsi, r15
+    call    srv_kv_hash_block
+    mov     [rsp + 24], rax             ; cur_h
+    mov     r14, rax
+
+    ; Deduplicate check in hash table
+    mov     rdi, rax                    ; hash
+    mov     rsi, [rsp + 16]             ; parent_h
+    mov     rdx, rbx
+    shr     rdx, 6                      ; block_idx = pos / 64
+    mov     rcx, r15                    ; toks64
+    call    srv_kv_pool_find
+    test    eax, eax
+    jns     .export_next                ; already cached -> skip export!
+
+    ; Allocate page slot (fresh or LRU eviction)
+    mov     dword [rsp + 4], 0
+    mov     rax, [rel g_kv_used_pages]
+    cmp     rax, [rel g_kv_max_pages]
+    jae     .do_evict
+    inc     qword [rel g_kv_used_pages]
+    mov     dword [rsp + 4], 1
+    jmp     .have_page
+.do_evict:
+    call    srv_kv_pool_evict_lru
+.have_page:
+    mov     [rsp + 32], eax             ; page_idx
+    mov     rcx, rax
+    imul    rcx, KVP_META_SIZE
+    add     rcx, [rel g_kv_meta]        ; &meta[page_idx]
+    mov     rcx, [rcx + KVP_DATA_PTR]   ; dst_ram
+
+    ; Call ops->FN_EXPORT_KV(slot_id, pos, 64, dst_ram)
+    mov     rax, [rel g_srv_ops]
+    mov     edi, [rsp + 0]
+    mov     esi, ebx
+    mov     edx, KV_PAGE_TOKS
+    call    qword [rax + SERVE_OPS_FN_EXPORT_KV]
+    test    rax, rax
+    jns     .export_ok
+
+    ; Export failed: rollback fresh allocation if applicable and stop
+    cmp     dword [rsp + 4], 0
+    je      .export_done
+    dec     qword [rel g_kv_used_pages]
+    jmp     .export_done
+
+.export_ok:
+    mov     eax, [rsp + 32]             ; page_idx
+    mov     rdi, rax
+    imul    rdi, KVP_META_SIZE
+    add     rdi, [rel g_kv_meta]        ; &meta[page_idx]
+
+    mov     rcx, [rsp + 24]             ; cur_h
+    mov     [rdi + KVP_HASH], rcx
+    mov     rdx, [rsp + 16]             ; parent_h
+    mov     [rdi + KVP_PARENT_HASH], rdx
+    inc     qword [rel g_srv_tick]
+    mov     rdx, [rel g_srv_tick]
+    mov     [rdi + KVP_LAST_TICK], rdx
+    mov     dword [rdi + KVP_VALID], 1
+    mov     rdx, rbx
+    shr     rdx, 6
+    mov     [rdi + KVP_BLOCK_IDX], edx
+
+    ; Copy 64 tokens (32 qwords) into meta[page_idx].KVP_TOKS
+    lea     r8, [rdi + KVP_TOKS]
+    xor     edx, edx
+.cp_toks:
+    mov     r9, [r15 + rdx * 8]
+    mov     [r8 + rdx * 8], r9
+    inc     edx
+    cmp     edx, 32
+    jb      .cp_toks
+
+    ; Insert page_idx into g_kv_ht
+    mov     r8, [rel g_kv_ht]
+    and     ecx, KV_HT_MASK
+.ins_lp:
+    cmp     dword [r8 + rcx * 4], KV_HT_EMPTY
+    je      .ins_put
+    inc     ecx
+    and     ecx, KV_HT_MASK
+    jmp     .ins_lp
+.ins_put:
+    mov     [r8 + rcx * 4], eax
+
+.export_next:
+    add     rbx, KV_PAGE_TOKS
+    jmp     .export_lp
+
+.export_done:
+    mov     [rbp + SLOT_SAVED_TOKS], rbx
+
+.done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: uint64 srv_kv_pool_walk_prefix(const uint32 *prompt_toks [rdi],
+;                                          uint64 max_lcp [rsi],
+;                                          int32 *out_pages [rdx]) -> rax (matched_blocks)
+srv_kv_pool_walk_prefix:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15                         ; 6 pushes (48) + ret(8) = 56 -> need sub rsp, 8
+    sub     rsp, 8                      ; 64 -> 16B aligned
+
+    cmp     dword [rel g_kv_pool_enabled], 0
+    je      .ret_zero
+
+    mov     r12, rdi                    ; prompt_toks
+    mov     r13, rsi
+    shr     r13, 6                      ; max_blocks = max_lcp / 64
+    cmp     r13, KV_MAX_WALK_BLOCKS
+    jbe     .mb_ok
+    mov     r13, KV_MAX_WALK_BLOCKS
+.mb_ok:
+    mov     r14, rdx                    ; out_pages
+    mov     r15, 0xcbf29ce484222325     ; h = FNV_OFFSET_BASIS
+    xor     ebx, ebx                    ; blk = 0
+.walk_lp:
+    cmp     rbx, r13
+    jae     .walk_done
+    mov     rbp, r15                    ; parent_h
+    mov     rax, rbx
+    shl     rax, 8                      ; blk * 256 bytes (64 uint32s)
+    lea     rsi, [r12 + rax]            ; toks64
+    mov     [rsp + 0], rsi              ; save toks64
+    mov     rdi, rbp
+    call    srv_kv_hash_block
+    mov     r15, rax                    ; cur_h
+
+    mov     rdi, rax                    ; hash
+    mov     rsi, rbp                    ; parent_h
+    mov     edx, ebx                    ; block_idx
+    mov     rcx, [rsp + 0]              ; toks64
+    call    srv_kv_pool_find
+    test    eax, eax
+    js      .walk_done
+
+    mov     [r14 + rbx * 4], eax
+    inc     rbx
+    jmp     .walk_lp
+
+.walk_done:
+    mov     rax, rbx
+    jmp     .ret
+.ret_zero:
+    xor     eax, eax
+.ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -2760,5 +3670,17 @@ g_srv_batch_out:    resd SERVE_MAX_SLOTS
 g_srv_batch_sids:   resd SERVE_MAX_SLOTS
 g_srv_spec_count:   resq 1
 g_srv_spec_tab:     resb (SPEC_MAX_ENTS * SPEC_ENT_SIZE)
+g_srv_pf_rr_cursor: resd 1
+g_srv_phase:        resd 1
+g_kv_pool_enabled:  resd 1
+g_kv_pad0:          resd 1
+g_kv_page_bytes:    resq 1
+g_kv_page_stride:   resq 1
+g_kv_max_pages:     resq 1
+g_kv_used_pages:    resq 1
+g_kv_ht:            resq 1
+g_kv_meta:          resq 1
+g_kv_data:          resq 1
+g_srv_ram_pages:    resd KV_MAX_WALK_BLOCKS
 
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -123,6 +123,7 @@ g4_model_ops:
     dq g4_get_max_seq                   ; 256: EMO_FN_GET_MAX_SEQ
     dq 0                                ; 264: EMO_PAD1 -> 272
 
+    times (EMO_STRUCT_SIZE - ($ - g4_model_ops)) db 0
 %if ($ - g4_model_ops) != EMO_STRUCT_SIZE
     %error "g4_model_ops size mismatch with EMO_STRUCT_SIZE"
 %endif

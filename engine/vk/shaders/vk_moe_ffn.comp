@@ -9,6 +9,9 @@
 // Modes (via push constant `mode`, identical 48-byte PC contract):
 //   mode == 0 : fused gate_up + activation -> y[hit_idx * y_stride + r]
 //   mode == 1 : down + deterministic weighted accumulation (zero atomics)
+//   mode == 2 : (MOE_MODE=0) expert-grouped gate_up + SwiGLU (1..16 tokens/group)
+//   mode == 3 : (MOE_MODE=0) expert-grouped down -> moe_down_tmp[hit_idx, N]
+//   mode == 4 : (MOE_MODE=0) deterministic reduction moe_down_tmp -> moe_out
 // ============================================================================
 
 #ifndef MOE_MODE
@@ -20,19 +23,30 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 1)          buffer Arena    { float a[];  };
 layout(set = 0, binding = 4) readonly buffer ExpCache { uint  ec[]; };
 
+#if MOE_MODE == 0
+layout(std430, set = 0, binding = 1)  buffer ArenaBuf4 { vec4 a4[]; };
+
+shared float s_x[32][17];
+shared float s_wg[32][33];
+shared float s_wu[32][33];
+shared uint  s_xbase4[16];
+shared uint  s_ybase[16];
+shared float s_weight[16];
+#endif
+
 layout(push_constant) uniform PC {
-    uint  mode;         // pc[0]:  0 = gate_up+act, 1 = down+accum
-    uint  x_off;        // pc[1]:  Mode 0: moe_x; Mode 1: moe_hidden
-    uint  y_off;        // pc[2]:  Mode 0: moe_hidden; Mode 1: moe_out
-    uint  slot_idx;     // pc[3]:  Direct mode Strata slot index
+    uint  mode;         // pc[0]:  0=gate_up+act, 1=down+accum, 2=grp gate_up, 3=grp down, 4=reduce
+    uint  x_off;        // pc[1]:  Mode 0/2: moe_x; Mode 1/3: moe_hidden; Mode 4: moe_down_tmp
+    uint  y_off;        // pc[2]:  Mode 0/2: moe_hidden; Mode 1/4: moe_out; Mode 3: moe_down_tmp
+    uint  slot_idx;     // pc[3]:  Mode 0/1: direct slot; Mode 2/3: group_desc_off (words)
     uint  N;            // pc[4]:  Output rows
     uint  K;            // pc[5]:  Inner dim (mult of 64 for Q4_0, mult of 128 for Q2_0)
-    uint  add_flag;     // pc[6]:  Mode 1: 0 = overwrite y, 1 = add (+=) to y
+    uint  add_flag;     // pc[6]:  Mode 1/4: 0 = overwrite y, 1 = add (+=) to y
     float weight;       // pc[7]:  Direct mode router weight
-    uint  hit_list_off; // pc[8]:  0xFFFFFFFFu = direct; else float offset in arena_buf
-    uint  n_hits;       // pc[9]:  Hit count (hit-list mode)
-    uint  x_stride;     // pc[10]: Input row stride
-    uint  y_stride;     // pc[11]: Output row stride
+    uint  hit_list_off; // pc[8]:  Mode 0/1: hit_list_off; Mode 2/3: sorted_hits_off; Mode 4: tok_hits_off
+    uint  n_hits;       // pc[9]:  Mode 0/1: n_hits; Mode 2/3: n_groups; Mode 4: B
+    uint  x_stride;     // pc[10]: Input row stride (floats)
+    uint  y_stride;     // pc[11]: Output row stride (floats)
 };                      // 48 bytes (<= 64 B)
 
 #if MOE_MODE == 0
@@ -59,6 +73,21 @@ float dot_q4_8_unscaled(uint qw, vec4 xe, vec4 xo, float zp) {
         float(hi >> 24u)
     );
     return dot(we, xe) + dot(wo, xo) + zp;
+}
+
+void unpack_q4_8_scaled(uint qw, float d, out vec4 w0, out vec4 w1) {
+    w0 = (vec4(
+        float(qw & 0xFu),
+        float((qw >> 4u) & 0xFu),
+        float((qw >> 8u) & 0xFu),
+        float((qw >> 12u) & 0xFu)
+    ) - 8.0) * d;
+    w1 = (vec4(
+        float((qw >> 16u) & 0xFu),
+        float((qw >> 20u) & 0xFu),
+        float((qw >> 24u) & 0xFu),
+        float((qw >> 28u) & 0xFu)
+    ) - 8.0) * d;
 }
 
 void moe_gate_up_dot(uint g_row, uint u_row, uint q_words, uint x_base, uint K_len, uint tid,
@@ -208,7 +237,32 @@ void main() {
     uint gy  = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
 
-    // Workgroup-uniform bounds check
+#if MOE_MODE == 0
+    if (mode == 4u) {
+        // --- MODE 4: Deterministic reduction moe_down_tmp -> moe_out ---
+        // Dispatch: gx = (N + 63) >> 6, gy = B, gz = 1, local_size = (64, 1, 1)
+        uint r4 = (r << 6u) + tid;
+        if (r4 >= N || gy >= n_hits) {
+            return;
+        }
+        uint tbase  = hit_list_off + gy * 17u;
+        uint cnt    = min(floatBitsToUint(a[tbase]), 16u);
+        float total = 0.0;
+        for (uint i = 0u; i < cnt; ++i) {
+            uint hit_idx = floatBitsToUint(a[tbase + 1u + i]);
+            total += a[x_off + hit_idx * x_stride + r4];
+        }
+        uint y_idx = y_off + gy * y_stride + r4;
+        if (add_flag != 0u) {
+            a[y_idx] += total;
+        } else {
+            a[y_idx] = total;
+        }
+        return;
+    }
+#endif
+
+    // Workgroup-uniform bounds check (modes 0, 1, 2, 3)
     if (r >= N) {
         return;
     }
@@ -252,7 +306,7 @@ void main() {
         uint u_row    = exp_base + (r + N) * row_words;
 
         float acc_g, acc_u;
-        #if MOE_MODE == 0
+#if MOE_MODE == 0
         moe_gate_up_dot(g_row, u_row, q_words, x_base, K, tid, acc_g, acc_u);
 #else
         moe_gate_up_dot(g_row, u_row, q_words, x_base, nb, word_in_blk, shift, tid, acc_g, acc_u);
@@ -264,11 +318,15 @@ void main() {
         if (tid == 0u) {
             a[y_base + r] = moe_act(g_val, u_val);
         }
+#if MOE_MODE == 0
+    } else if (mode == 1u) {
+#else
     } else {
+#endif
         // --- MODE 1: down + deterministic weighted accumulation (zero atomics) ---
         if (hit_list_off == 0xFFFFFFFFu) {
             uint d_row = slot_idx * EXP_STRIDE_W + EXP_DOWN_OFF_W + r * row_words;
-            #if MOE_MODE == 0
+#if MOE_MODE == 0
             float acc  = moe_down_dot(d_row, q_words, x_off, K, tid);
 #else
             float acc  = moe_down_dot(d_row, q_words, x_off, nb, word_in_blk, shift, tid);
@@ -297,7 +355,7 @@ void main() {
 
                 uint  x_base = x_off + hit_idx * x_stride;
                 uint  d_row  = cur_slot * EXP_STRIDE_W + EXP_DOWN_OFF_W + r * row_words;
-                #if MOE_MODE == 0
+#if MOE_MODE == 0
                 float acc    = moe_down_dot(d_row, q_words, x_base, K, tid);
 #else
                 float acc    = moe_down_dot(d_row, q_words, x_base, nb, word_in_blk, shift, tid);
@@ -314,5 +372,435 @@ void main() {
                 }
             }
         }
+#if MOE_MODE == 0
+    } else if (mode == 2u) {
+        // --- MODE 2: 2D-Tiled expert-grouped gate_up + SwiGLU (BN=32, BM=16, BK=32) ---
+        // Dispatch: gx = (N + 31) >> 5 (16), gy = n_groups, gz = 1, local_size = (64, 1, 1)
+        uint r_base = r * 32u;
+        if (r_base >= N || gy >= n_hits) {
+            return;
+        }
+        uint dbase     = slot_idx + gy * 4u;
+        uint cur_slot  = floatBitsToUint(a[dbase + 0u]);
+        uint start_idx = floatBitsToUint(a[dbase + 1u]);
+        uint count     = min(floatBitsToUint(a[dbase + 2u]), 16u);
+        if (count == 0u) {
+            return;
+        }
+
+        if (tid < 16u) {
+            uint m_clamped = (tid < count) ? tid : 0u;
+            uint hbase     = hit_list_off + (start_idx + m_clamped) * 4u;
+            uint b_idx     = floatBitsToUint(a[hbase + 0u]);
+            uint hit_idx   = floatBitsToUint(a[hbase + 1u]);
+            s_xbase4[tid]  = (x_off + b_idx * x_stride) >> 2u;
+            s_ybase[tid]   = y_off + hit_idx * y_stride;
+        }
+        memoryBarrierShared();
+        subgroupMemoryBarrierShared();
+
+        bool two_tok = (count > 8u);
+
+        uint tx = tid & 7u;         // 0..7: tokens m = tx and (if count > 8) tx + 8
+        uint ty = tid >> 3u;        // 0..7: 4 rows r_local = ty + {0, 8, 16, 24}
+
+        uint xm          = ty;      // 0..7 token for X load (and xm + 8u for tokens 8..15)
+        uint xk4         = tx;      // 0..7 vec4 within BK=32
+        uint x_base4_l0  = s_xbase4[xm] + xk4;
+        uint x_base4_l1  = s_xbase4[xm + 8u] + xk4;
+        uint xk_base     = xk4 << 2u;
+
+        uint w_row_local = tid >> 1u; // 0..31
+        uint w_half      = tid & 1u;  // 0 -> j=0,1 (k_sub 0..15); 1 -> j=2,3 (k_sub 16..31)
+        uint w_row       = r_base + w_row_local;
+        bool w_valid     = (w_row < N);
+        uint w_k_base    = w_half << 4u;
+        uint w_j0        = w_half << 1u;
+
+        uint exp_base = cur_slot * EXP_STRIDE_W;
+        uint g_row    = exp_base + w_row * row_words;
+        uint u_row    = exp_base + (w_row + N) * row_words;
+
+        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+        float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+        float g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+        float u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
+
+        for (uint k = 0u; k < K; k += 32u) {
+            uint k4 = k >> 2u;
+            // Cooperative X load: first 8 tokens x 32 floats = 64 vec4
+            vec4 xv = a4[x_base4_l0 + k4];
+            s_x[xk_base + 0u][xm] = xv.x;
+            s_x[xk_base + 1u][xm] = xv.y;
+            s_x[xk_base + 2u][xm] = xv.z;
+            s_x[xk_base + 3u][xm] = xv.w;
+
+            if (two_tok) {
+                // Cooperative X load: second 8 tokens x 32 floats = 64 vec4
+                vec4 xv_hi = a4[x_base4_l1 + k4];
+                s_x[xk_base + 0u][xm + 8u] = xv_hi.x;
+                s_x[xk_base + 1u][xm + 8u] = xv_hi.y;
+                s_x[xk_base + 2u][xm + 8u] = xv_hi.z;
+                s_x[xk_base + 3u][xm + 8u] = xv_hi.w;
+            }
+
+            // Cooperative W_gate + W_up load & Q4_0 dequant: 32 rows x 32 weights
+            if (w_valid) {
+                uint blk   = k >> 5u;
+                uint s_idx = blk >> 1u;
+                uint w_off = (blk << 2u) + w_j0;
+
+                vec2 sc_g = unpackHalf2x16(ec[g_row + q_words + s_idx]);
+                vec2 sc_u = unpackHalf2x16(ec[u_row + q_words + s_idx]);
+                float dg  = ((blk & 1u) == 0u) ? sc_g.x : sc_g.y;
+                float du  = ((blk & 1u) == 0u) ? sc_u.x : sc_u.y;
+
+                vec4 wg0, wg1, wu0, wu1;
+                unpack_q4_8_scaled(ec[g_row + w_off], dg, wg0, wg1);
+                s_wg[w_k_base + 0u][w_row_local] = wg0.x;
+                s_wg[w_k_base + 1u][w_row_local] = wg0.y;
+                s_wg[w_k_base + 2u][w_row_local] = wg0.z;
+                s_wg[w_k_base + 3u][w_row_local] = wg0.w;
+                s_wg[w_k_base + 4u][w_row_local] = wg1.x;
+                s_wg[w_k_base + 5u][w_row_local] = wg1.y;
+                s_wg[w_k_base + 6u][w_row_local] = wg1.z;
+                s_wg[w_k_base + 7u][w_row_local] = wg1.w;
+
+                unpack_q4_8_scaled(ec[g_row + w_off + 1u], dg, wg0, wg1);
+                s_wg[w_k_base +  8u][w_row_local] = wg0.x;
+                s_wg[w_k_base +  9u][w_row_local] = wg0.y;
+                s_wg[w_k_base + 10u][w_row_local] = wg0.z;
+                s_wg[w_k_base + 11u][w_row_local] = wg0.w;
+                s_wg[w_k_base + 12u][w_row_local] = wg1.x;
+                s_wg[w_k_base + 13u][w_row_local] = wg1.y;
+                s_wg[w_k_base + 14u][w_row_local] = wg1.z;
+                s_wg[w_k_base + 15u][w_row_local] = wg1.w;
+
+                unpack_q4_8_scaled(ec[u_row + w_off], du, wu0, wu1);
+                s_wu[w_k_base + 0u][w_row_local] = wu0.x;
+                s_wu[w_k_base + 1u][w_row_local] = wu0.y;
+                s_wu[w_k_base + 2u][w_row_local] = wu0.z;
+                s_wu[w_k_base + 3u][w_row_local] = wu0.w;
+                s_wu[w_k_base + 4u][w_row_local] = wu1.x;
+                s_wu[w_k_base + 5u][w_row_local] = wu1.y;
+                s_wu[w_k_base + 6u][w_row_local] = wu1.z;
+                s_wu[w_k_base + 7u][w_row_local] = wu1.w;
+
+                unpack_q4_8_scaled(ec[u_row + w_off + 1u], du, wu0, wu1);
+                s_wu[w_k_base +  8u][w_row_local] = wu0.x;
+                s_wu[w_k_base +  9u][w_row_local] = wu0.y;
+                s_wu[w_k_base + 10u][w_row_local] = wu0.z;
+                s_wu[w_k_base + 11u][w_row_local] = wu0.w;
+                s_wu[w_k_base + 12u][w_row_local] = wu1.x;
+                s_wu[w_k_base + 13u][w_row_local] = wu1.y;
+                s_wu[w_k_base + 14u][w_row_local] = wu1.z;
+                s_wu[w_k_base + 15u][w_row_local] = wu1.w;
+            }
+            memoryBarrierShared();
+            subgroupMemoryBarrierShared();
+
+            if (!two_tok) {
+                for (uint kk = 0u; kk < 32u; kk += 4u) {
+                    float xv0 = s_x[kk + 0u][tx];
+                    g0 = fma(s_wg[kk + 0u][ty +  0u], xv0, g0);
+                    g1 = fma(s_wg[kk + 0u][ty +  8u], xv0, g1);
+                    g2 = fma(s_wg[kk + 0u][ty + 16u], xv0, g2);
+                    g3 = fma(s_wg[kk + 0u][ty + 24u], xv0, g3);
+                    u0 = fma(s_wu[kk + 0u][ty +  0u], xv0, u0);
+                    u1 = fma(s_wu[kk + 0u][ty +  8u], xv0, u1);
+                    u2 = fma(s_wu[kk + 0u][ty + 16u], xv0, u2);
+                    u3 = fma(s_wu[kk + 0u][ty + 24u], xv0, u3);
+
+                    float xv1 = s_x[kk + 1u][tx];
+                    g0 = fma(s_wg[kk + 1u][ty +  0u], xv1, g0);
+                    g1 = fma(s_wg[kk + 1u][ty +  8u], xv1, g1);
+                    g2 = fma(s_wg[kk + 1u][ty + 16u], xv1, g2);
+                    g3 = fma(s_wg[kk + 1u][ty + 24u], xv1, g3);
+                    u0 = fma(s_wu[kk + 1u][ty +  0u], xv1, u0);
+                    u1 = fma(s_wu[kk + 1u][ty +  8u], xv1, u1);
+                    u2 = fma(s_wu[kk + 1u][ty + 16u], xv1, u2);
+                    u3 = fma(s_wu[kk + 1u][ty + 24u], xv1, u3);
+
+                    float xv2 = s_x[kk + 2u][tx];
+                    g0 = fma(s_wg[kk + 2u][ty +  0u], xv2, g0);
+                    g1 = fma(s_wg[kk + 2u][ty +  8u], xv2, g1);
+                    g2 = fma(s_wg[kk + 2u][ty + 16u], xv2, g2);
+                    g3 = fma(s_wg[kk + 2u][ty + 24u], xv2, g3);
+                    u0 = fma(s_wu[kk + 2u][ty +  0u], xv2, u0);
+                    u1 = fma(s_wu[kk + 2u][ty +  8u], xv2, u1);
+                    u2 = fma(s_wu[kk + 2u][ty + 16u], xv2, u2);
+                    u3 = fma(s_wu[kk + 2u][ty + 24u], xv2, u3);
+
+                    float xv3 = s_x[kk + 3u][tx];
+                    g0 = fma(s_wg[kk + 3u][ty +  0u], xv3, g0);
+                    g1 = fma(s_wg[kk + 3u][ty +  8u], xv3, g1);
+                    g2 = fma(s_wg[kk + 3u][ty + 16u], xv3, g2);
+                    g3 = fma(s_wg[kk + 3u][ty + 24u], xv3, g3);
+                    u0 = fma(s_wu[kk + 3u][ty +  0u], xv3, u0);
+                    u1 = fma(s_wu[kk + 3u][ty +  8u], xv3, u1);
+                    u2 = fma(s_wu[kk + 3u][ty + 16u], xv3, u2);
+                    u3 = fma(s_wu[kk + 3u][ty + 24u], xv3, u3);
+                }
+            } else {
+                for (uint kk = 0u; kk < 32u; kk += 4u) {
+                    {
+                        float xv0 = s_x[kk + 0u][tx];
+                        float xv1 = s_x[kk + 0u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 0u][ty +  0u]; g0 = fma(w, xv0, g0); g4 = fma(w, xv1, g4);
+                        w = s_wg[kk + 0u][ty +  8u]; g1 = fma(w, xv0, g1); g5 = fma(w, xv1, g5);
+                        w = s_wg[kk + 0u][ty + 16u]; g2 = fma(w, xv0, g2); g6 = fma(w, xv1, g6);
+                        w = s_wg[kk + 0u][ty + 24u]; g3 = fma(w, xv0, g3); g7 = fma(w, xv1, g7);
+                        w = s_wu[kk + 0u][ty +  0u]; u0 = fma(w, xv0, u0); u4 = fma(w, xv1, u4);
+                        w = s_wu[kk + 0u][ty +  8u]; u1 = fma(w, xv0, u1); u5 = fma(w, xv1, u5);
+                        w = s_wu[kk + 0u][ty + 16u]; u2 = fma(w, xv0, u2); u6 = fma(w, xv1, u6);
+                        w = s_wu[kk + 0u][ty + 24u]; u3 = fma(w, xv0, u3); u7 = fma(w, xv1, u7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 1u][tx];
+                        float xv1 = s_x[kk + 1u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 1u][ty +  0u]; g0 = fma(w, xv0, g0); g4 = fma(w, xv1, g4);
+                        w = s_wg[kk + 1u][ty +  8u]; g1 = fma(w, xv0, g1); g5 = fma(w, xv1, g5);
+                        w = s_wg[kk + 1u][ty + 16u]; g2 = fma(w, xv0, g2); g6 = fma(w, xv1, g6);
+                        w = s_wg[kk + 1u][ty + 24u]; g3 = fma(w, xv0, g3); g7 = fma(w, xv1, g7);
+                        w = s_wu[kk + 1u][ty +  0u]; u0 = fma(w, xv0, u0); u4 = fma(w, xv1, u4);
+                        w = s_wu[kk + 1u][ty +  8u]; u1 = fma(w, xv0, u1); u5 = fma(w, xv1, u5);
+                        w = s_wu[kk + 1u][ty + 16u]; u2 = fma(w, xv0, u2); u6 = fma(w, xv1, u6);
+                        w = s_wu[kk + 1u][ty + 24u]; u3 = fma(w, xv0, u3); u7 = fma(w, xv1, u7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 2u][tx];
+                        float xv1 = s_x[kk + 2u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 2u][ty +  0u]; g0 = fma(w, xv0, g0); g4 = fma(w, xv1, g4);
+                        w = s_wg[kk + 2u][ty +  8u]; g1 = fma(w, xv0, g1); g5 = fma(w, xv1, g5);
+                        w = s_wg[kk + 2u][ty + 16u]; g2 = fma(w, xv0, g2); g6 = fma(w, xv1, g6);
+                        w = s_wg[kk + 2u][ty + 24u]; g3 = fma(w, xv0, g3); g7 = fma(w, xv1, g7);
+                        w = s_wu[kk + 2u][ty +  0u]; u0 = fma(w, xv0, u0); u4 = fma(w, xv1, u4);
+                        w = s_wu[kk + 2u][ty +  8u]; u1 = fma(w, xv0, u1); u5 = fma(w, xv1, u5);
+                        w = s_wu[kk + 2u][ty + 16u]; u2 = fma(w, xv0, u2); u6 = fma(w, xv1, u6);
+                        w = s_wu[kk + 2u][ty + 24u]; u3 = fma(w, xv0, u3); u7 = fma(w, xv1, u7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 3u][tx];
+                        float xv1 = s_x[kk + 3u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 3u][ty +  0u]; g0 = fma(w, xv0, g0); g4 = fma(w, xv1, g4);
+                        w = s_wg[kk + 3u][ty +  8u]; g1 = fma(w, xv0, g1); g5 = fma(w, xv1, g5);
+                        w = s_wg[kk + 3u][ty + 16u]; g2 = fma(w, xv0, g2); g6 = fma(w, xv1, g6);
+                        w = s_wg[kk + 3u][ty + 24u]; g3 = fma(w, xv0, g3); g7 = fma(w, xv1, g7);
+                        w = s_wu[kk + 3u][ty +  0u]; u0 = fma(w, xv0, u0); u4 = fma(w, xv1, u4);
+                        w = s_wu[kk + 3u][ty +  8u]; u1 = fma(w, xv0, u1); u5 = fma(w, xv1, u5);
+                        w = s_wu[kk + 3u][ty + 16u]; u2 = fma(w, xv0, u2); u6 = fma(w, xv1, u6);
+                        w = s_wu[kk + 3u][ty + 24u]; u3 = fma(w, xv0, u3); u7 = fma(w, xv1, u7);
+                    }
+                }
+            }
+            subgroupMemoryBarrierShared();
+        }
+
+        uint r0 = r_base + ty;
+        if (tx < count) {
+            uint yb = s_ybase[tx];
+            if (r0       < N) a[yb + r0      ] = moe_act(g0, u0);
+            if (r0 +  8u < N) a[yb + r0 +  8u] = moe_act(g1, u1);
+            if (r0 + 16u < N) a[yb + r0 + 16u] = moe_act(g2, u2);
+            if (r0 + 24u < N) a[yb + r0 + 24u] = moe_act(g3, u3);
+        }
+        if ((tx + 8u) < count) {
+            uint yb = s_ybase[tx + 8u];
+            if (r0       < N) a[yb + r0      ] = moe_act(g4, u4);
+            if (r0 +  8u < N) a[yb + r0 +  8u] = moe_act(g5, u5);
+            if (r0 + 16u < N) a[yb + r0 + 16u] = moe_act(g6, u6);
+            if (r0 + 24u < N) a[yb + r0 + 24u] = moe_act(g7, u7);
+        }
+    } else if (mode == 3u) {
+        // --- MODE 3: 2D-Tiled expert-grouped down -> moe_down_tmp (BN=32, BM=16, BK=32) ---
+        // Dispatch: gx = (N + 31) >> 5 (64), gy = n_groups, gz = 1, local_size = (64, 1, 1)
+        uint r_base = r * 32u;
+        if (r_base >= N || gy >= n_hits) {
+            return;
+        }
+        uint dbase     = slot_idx + gy * 4u;
+        uint cur_slot  = floatBitsToUint(a[dbase + 0u]);
+        uint start_idx = floatBitsToUint(a[dbase + 1u]);
+        uint count     = min(floatBitsToUint(a[dbase + 2u]), 16u);
+        if (count == 0u) {
+            return;
+        }
+
+        if (tid < 16u) {
+            uint m_clamped = (tid < count) ? tid : 0u;
+            uint hbase     = hit_list_off + (start_idx + m_clamped) * 4u;
+            uint hit_idx   = floatBitsToUint(a[hbase + 1u]);
+            s_xbase4[tid]  = (x_off + hit_idx * x_stride) >> 2u;
+            s_ybase[tid]   = y_off + hit_idx * y_stride;
+            s_weight[tid]  = a[hbase + 3u];
+        }
+        memoryBarrierShared();
+        subgroupMemoryBarrierShared();
+
+        bool two_tok = (count > 8u);
+
+        uint tx = tid & 7u;         // 0..7: tokens m = tx and (if count > 8) tx + 8
+        uint ty = tid >> 3u;        // 0..7: 4 rows r_local = ty + {0, 8, 16, 24}
+
+        uint xm          = ty;      // 0..7 token for X load (and xm + 8u for tokens 8..15)
+        uint xk4         = tx;      // 0..7 vec4 within BK=32
+        uint x_base4_l0  = s_xbase4[xm] + xk4;
+        uint x_base4_l1  = s_xbase4[xm + 8u] + xk4;
+        uint xk_base     = xk4 << 2u;
+
+        uint w_row_local = tid >> 1u; // 0..31
+        uint w_half      = tid & 1u;  // 0 -> j=0,1 (k_sub 0..15); 1 -> j=2,3 (k_sub 16..31)
+        uint w_row       = r_base + w_row_local;
+        bool w_valid     = (w_row < N);
+        uint w_k_base    = w_half << 4u;
+        uint w_j0        = w_half << 1u;
+
+        uint d_row = cur_slot * EXP_STRIDE_W + EXP_DOWN_OFF_W + w_row * row_words;
+
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+        for (uint k = 0u; k < K; k += 32u) {
+            uint k4 = k >> 2u;
+            // Cooperative X load: first 8 tokens x 32 floats = 64 vec4
+            vec4 xv = a4[x_base4_l0 + k4];
+            s_x[xk_base + 0u][xm] = xv.x;
+            s_x[xk_base + 1u][xm] = xv.y;
+            s_x[xk_base + 2u][xm] = xv.z;
+            s_x[xk_base + 3u][xm] = xv.w;
+
+            if (two_tok) {
+                // Cooperative X load: second 8 tokens x 32 floats = 64 vec4
+                vec4 xv_hi = a4[x_base4_l1 + k4];
+                s_x[xk_base + 0u][xm + 8u] = xv_hi.x;
+                s_x[xk_base + 1u][xm + 8u] = xv_hi.y;
+                s_x[xk_base + 2u][xm + 8u] = xv_hi.z;
+                s_x[xk_base + 3u][xm + 8u] = xv_hi.w;
+            }
+
+            // Cooperative W_down load & Q4_0 dequant: 32 rows x 32 weights
+            if (w_valid) {
+                uint blk   = k >> 5u;
+                uint s_idx = blk >> 1u;
+                uint w_off = (blk << 2u) + w_j0;
+
+                vec2 sc = unpackHalf2x16(ec[d_row + q_words + s_idx]);
+                float d = ((blk & 1u) == 0u) ? sc.x : sc.y;
+
+                vec4 w0, w1;
+                unpack_q4_8_scaled(ec[d_row + w_off], d, w0, w1);
+                s_wg[w_k_base + 0u][w_row_local] = w0.x;
+                s_wg[w_k_base + 1u][w_row_local] = w0.y;
+                s_wg[w_k_base + 2u][w_row_local] = w0.z;
+                s_wg[w_k_base + 3u][w_row_local] = w0.w;
+                s_wg[w_k_base + 4u][w_row_local] = w1.x;
+                s_wg[w_k_base + 5u][w_row_local] = w1.y;
+                s_wg[w_k_base + 6u][w_row_local] = w1.z;
+                s_wg[w_k_base + 7u][w_row_local] = w1.w;
+
+                unpack_q4_8_scaled(ec[d_row + w_off + 1u], d, w0, w1);
+                s_wg[w_k_base +  8u][w_row_local] = w0.x;
+                s_wg[w_k_base +  9u][w_row_local] = w0.y;
+                s_wg[w_k_base + 10u][w_row_local] = w0.z;
+                s_wg[w_k_base + 11u][w_row_local] = w0.w;
+                s_wg[w_k_base + 12u][w_row_local] = w1.x;
+                s_wg[w_k_base + 13u][w_row_local] = w1.y;
+                s_wg[w_k_base + 14u][w_row_local] = w1.z;
+                s_wg[w_k_base + 15u][w_row_local] = w1.w;
+            }
+            memoryBarrierShared();
+            subgroupMemoryBarrierShared();
+
+            if (!two_tok) {
+                for (uint kk = 0u; kk < 32u; kk += 4u) {
+                    float xv0 = s_x[kk + 0u][tx];
+                    acc0 = fma(s_wg[kk + 0u][ty +  0u], xv0, acc0);
+                    acc1 = fma(s_wg[kk + 0u][ty +  8u], xv0, acc1);
+                    acc2 = fma(s_wg[kk + 0u][ty + 16u], xv0, acc2);
+                    acc3 = fma(s_wg[kk + 0u][ty + 24u], xv0, acc3);
+
+                    float xv1 = s_x[kk + 1u][tx];
+                    acc0 = fma(s_wg[kk + 1u][ty +  0u], xv1, acc0);
+                    acc1 = fma(s_wg[kk + 1u][ty +  8u], xv1, acc1);
+                    acc2 = fma(s_wg[kk + 1u][ty + 16u], xv1, acc2);
+                    acc3 = fma(s_wg[kk + 1u][ty + 24u], xv1, acc3);
+
+                    float xv2 = s_x[kk + 2u][tx];
+                    acc0 = fma(s_wg[kk + 2u][ty +  0u], xv2, acc0);
+                    acc1 = fma(s_wg[kk + 2u][ty +  8u], xv2, acc1);
+                    acc2 = fma(s_wg[kk + 2u][ty + 16u], xv2, acc2);
+                    acc3 = fma(s_wg[kk + 2u][ty + 24u], xv2, acc3);
+
+                    float xv3 = s_x[kk + 3u][tx];
+                    acc0 = fma(s_wg[kk + 3u][ty +  0u], xv3, acc0);
+                    acc1 = fma(s_wg[kk + 3u][ty +  8u], xv3, acc1);
+                    acc2 = fma(s_wg[kk + 3u][ty + 16u], xv3, acc2);
+                    acc3 = fma(s_wg[kk + 3u][ty + 24u], xv3, acc3);
+                }
+            } else {
+                for (uint kk = 0u; kk < 32u; kk += 4u) {
+                    {
+                        float xv0 = s_x[kk + 0u][tx];
+                        float xv1 = s_x[kk + 0u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 0u][ty +  0u]; acc0 = fma(w, xv0, acc0); acc4 = fma(w, xv1, acc4);
+                        w = s_wg[kk + 0u][ty +  8u]; acc1 = fma(w, xv0, acc1); acc5 = fma(w, xv1, acc5);
+                        w = s_wg[kk + 0u][ty + 16u]; acc2 = fma(w, xv0, acc2); acc6 = fma(w, xv1, acc6);
+                        w = s_wg[kk + 0u][ty + 24u]; acc3 = fma(w, xv0, acc3); acc7 = fma(w, xv1, acc7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 1u][tx];
+                        float xv1 = s_x[kk + 1u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 1u][ty +  0u]; acc0 = fma(w, xv0, acc0); acc4 = fma(w, xv1, acc4);
+                        w = s_wg[kk + 1u][ty +  8u]; acc1 = fma(w, xv0, acc1); acc5 = fma(w, xv1, acc5);
+                        w = s_wg[kk + 1u][ty + 16u]; acc2 = fma(w, xv0, acc2); acc6 = fma(w, xv1, acc6);
+                        w = s_wg[kk + 1u][ty + 24u]; acc3 = fma(w, xv0, acc3); acc7 = fma(w, xv1, acc7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 2u][tx];
+                        float xv1 = s_x[kk + 2u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 2u][ty +  0u]; acc0 = fma(w, xv0, acc0); acc4 = fma(w, xv1, acc4);
+                        w = s_wg[kk + 2u][ty +  8u]; acc1 = fma(w, xv0, acc1); acc5 = fma(w, xv1, acc5);
+                        w = s_wg[kk + 2u][ty + 16u]; acc2 = fma(w, xv0, acc2); acc6 = fma(w, xv1, acc6);
+                        w = s_wg[kk + 2u][ty + 24u]; acc3 = fma(w, xv0, acc3); acc7 = fma(w, xv1, acc7);
+                    }
+                    {
+                        float xv0 = s_x[kk + 3u][tx];
+                        float xv1 = s_x[kk + 3u][tx + 8u];
+                        float w;
+                        w = s_wg[kk + 3u][ty +  0u]; acc0 = fma(w, xv0, acc0); acc4 = fma(w, xv1, acc4);
+                        w = s_wg[kk + 3u][ty +  8u]; acc1 = fma(w, xv0, acc1); acc5 = fma(w, xv1, acc5);
+                        w = s_wg[kk + 3u][ty + 16u]; acc2 = fma(w, xv0, acc2); acc6 = fma(w, xv1, acc6);
+                        w = s_wg[kk + 3u][ty + 24u]; acc3 = fma(w, xv0, acc3); acc7 = fma(w, xv1, acc7);
+                    }
+                }
+            }
+            subgroupMemoryBarrierShared();
+        }
+
+        uint r0 = r_base + ty;
+        if (tx < count) {
+            uint  yb = s_ybase[tx];
+            float wt = s_weight[tx];
+            if (r0       < N) a[yb + r0      ] = wt * acc0;
+            if (r0 +  8u < N) a[yb + r0 +  8u] = wt * acc1;
+            if (r0 + 16u < N) a[yb + r0 + 16u] = wt * acc2;
+            if (r0 + 24u < N) a[yb + r0 + 24u] = wt * acc3;
+        }
+        if ((tx + 8u) < count) {
+            uint  yb = s_ybase[tx + 8u];
+            float wt = s_weight[tx + 8u];
+            if (r0       < N) a[yb + r0      ] = wt * acc4;
+            if (r0 +  8u < N) a[yb + r0 +  8u] = wt * acc5;
+            if (r0 + 16u < N) a[yb + r0 + 16u] = wt * acc6;
+            if (r0 + 24u < N) a[yb + r0 + 24u] = wt * acc7;
+        }
+#endif
     }
 }

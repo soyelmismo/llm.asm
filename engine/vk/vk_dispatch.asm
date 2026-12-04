@@ -304,7 +304,7 @@ eng_vk_dispatch_q4_gemm:
     and     r12d, ENG_Q4_FLAG_NO_BARRIER ; bit 30: no_barrier
     mov     r10d, eax
     and     r10d, ENG_Q4_FLAG_ADD_RESIDUAL ; bit 31: add_residual
-    and     eax, 0x3FFFFFFF             ; B = 1..8
+    and     eax, 0x3FFFFFFF             ; B
     or      r10d, r8d                   ; y_stride = N | (add_residual << 31)
 
     mov     rbx, rdi                    ; cmd
@@ -321,35 +321,52 @@ eng_vk_dispatch_q4_gemm:
     jbe     .use_b1
     cmp     eax, 4
     jbe     .use_b4
+    cmp     eax, 16
+    jbe     .use_b8
+
+    ; B >= 17: use tiled B=32 pipeline if registered (non-NULL), else fallback to B8
+    mov     r11, [rel g_disp_pipes]
+    cmp     qword [r11 + ENG_PIPE_Q4_GEMM_B32 * 8], 0
+    je      .use_b8
+    mov     esi, ENG_PIPE_Q4_GEMM_B32
+    lea     r8d, [r8d + 63]
+    shr     r8d, 6                      ; gx = (N + 63) >> 6
+    lea     r10d, [eax + 31]
+    shr     r10d, 5                     ; gz = (B + 31) >> 5
+    jmp     .go
+.use_b8:
     mov     esi, ENG_PIPE_Q4_GEMM_B8
     lea     r8d, [r8d + 31]
-    shr     r8d, 5
+    shr     r8d, 5                      ; gx = (N + 31) >> 5
+    lea     r10d, [eax + 7]
+    shr     r10d, 3                     ; gz = (B + 7) >> 3
     jmp     .go
 .use_b4:
     mov     esi, ENG_PIPE_Q4_GEMM_B4
     lea     r8d, [r8d + 31]
-    shr     r8d, 5
+    shr     r8d, 5                      ; gx = (N + 31) >> 5
+    mov     r10d, 1                     ; gz = 1
     jmp     .go
 .use_b1:
     mov     esi, ENG_PIPE_Q4_GEMM_B1
     lea     r8d, [r8d + 15]
-    shr     r8d, 4
+    shr     r8d, 4                      ; gx = (N + 15) >> 4
+    mov     r10d, 1                     ; gz = 1
 .go:
     mov     rdi, rbx
-    mov     rdx, rsp
+    mov     rdx, rsp                    ; pc (32B at rsp before stack arg push)
     mov     ecx, 32
-    mov     r9d, 1
+    mov     r9d, 1                      ; gy = 1
+    sub     rsp, 16                     ; 16B aligned + stack arg slot for gz
+    mov     [rsp], r10d                 ; gz
     test    r12d, r12d
     jnz     .go_nobarrier
-    call    eng_vk_dispatch
+    call    eng_vk_dispatch_3d
     jmp     .done
 .go_nobarrier:
-    sub     rsp, 16
-    mov     dword [rsp], 1              ; gz = 1
     call    eng_vk_dispatch_3d_nobarrier
-    add     rsp, 16
 .done:
-    add     rsp, 40
+    add     rsp, 56                     ; 16B gz slot + 40B PC frame
     pop     r12
     pop     rbx
     ret
