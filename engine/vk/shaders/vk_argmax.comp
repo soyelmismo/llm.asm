@@ -92,6 +92,6 @@ void main() {
                 bi = idx;
             }
         }
-        rb[b] = bi;
+        rb[b] = (bi == 0xFFFFFFFFu) ? 0u : bi;
     }
 }

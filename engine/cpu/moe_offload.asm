@@ -27,6 +27,74 @@ extern eng_tp_get_n_threads
 global eng_cpu_moe_set_ops
 global eng_cpu_moe_run_misses
 
+; ============================================================================
+; Inline Macros (zero call overhead)
+; ============================================================================
+
+; Compute thread row slice [r0, r1) into r14, r15 for tid in r12, ops in rbp.
+;   %1 = EngMoeOps field offset (EMOE_GU_N8 or EMOE_DN_N2)
+;   %2 = shift bits (3 for multiple-of-8, 1 for multiple-of-2)
+; Clobbers rax, rcx, rdx, r8.
+%macro MOE_CALC_ROW_SLICE 2
+    call    eng_tp_get_n_threads
+    mov     rcx, rax
+    mov     eax, [rbp + %1]
+    imul    rax, r12
+    xor     edx, edx
+    div     rcx
+    shl     rax, %2
+    mov     r14, rax
+
+    lea     rax, [r12 + 1]
+    mov     r8d, [rbp + %1]
+    imul    rax, r8
+    xor     edx, edx
+    div     rcx
+    shl     rax, %2
+    mov     r15, rax
+%endmacro
+
+; Precompute xsum[0..m-1] for grouped expert:
+;   %1 = grp_reg, %2 = scr_base_reg, %3 = idx_reg32, %4 = idx_reg64 (rbp = ops)
+%macro MOE_PRECOMPUTE_GRP_XSUM 4
+    xor     %3, %3
+%%lp:
+    cmp     %3, [%1 + ENG_GRP_M]
+    jae     %%done
+    movzx   eax, byte [%1 + ENG_GRP_B_IDX + %4]
+    imul    rax, [rbp + EMOE_DIM_BYTES]
+    add     rax, [rel moe_job_x_in]
+    mov     rdi, rax
+    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
+    imul    rsi, %4
+    lea     rsi, [%2 + rsi + ENG_SCR_XSUM_OFF]
+    mov     edx, [rbp + EMOE_GU_NB]
+    call    qword [rbp + EMOE_FN_PRECOMPUTE]
+    inc     %3
+    jmp     %%lp
+%%done:
+%endmacro
+
+; Precompute hsum[0..m-1] for grouped expert:
+;   %1 = grp_reg, %2 = scr_base_reg, %3 = idx_reg32, %4 = idx_reg64 (rbp = ops)
+%macro MOE_PRECOMPUTE_GRP_HSUM 4
+    xor     %3, %3
+%%lp:
+    cmp     %3, [%1 + ENG_GRP_M]
+    jae     %%done
+    mov     rdi, [rbp + EMOE_FFN_BYTES]
+    imul    rdi, %4
+    lea     rdi, [%2 + rdi + ENG_SCR_H_OFF]
+    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
+    imul    rsi, %4
+    lea     rsi, [%2 + rsi + ENG_SCR_XSUM_OFF]
+    mov     edx, [rbp + EMOE_DN_NB]
+    call    qword [rbp + EMOE_FN_PRECOMPUTE]
+    inc     %3
+    jmp     %%lp
+%%done:
+%endmacro
+
 section .text
 
 ; ============================================================================
@@ -229,6 +297,7 @@ eng_cpu_moe_run_misses:
 .row_parallel_loop:
     xor     r14d, r14d                  ; g = 0
     mov     r15, [rel moe_grp_count]
+    lea     rbx, [rel moe_tls_scr]      ; shared scratch base for row-parallel
 .rp_grp_lp:
     cmp     r14, r15
     jae     .ret_zero
@@ -264,7 +333,7 @@ eng_cpu_moe_run_misses:
 
     ; Phase 1: precompute xsum -> parallel gate_up + act
     mov     rdi, [rel moe_rp_x_ptr]
-    lea     rsi, [rel moe_tls_scr + ENG_SCR_XSUM_OFF]
+    lea     rsi, [rbx + ENG_SCR_XSUM_OFF]
     mov     edx, [rbp + EMOE_GU_NB]
     call    qword [rbp + EMOE_FN_PRECOMPUTE]
 
@@ -273,8 +342,8 @@ eng_cpu_moe_run_misses:
     call    eng_tp_dispatch_wait
 
     ; Phase 2: precompute hsum -> parallel down + weighted accum
-    lea     rdi, [rel moe_tls_scr + ENG_SCR_H_OFF]
-    lea     rsi, [rel moe_tls_scr + ENG_SCR_XSUM_OFF]
+    lea     rdi, [rbx + ENG_SCR_H_OFF]
+    lea     rsi, [rbx + ENG_SCR_XSUM_OFF]
     mov     edx, [rbp + EMOE_DN_NB]
     call    qword [rbp + EMOE_FN_PRECOMPUTE]
 
@@ -285,45 +354,13 @@ eng_cpu_moe_run_misses:
 
 .rp_grp_multi:
     ; --- Row-parallel m >= 2 ---
-    xor     r13d, r13d
-.rp_xsum_lp:
-    cmp     r13d, [r12 + ENG_GRP_M]
-    jae     .rp_xsum_done
-    movzx   eax, byte [r12 + ENG_GRP_B_IDX + r13]
-    imul    rax, [rbp + EMOE_DIM_BYTES]
-    add     rax, [rel moe_job_x_in]
-    mov     rdi, rax
-    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
-    imul    rsi, r13
-    lea     rdx, [rel moe_tls_scr + ENG_SCR_XSUM_OFF]
-    add     rsi, rdx
-    mov     edx, [rbp + EMOE_GU_NB]
-    call    qword [rbp + EMOE_FN_PRECOMPUTE]
-    inc     r13d
-    jmp     .rp_xsum_lp
-.rp_xsum_done:
+    MOE_PRECOMPUTE_GRP_XSUM r12, rbx, r13d, r13
 
     mov     dword [rel moe_tp_mode], 3
     lea     rdi, [rel moe_run_worker_slice]
     call    eng_tp_dispatch_wait
 
-    xor     r13d, r13d
-.rp_hsum_lp:
-    cmp     r13d, [r12 + ENG_GRP_M]
-    jae     .rp_hsum_done
-    mov     rdi, [rbp + EMOE_FFN_BYTES]
-    imul    rdi, r13
-    lea     rax, [rel moe_tls_scr + ENG_SCR_H_OFF]
-    add     rdi, rax
-    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
-    imul    rsi, r13
-    lea     rax, [rel moe_tls_scr + ENG_SCR_XSUM_OFF]
-    add     rsi, rax
-    mov     edx, [rbp + EMOE_DN_NB]
-    call    qword [rbp + EMOE_FN_PRECOMPUTE]
-    inc     r13d
-    jmp     .rp_hsum_lp
-.rp_hsum_done:
+    MOE_PRECOMPUTE_GRP_HSUM r12, rbx, r13d, r13
 
     mov     dword [rel moe_tp_mode], 4
     lea     rdi, [rel moe_run_worker_slice]
@@ -502,22 +539,7 @@ moe_rws_done:
 
 ; --- Row-parallel m == 1 Phase 1 (gate_up + act) ---
 moe_rp_phase1_gu:
-    call    eng_tp_get_n_threads
-    mov     rcx, rax
-    mov     eax, [rbp + EMOE_GU_N8]
-    imul    rax, r12
-    xor     edx, edx
-    div     rcx
-    shl     rax, 3
-    mov     r14, rax                    ; r0 (multiple of 8)
-
-    lea     rax, [r12 + 1]
-    mov     r8d, [rbp + EMOE_GU_N8]
-    imul    rax, r8
-    xor     edx, edx
-    div     rcx
-    shl     rax, 3
-    mov     r15, rax                    ; r1 (multiple of 8)
+    MOE_CALC_ROW_SLICE EMOE_GU_N8, 3
     mov     rbx, r15
     sub     rbx, r14                    ; chunk
 
@@ -540,22 +562,7 @@ moe_rp_phase1_gu:
 
 ; --- Row-parallel m == 1 Phase 2 (down + weighted accum) ---
 moe_rp_phase2_dn:
-    call    eng_tp_get_n_threads
-    mov     rcx, rax
-    mov     eax, [rbp + EMOE_DN_N2]
-    imul    rax, r12
-    xor     edx, edx
-    div     rcx
-    shl     rax, 1
-    mov     r14, rax
-
-    lea     rax, [r12 + 1]
-    mov     r8d, [rbp + EMOE_DN_N2]
-    imul    rax, r8
-    xor     edx, edx
-    div     rcx
-    shl     rax, 1
-    mov     r15, rax
+    MOE_CALC_ROW_SLICE EMOE_DN_N2, 1
 
     mov     rdi, [rel moe_rp_exp_ptr]
     lea     rsi, [rel moe_tls_scr]
@@ -568,22 +575,7 @@ moe_rp_phase2_dn:
 
 ; --- Row-parallel m >= 2 Phase 3 (grouped gate_up + act) ---
 moe_rp_phase3_gu_grp:
-    call    eng_tp_get_n_threads
-    mov     rcx, rax
-    mov     eax, [rbp + EMOE_GU_N8]
-    imul    rax, r12
-    xor     edx, edx
-    div     rcx
-    shl     rax, 3
-    mov     r14, rax
-
-    lea     rax, [r12 + 1]
-    mov     r8d, [rbp + EMOE_GU_N8]
-    imul    rax, r8
-    xor     edx, edx
-    div     rcx
-    shl     rax, 3
-    mov     r15, rax
+    MOE_CALC_ROW_SLICE EMOE_GU_N8, 3
     mov     rbx, r15
     sub     rbx, r14
 
@@ -616,22 +608,7 @@ moe_rp_phase3_gu_grp:
 
 ; --- Row-parallel m >= 2 Phase 4 (grouped down) ---
 moe_rp_phase4_dn_grp:
-    call    eng_tp_get_n_threads
-    mov     rcx, rax
-    mov     eax, [rbp + EMOE_DN_N2]
-    imul    rax, r12
-    xor     edx, edx
-    div     rcx
-    shl     rax, 1
-    mov     r14, rax
-
-    lea     rax, [r12 + 1]
-    mov     r8d, [rbp + EMOE_DN_N2]
-    imul    rax, r8
-    xor     edx, edx
-    div     rcx
-    shl     rax, 1
-    mov     r15, rax
+    MOE_CALC_ROW_SLICE EMOE_DN_N2, 1
 
     mov     rdi, [rel moe_rp_exp_ptr]
     mov     rsi, [rel moe_rp_grp_ptr]
@@ -725,26 +702,9 @@ moe_run_grouped_expert:
     mov     r14, rdx                    ; tls_y_base
     mov     r15, rcx                    ; scratch_ptr
     mov     rbp, [rel moe_ops_ptr]
-    mov     eax, [r13 + ENG_GRP_M]
-    mov     [rsp + 0], eax              ; m
 
     ; Step 1: precompute xsum[0..m-1]
-    xor     ebx, ebx
-.ge_xsum_lp:
-    cmp     ebx, [rsp + 0]
-    jae     .ge_xsum_done
-    movzx   eax, byte [r13 + ENG_GRP_B_IDX + rbx]
-    imul    rax, [rbp + EMOE_DIM_BYTES]
-    add     rax, [rel moe_job_x_in]
-    mov     rdi, rax
-    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
-    imul    rsi, rbx
-    lea     rsi, [r15 + rsi + ENG_SCR_XSUM_OFF]
-    mov     edx, [rbp + EMOE_GU_NB]
-    call    qword [rbp + EMOE_FN_PRECOMPUTE]
-    inc     ebx
-    jmp     .ge_xsum_lp
-.ge_xsum_done:
+    MOE_PRECOMPUTE_GRP_XSUM r13, r15, ebx, rbx
 
     ; Step 2: grouped gate_up
     mov     rdi, r12
@@ -758,7 +718,7 @@ moe_run_grouped_expert:
     ; Step 3: activation for k = 0..m-1
     xor     ebx, ebx
 .ge_act_lp:
-    cmp     ebx, [rsp + 0]
+    cmp     ebx, [r13 + ENG_GRP_M]
     jae     .ge_act_done
     mov     rax, [rbp + EMOE_FFN_BYTES]
     imul    rax, rbx
@@ -772,21 +732,7 @@ moe_run_grouped_expert:
 .ge_act_done:
 
     ; Step 4: precompute hsum[0..m-1]
-    xor     ebx, ebx
-.ge_hsum_lp:
-    cmp     ebx, [rsp + 0]
-    jae     .ge_hsum_done
-    mov     rdi, [rbp + EMOE_FFN_BYTES]
-    imul    rdi, rbx
-    lea     rdi, [r15 + rdi + ENG_SCR_H_OFF]
-    mov     rsi, [rbp + EMOE_XSUM_STRIDE]
-    imul    rsi, rbx
-    lea     rsi, [r15 + rsi + ENG_SCR_XSUM_OFF]
-    mov     edx, [rbp + EMOE_DN_NB]
-    call    qword [rbp + EMOE_FN_PRECOMPUTE]
-    inc     ebx
-    jmp     .ge_hsum_lp
-.ge_hsum_done:
+    MOE_PRECOMPUTE_GRP_HSUM r13, r15, ebx, rbx
 
     ; Step 5: grouped down
     mov     rdi, r12

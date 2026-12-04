@@ -6,14 +6,15 @@
 ;   void  eng_vk_disp_bind(VkCtx *vkctx [rdi], VkPipelineLayout playout [rsi],
 ;                          VkDescriptorSet *dset_ptr [rdx], VkPipeline *pipes [rcx])
 ;   int64 eng_vk_cmd_begin(VkCommandBuffer cmd [rdi])
+;   int64 eng_vk_cmd_begin_flags(VkCommandBuffer cmd [rdi], uint32 flags [esi])
 ;   void  eng_vk_cmd_copy(VkCommandBuffer cmd [rdi], VkBuffer src [rsi],
 ;                         uint64 src_off [rdx], VkBuffer dst [rcx],
 ;                         uint64 dst_off [r8], uint64 size [r9])
 ;   int64 eng_vk_submit_async(VkCommandBuffer cmd [rdi])
 ;   int64 eng_vk_wait_fence(void)
-;   void  eng_vk_barrier(VkCommandBuffer cmd [rdi], uint32 src_stage [esi],
-;                        uint32 dst_stage [edx], uint32 src_acc [ecx],
-;                        uint32 dst_acc [r8d])
+;   void  eng_vk_dispatch_3d_nobarrier(VkCommandBuffer cmd [rdi], uint32 pipe_idx [esi],
+;                                      const void *pc [rdx], uint32 pc_bytes [ecx],
+;                                      uint32 gx [r8d], uint32 gy [r9d], uint32 gz [rsp+8])
 ;   void  eng_vk_dispatch(VkCommandBuffer cmd [rdi], uint32 pipe_idx [esi],
 ;                         const void *pc [rdx], uint32 pc_bytes [ecx],
 ;                         uint32 gx [r8d], uint32 gy [r9d])
@@ -28,6 +29,10 @@
 ;                                 uint32 out_off [edx], uint32 w_off [ecx],
 ;                                 uint32 B [r8d], uint32 dim [r9d],
 ;                                 uint32 eps_bits [rsp+8])
+;   void  eng_vk_dispatch_lmhead_argmax(VkCommandBuffer cmd [rdi], uint32 w_off [esi],
+;                                       uint32 x_off [edx], uint32 pairs_off [ecx],
+;                                       uint32 vocab_size [r8d], uint32 dim [r9d],
+;                                       uint32 B [rsp+8])
 ; ============================================================================
 
 bits 64
@@ -36,7 +41,6 @@ default rel
 %include "vk_constants.inc"
 %include "vk_dispatch.inc"
 
-extern vkrt_barrier
 extern vkrt_barrier_compute
 extern vkResetCommandBuffer
 extern vkBeginCommandBuffer
@@ -51,14 +55,16 @@ extern vkWaitForFences
 
 global eng_vk_disp_bind
 global eng_vk_cmd_begin
+global eng_vk_cmd_begin_flags
 global eng_vk_cmd_copy
 global eng_vk_submit_async
 global eng_vk_wait_fence
-global eng_vk_barrier
+global eng_vk_dispatch_3d_nobarrier
 global eng_vk_dispatch
 global eng_vk_dispatch_3d
 global eng_vk_dispatch_q4_gemm
 global eng_vk_dispatch_rmsnorm
+global eng_vk_dispatch_lmhead_argmax
 
 section .text
 
@@ -74,12 +80,20 @@ eng_vk_disp_bind:
 
 ; ============================================================================
 ; int64 eng_vk_cmd_begin(VkCommandBuffer cmd [rdi])
-; Resets cmd, begins recording with ONE_TIME_SUBMIT_BIT, binds descriptor set 0.
+; int64 eng_vk_cmd_begin_flags(VkCommandBuffer cmd [rdi], uint32 flags [esi])
+; Resets cmd, begins recording with flags (ONE_TIME_SUBMIT_BIT for cmd_begin),
+; and binds descriptor set 0.
 ; ============================================================================
 eng_vk_cmd_begin:
+    mov     esi, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    ; fallthrough to eng_vk_cmd_begin_flags
+
+eng_vk_cmd_begin_flags:
     push    rbx
-    sub     rsp, 32                     ; 1 push + 32B -> 16B aligned
-    mov     rbx, rdi
+    push    r12
+    sub     rsp, 40                     ; 2 pushes + 40B -> 16B aligned
+    mov     rbx, rdi                    ; cmd
+    mov     r12d, esi                   ; flags
 
     xor     esi, esi
     call    vkResetCommandBuffer wrt ..plt
@@ -88,7 +102,7 @@ eng_vk_cmd_begin:
 
     ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
     mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
-    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     [rsp + VK_CMD_BUF_BI_FLAGS], r12d
     mov     rdi, rbx
     mov     rsi, rsp
     call    vkBeginCommandBuffer wrt ..plt
@@ -112,7 +126,8 @@ eng_vk_cmd_begin:
 .fail:
     mov     rax, -1
 .done:
-    add     rsp, 32
+    add     rsp, 40
+    pop     r12
     pop     rbx
     ret
 
@@ -197,67 +212,12 @@ eng_vk_wait_fence:
     ret
 
 ; ============================================================================
-; void eng_vk_barrier(cmd [rdi], src_stage [esi], dst_stage [edx],
-;                     src_acc [ecx], dst_acc [r8d])
+; void eng_vk_dispatch_3d_nobarrier(cmd [rdi], pipe_idx [esi], pc [rdx],
+;                                   pc_bytes [ecx], gx [r8d], gy [r9d],
+;                                   gz [rsp+8])
+; Unified bind + push constants + vkCmdDispatch core (no trailing barrier).
 ; ============================================================================
-eng_vk_barrier:
-    jmp     vkrt_barrier
-
-; ============================================================================
-; void eng_vk_dispatch(cmd [rdi], pipe_idx [esi], pc [rdx], pc_bytes [ecx],
-;                      gx [r8d], gy [r9d])
-; ============================================================================
-eng_vk_dispatch:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    mov     rbx, rdi                    ; cmd
-    mov     r12d, esi                   ; pipe_idx
-    mov     r13, rdx                    ; pc
-    mov     r14d, ecx                   ; pc_bytes
-    mov     r15d, r8d                   ; gx
-    push    r9                          ; save gy
-    sub     rsp, 8                      ; 6 pushes + 8B -> 16B aligned
-
-    mov     rax, [rel g_disp_pipes]
-    mov     rdi, rbx
-    mov     esi, VK_PIPELINE_BIND_POINT_COMPUTE
-    mov     rdx, [rax + r12 * 8]
-    call    vkCmdBindPipeline wrt ..plt
-
-    mov     rdi, rbx
-    mov     rsi, [rel g_disp_playout]
-    mov     edx, VK_SHADER_STAGE_COMPUTE_BIT
-    xor     ecx, ecx
-    mov     r8d, r14d
-    mov     r9, r13
-    call    vkCmdPushConstants wrt ..plt
-
-    mov     rdi, rbx
-    mov     esi, r15d
-    mov     edx, [rsp + 8]              ; gy
-    mov     ecx, 1                      ; gz = 1
-    call    vkCmdDispatch wrt ..plt
-
-    mov     rdi, rbx
-    call    vkrt_barrier_compute
-
-    add     rsp, 8
-    pop     r9
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; ============================================================================
-; void eng_vk_dispatch_3d(cmd [rdi], pipe_idx [esi], pc [rdx], pc_bytes [ecx],
-;                         gx [r8d], gy [r9d], gz [rsp+8])
-; ============================================================================
-eng_vk_dispatch_3d:
+eng_vk_dispatch_3d_nobarrier:
     mov     r10d, [rsp + 8]             ; gz
     push    rbx
     push    r12
@@ -266,12 +226,12 @@ eng_vk_dispatch_3d:
     push    r15
     push    rbp
     sub     rsp, 24                     ; 6 pushes + 24B -> 16B aligned
-    mov     rbx, rdi
-    mov     r12d, esi
-    mov     r13, rdx
-    mov     r14d, ecx
-    mov     r15d, r8d
-    mov     ebp, r9d
+    mov     rbx, rdi                    ; cmd
+    mov     r12d, esi                   ; pipe_idx
+    mov     r13, rdx                    ; pc
+    mov     r14d, ecx                   ; pc_bytes
+    mov     r15d, r8d                   ; gx
+    mov     ebp, r9d                    ; gy
     mov     [rsp + 0], r10d             ; gz
 
     mov     rax, [rel g_disp_pipes]
@@ -294,9 +254,6 @@ eng_vk_dispatch_3d:
     mov     ecx, [rsp + 0]
     call    vkCmdDispatch wrt ..plt
 
-    mov     rdi, rbx
-    call    vkrt_barrier_compute
-
     add     rsp, 24
     pop     rbp
     pop     r15
@@ -307,20 +264,47 @@ eng_vk_dispatch_3d:
     ret
 
 ; ============================================================================
+; void eng_vk_dispatch(cmd [rdi], pipe_idx [esi], pc [rdx], pc_bytes [ecx],
+;                      gx [r8d], gy [r9d])
+; void eng_vk_dispatch_3d(cmd [rdi], pipe_idx [esi], pc [rdx], pc_bytes [ecx],
+;                         gx [r8d], gy [r9d], gz [rsp+8])
+; Share eng_vk_dispatch_3d_nobarrier core + trailing compute barrier.
+; ============================================================================
+eng_vk_dispatch:
+    mov     r10d, 1                     ; gz = 1
+    jmp     _eng_vk_dispatch_3d_barrier
+
+eng_vk_dispatch_3d:
+    mov     r10d, [rsp + 8]             ; gz
+_eng_vk_dispatch_3d_barrier:
+    push    rbx                         ; 1 push -> 16B aligned
+    mov     rbx, rdi                    ; save cmd
+    sub     rsp, 16                     ; 16B aligned + stack arg slot for gz
+    mov     [rsp], r10d
+    call    eng_vk_dispatch_3d_nobarrier
+    add     rsp, 16
+    mov     rdi, rbx
+    pop     rbx
+    jmp     vkrt_barrier_compute
+
+; ============================================================================
 ; void eng_vk_dispatch_q4_gemm(cmd [rdi], w_off [esi], x_off [edx],
 ;                              y_off [ecx], N [r8d], K [r9d],
 ;                              B_and_flags [rsp+8])
 ; Bit 31 of B_and_flags = add_residual flag (R14 improvement in vk_q4_gemm.comp).
+; Bit 30 of B_and_flags = no_barrier flag (omit trailing compute barrier).
 ; ============================================================================
 eng_vk_dispatch_q4_gemm:
-    mov     eax, [rsp + 8]              ; B | (add_residual << 31)
+    mov     eax, [rsp + 8]              ; B | (add_residual << 31) | (no_barrier << 30)
     push    rbx
     push    r12
     sub     rsp, 40                     ; 2 pushes + 40B -> 16B aligned
 
+    mov     r12d, eax
+    and     r12d, ENG_Q4_FLAG_NO_BARRIER ; bit 30: no_barrier
     mov     r10d, eax
-    and     eax, 0x7FFFFFFF             ; B = 1..8
-    and     r10d, 0x80000000            ; add_residual bit
+    and     r10d, ENG_Q4_FLAG_ADD_RESIDUAL ; bit 31: add_residual
+    and     eax, 0x3FFFFFFF             ; B = 1..8
     or      r10d, r8d                   ; y_stride = N | (add_residual << 31)
 
     mov     rbx, rdi                    ; cmd
@@ -355,8 +339,16 @@ eng_vk_dispatch_q4_gemm:
     mov     rdx, rsp
     mov     ecx, 32
     mov     r9d, 1
+    test    r12d, r12d
+    jnz     .go_nobarrier
     call    eng_vk_dispatch
-
+    jmp     .done
+.go_nobarrier:
+    sub     rsp, 16
+    mov     dword [rsp], 1              ; gz = 1
+    call    eng_vk_dispatch_3d_nobarrier
+    add     rsp, 16
+.done:
     add     rsp, 40
     pop     r12
     pop     rbx
@@ -388,6 +380,85 @@ eng_vk_dispatch_rmsnorm:
     call    eng_vk_dispatch             ; gx = r8d = B, gy = 1
 
     add     rsp, 56
+    ret
+
+; ============================================================================
+; void eng_vk_dispatch_lmhead_argmax(VkCommandBuffer cmd [rdi],
+;                                    uint32 w_off [esi], uint32 x_off [edx],
+;                                    uint32 pairs_off [ecx],
+;                                    uint32 vocab_size [r8d], uint32 dim [r9d],
+;                                    uint32 B [rsp+8])
+; Dispatches fused LM-head + WG argmax (ENG_PIPE_LMHEAD_B1/B4/B8) followed by
+; batched pair reduction (ENG_PIPE_ARGMAX_PAIRS -> readback_buf[0..B-1]).
+; ============================================================================
+eng_vk_dispatch_lmhead_argmax:
+    mov     r10d, [rsp + 8]             ; B
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 40                     ; 4 pushes + 40B -> 16B aligned (32B PC + 8B pad)
+
+    mov     rbx, rdi                    ; cmd
+    mov     r12d, ecx                   ; pairs_off
+    mov     r13d, r10d                  ; B
+
+    mov     [rsp + 0], esi              ; w_off
+    mov     [rsp + 4], edx              ; x_off
+    mov     [rsp + 8], ecx              ; y_off (pairs_off)
+    mov     [rsp + 12], r8d             ; N = vocab_size
+    mov     [rsp + 16], r9d             ; K = dim
+    mov     [rsp + 20], r10d            ; batch = B
+    mov     [rsp + 24], r9d             ; x_stride = dim
+
+    cmp     r10d, 1
+    jbe     .lm_b1
+    cmp     r10d, 4
+    jbe     .lm_b4
+    ; B = 5..8 -> ENG_PIPE_LMHEAD_B8 (32 rows/WG)
+    mov     esi, ENG_PIPE_LMHEAD_B8
+    jmp     .lm_32rows
+.lm_b4:
+    ; B = 2..4 -> ENG_PIPE_LMHEAD_B4 (32 rows/WG)
+    mov     esi, ENG_PIPE_LMHEAD_B4
+.lm_32rows:
+    lea     r8d, [r8d + 31]
+    shr     r8d, 5
+    jmp     .lm_go
+.lm_b1:
+    ; B = 1 -> ENG_PIPE_LMHEAD_B1 (16 rows/WG)
+    mov     esi, ENG_PIPE_LMHEAD_B1
+    lea     r8d, [r8d + 15]
+    shr     r8d, 4
+.lm_go:
+    mov     r14d, r8d                   ; save n_pairs
+    lea     eax, [r8d * 2]
+    mov     [rsp + 28], eax             ; y_stride = n_pairs * 2
+
+    mov     rdi, rbx
+    mov     rdx, rsp
+    mov     ecx, 32
+    mov     r9d, 1
+    call    eng_vk_dispatch
+
+    ; Final Batched Pair Argmax -> readback_buf[0..B-1]
+    mov     [rsp + 0], r12d             ; pairs_off
+    mov     [rsp + 4], r14d             ; n_pairs
+    mov     [rsp + 8], r13d             ; batch = B
+
+    mov     rdi, rbx
+    mov     esi, ENG_PIPE_ARGMAX_PAIRS
+    mov     rdx, rsp
+    mov     ecx, 12
+    mov     r8d, r13d                   ; gx = B
+    mov     r9d, 1
+    call    eng_vk_dispatch
+
+    add     rsp, 40
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 
 section .bss

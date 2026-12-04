@@ -56,38 +56,6 @@
 %endif
 %endmacro
 
-; Scalar single variants
-; dst = dst + a * b            (scratch = tmp, may alias a)
-%macro VFMADD231SS 4
-%if AVX1
-    vmulss  %4, %2, %3
-    vaddss  %1, %1, %4
-%else
-    vfmadd231ss %1, %2, %3
-%endif
-%endmacro
-
-; dst = dst - a * b            (scratch = tmp, may alias a)
-%macro VFNMADD231SS 4
-%if AVX1
-    vmulss  %4, %2, %3
-    vsubss  %1, %1, %4
-%else
-    vfnmadd231ss %1, %2, %3
-%endif
-%endmacro
-
-; Packed double variant (256-bit / 128-bit)
-; dst = dst + a * b            (scratch = tmp, may alias a)
-%macro VFMADD231PD 4
-%if AVX1
-    vmulpd  %4, %2, %3
-    vaddpd  %1, %1, %4
-%else
-    vfmadd231pd %1, %2, %3
-%endif
-%endmacro
-
 ; Scalar double variants
 %macro VFMADD231SD 4
 %if AVX1
@@ -116,34 +84,6 @@
 %endif
 %endmacro
 
-; Software fp16 -> fp32 for 4 halves in the low 64 bits of an xmm register
-; (replacement for F16C vcvtph2ps xmm, xmm). Exact for zero, subnormal and
-; normal halves (shift into fp32 position, then scale by 2^112, which also
-; turns fp16 subnormals into the right normal fp32 value). Inf/NaN are not
-; produced; Q8_0 block scales never hold them.
-;   %1 = xmm in/out, %2 = xmm scratch
-; Needs 16-byte constants f16_sign_mask (4x 0x00008000) and f16_magic
-; (4x 0x77800000 = 2^112) in the including file.
-%macro CVTPH2PS_SW 2
-    vpmovzxwd %1, %1                    ; 4x u16 -> 4x u32 (SSE4.1)
-    vpand   %2, %1, [rel f16_sign_mask] ; sign bit
-    vpxor   %1, %1, %2                  ; |h|
-    vpslld  %1, %1, 13                  ; exponent + mantissa -> fp32 slots
-    vpslld  %2, %2, 16                  ; sign -> bit 31
-    vmulps  %1, %1, [rel f16_magic]     ; rebias exponent by 2^112
-    vorps   %1, %1, %2
-%endmacro
-
-; fp16 -> fp32 of 4 halves in the low 64 bits of %1 (in place).
-; Hardware F16C when F16C!=0, exact software path when F16C==0.  %2 = xmm scratch.
-%macro CVTPH2PS4 2
-%if F16C
-    vcvtph2ps %1, %1
-%else
-    CVTPH2PS_SW %1, %2
-%endif
-%endmacro
-
 ; Broadcast lane 0 of an xmm register to all 8 lanes of its own ymm register
 ; (AVX2 has vbroadcastss ymm, xmm; AVX1 only allows a memory source).
 ;   %1 = ymmN, %2 = xmmN (same register number)
@@ -153,19 +93,6 @@
     vinsertf128 %1, %1, %2, 1
 %else
     vbroadcastss %1, %2
-%endif
-%endmacro
-
-; Sign-extend 8 int8 at [%3] to 8 int32 in ymm %1 (its low half is xmm %2).
-; AVX2: one vpmovsxbd ymm, qword. AVX1: two 128-bit vpmovsxbd and a lane
-; insert through the xmm scratch %4.   %3 = address expression, no brackets.
-%macro PMOVSXBD8 4
-%if AVX1
-    vpmovsxbd %2, dword [%3]
-    vpmovsxbd %4, dword [%3 + 4]
-    vinsertf128 %1, %1, %4, 1
-%else
-    vpmovsxbd %1, qword [%3]
 %endif
 %endmacro
 

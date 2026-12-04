@@ -1,0 +1,124 @@
+#version 460
+// Shared Polaris 10 (GCN 4 Wave64) Gated Activation Kernel (SwiGLU / GeGLU)
+//   ACT_MODE == 0 (default): SwiGLU in-place: gate = silu(gate) * up
+//     Dispatch: X = ceil(ceil(hidden_dim / 4) / 64), Y = batch, Z = 1
+//     PC (16 B): gate_off, up_off, hidden_dim, stride (0 -> hidden_dim)
+//   ACT_MODE == 1: SwiGLU packed GU -> separate out:
+//     out[b*N + i] = silu(gu[b*2N + i]) * gu[b*2N + N + i]
+//     Dispatch: X = ceil(N / 64), Y = batch, Z = 1
+//     PC (16 B): gu_off, out_off, N, batch
+//   ACT_MODE == 2: GeGLU vec4 strided -> out:
+//     out[b][i] = gelu_tanh(gate[b][i]) * up[b][i]
+//     Dispatch: X = ceil((width / 4) / 256), Y = batch, Z = 1
+//     PC (32 B): gate_off, up_off, out_off, gate_stride, up_stride, out_stride, width, batch
+
+#ifndef ACT_MODE
+#ifdef SWIGLU_PACKED_GU
+#if SWIGLU_PACKED_GU != 0
+#define ACT_MODE 1
+#else
+#define ACT_MODE 0
+#endif
+#else
+#define ACT_MODE 0
+#endif
+#endif
+
+#if ACT_MODE == 1
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 1) buffer ArenaF { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint gu_off;
+    uint out_off;
+    uint N;
+    uint batch;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (i >= N || b >= batch) return;
+    uint gu_base = gu_off + b * (2u * N);
+    float g = a[gu_base + i];
+    float u = a[gu_base + N + i];
+    float silu_g = g / (1.0 + exp(-clamp(g, -88.0, 88.0)));
+    a[out_off + b * N + i] = silu_g * u;
+}
+
+#elif ACT_MODE == 2
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+
+layout(push_constant) uniform PC {
+    uint gate_off;
+    uint up_off;
+    uint out_off;
+    uint gate_stride;
+    uint up_stride;
+    uint out_stride;
+    uint width;        // 10240 (FFN) or 256 (PLE)
+    uint batch;
+};
+
+vec4 gelu_tanh4(vec4 x) {
+    vec4 inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x; // vec4 index
+    uint b = gl_WorkGroupID.y;
+    uint w4 = width >> 2;
+    if (i >= w4 || b >= batch) return;
+
+    vec4 g = a4[(gate_off >> 2) + b * (gate_stride >> 2) + i];
+    vec4 u = a4[(up_off   >> 2) + b * (up_stride   >> 2) + i];
+    a4[(out_off >> 2) + b * (out_stride >> 2) + i] = gelu_tanh4(g) * u;
+}
+
+#else
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 1) buffer Arena  { float a[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4  a4[]; };
+
+layout(push_constant) uniform PC {
+    uint gate_off;
+    uint up_off;
+    uint hidden_dim;
+    uint stride;       // 0 -> hidden_dim
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    uint eff_stride = (stride == 0u) ? hidden_dim : stride;
+
+    if (((hidden_dim | gate_off | up_off | eff_stride) & 3u) == 0u) {
+        uint dim4 = hidden_dim >> 2u;
+        if (i >= dim4) return;
+        uint g4 = (gate_off + b * eff_stride) >> 2u;
+        uint u4 = (up_off   + b * eff_stride) >> 2u;
+        vec4 g = a4[g4 + i];
+        vec4 u = a4[u4 + i];
+        a4[g4 + i] = (g / (vec4(1.0) + exp(-g))) * u;
+    } else {
+        uint base_i = i << 2u;
+        if (base_i >= hidden_dim) return;
+        uint g_base = gate_off + b * eff_stride;
+        uint u_base = up_off   + b * eff_stride;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint idx = base_i + k;
+            if (idx < hidden_dim) {
+                float g = a[g_base + idx];
+                float u = a[u_base + idx];
+                a[g_base + idx] = (g / (1.0 + exp(-g))) * u;
+            }
+        }
+    }
+}
+
+#endif

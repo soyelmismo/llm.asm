@@ -1,0 +1,153 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// vk_attn_res_mix.comp — Generic Depth Attention Residual Mix(blocks, cur, Q)
+//   - M = n_blocks + 1 states in arena_buf (M <= 8), each unweighted RMSNorm (eps=1e-6)
+//   - Dot product with n_q in {1, 3, 4} queries in weights_buf
+//   - Softmax over M states scaled by inv_sqrt_d (1.0 / 48.0 for dim=2304)
+//   - Weighted sum of the NORMALIZED states written to out_off + q * out_q_stride
+// Target: Polaris 10 (Wave64, local_size_x=256, 100% uniform control flow, B <= 8)
+// Dispatch: vkCmdDispatch(cmd, batch, 1, 1)
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4 w4[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+
+layout(push_constant) uniform PC {
+    uint blocks_off;    // +0x00: float offset of blocks[0] in arena_buf (multiple of 4)
+    uint block_stride;  // +0x04: float stride between consecutive blocks (e.g. 8*2304=18432)
+    uint cur_off;       // +0x08: float offset of cur in arena_buf (multiple of 4)
+    uint q_off;         // +0x0C: float/word offset of Q[n_q, dim] in weights_buf (multiple of 4)
+    uint out_off;       // +0x10: float offset of output in arena_buf (multiple of 4)
+    uint out_q_stride;  // +0x14: float stride between query outputs (e.g. 8*2304=18432)
+    uint n_blocks;      // +0x18: number of prior blocks (0..7), M = n_blocks + 1 <= 8
+    uint n_q;           // +0x1C: number of queries (1, 3, or 4)
+    uint dim;           // +0x20: hidden dim (2304, multiple of 4)
+    uint batch;         // +0x24: B (1..8)
+    float eps;          // +0x28: RMSNorm epsilon (1e-6)
+    float inv_sqrt_d;   // +0x2C: softmax scale (1.0 / 48.0)
+}; // 48 bytes (<= 64 B)
+
+shared float s_red[5][8];
+shared float s_inv_rms[8];
+shared float s_score[4][8];
+shared float s_w[4][8];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    if (b >= batch) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint dim4 = dim >> 2u;
+    uint M = min(n_blocks + 1u, 8u);
+
+    uint q0_4 = q_off >> 2u;
+    uint q1_4 = q0_4 + dim4;
+    uint q2_4 = q0_4 + 2u * dim4;
+    uint q3_4 = q0_4 + 3u * dim4;
+
+    // Pass 1: for each state m in 0..M-1, compute RMSNorm inv_rms and dot(norm(x_m), Q_q)
+    for (uint m = 0u; m < M; m++) {
+        uint base4 = (m < n_blocks)
+            ? ((blocks_off + m * block_stride + b * dim) >> 2u)
+            : ((cur_off + b * dim) >> 2u);
+
+        float ss = 0.0;
+        float d0 = 0.0;
+        float d1 = 0.0;
+        float d2 = 0.0;
+        float d3 = 0.0;
+
+        for (uint i = tid; i < dim4; i += 256u) {
+            vec4 v = a4[base4 + i];
+            ss += dot(v, v);
+            d0 += dot(v, w4[q0_4 + i]);
+            if (n_q >= 2u) d1 += dot(v, w4[q1_4 + i]);
+            if (n_q >= 3u) d2 += dot(v, w4[q2_4 + i]);
+            if (n_q >= 4u) d3 += dot(v, w4[q3_4 + i]);
+        }
+
+        float r_ss = subgroupAdd(ss);
+        float r_d0 = subgroupAdd(d0);
+        float r_d1 = subgroupAdd(d1);
+        float r_d2 = subgroupAdd(d2);
+        float r_d3 = subgroupAdd(d3);
+
+        if (gl_SubgroupInvocationID == 0u) {
+            s_red[0][gl_SubgroupID] = r_ss;
+            s_red[1][gl_SubgroupID] = r_d0;
+            s_red[2][gl_SubgroupID] = r_d1;
+            s_red[3][gl_SubgroupID] = r_d2;
+            s_red[4][gl_SubgroupID] = r_d3;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float t_ss = 0.0, t_d0 = 0.0, t_d1 = 0.0, t_d2 = 0.0, t_d3 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                t_ss += s_red[0][s];
+                t_d0 += s_red[1][s];
+                t_d1 += s_red[2][s];
+                t_d2 += s_red[3][s];
+                t_d3 += s_red[4][s];
+            }
+            float inv_rms = inversesqrt(t_ss / float(dim) + eps);
+            s_inv_rms[m] = inv_rms;
+            float sc = inv_rms * inv_sqrt_d;
+            s_score[0][m] = t_d0 * sc;
+            s_score[1][m] = t_d1 * sc;
+            s_score[2][m] = t_d2 * sc;
+            s_score[3][m] = t_d3 * sc;
+        }
+        barrier();
+    }
+
+    // Softmax over M states for each query q in 0..n_q-1, premultiplied by inv_rms[m]
+    if (tid < n_q) {
+        float mx = s_score[tid][0];
+        for (uint m = 1u; m < M; m++) {
+            mx = max(mx, s_score[tid][m]);
+        }
+        float exps[8];
+        float sum_e = 0.0;
+        for (uint m = 0u; m < M; m++) {
+            float e = exp(s_score[tid][m] - mx);
+            exps[m] = e;
+            sum_e += e;
+        }
+        float inv_sum = 1.0 / sum_e;
+        for (uint m = 0u; m < M; m++) {
+            s_w[tid][m] = (exps[m] * inv_sum) * s_inv_rms[m];
+        }
+    }
+    barrier();
+
+    // Pass 2: weighted sum of normalized states (safe even if out_off == cur_off for n_q == 1)
+    uint out4 = (out_off + b * dim) >> 2u;
+    uint out_q_str4 = out_q_stride >> 2u;
+
+    for (uint i = tid; i < dim4; i += 256u) {
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+
+        for (uint m = 0u; m < M; m++) {
+            uint base4 = (m < n_blocks)
+                ? ((blocks_off + m * block_stride + b * dim) >> 2u)
+                : ((cur_off + b * dim) >> 2u);
+            vec4 v = a4[base4 + i];
+            acc0 = fma(vec4(s_w[0][m]), v, acc0);
+            if (n_q >= 2u) acc1 = fma(vec4(s_w[1][m]), v, acc1);
+            if (n_q >= 3u) acc2 = fma(vec4(s_w[2][m]), v, acc2);
+            if (n_q >= 4u) acc3 = fma(vec4(s_w[3][m]), v, acc3);
+        }
+
+        a4[out4 + i] = acc0;
+        if (n_q >= 2u) a4[out4 + out_q_str4 + i] = acc1;
+        if (n_q >= 3u) a4[out4 + 2u * out_q_str4 + i] = acc2;
+        if (n_q >= 4u) a4[out4 + 3u * out_q_str4 + i] = acc3;
+    }
+}

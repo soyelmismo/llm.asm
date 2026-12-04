@@ -18,10 +18,10 @@ import tempfile
 import unittest
 
 
-BINARY = Path(__file__).resolve().parents[1] / "build/asm-qwen3"
+BINARY = Path(__file__).resolve().parents[1] / "build/llm-asm"
 
 VOCAB = 151669                  # smallest vocabulary with the Qwen3 special tokens
-DIM = 32
+DIM = 64
 HT_SLOTS = 1 << 19
 U64 = (1 << 64) - 1
 
@@ -38,6 +38,8 @@ TOK = {
     "b2t": (0, 256 * 4), "offsets": (8, (VOCAB + 1) * 4), "bytes": (16, 256), "ht": (24, HT_SLOTS * 16),
 }
 
+MSG_MAGIC_READ = "[llm-asm] error: failed to read 4-byte model magic header\n"
+MSG_MAGIC_UNKNOWN = "[llm-asm] error: unknown model format (expected GEM4/MC5B/IK2B/LFM3/ASML)\n"
 MSG_SHORT = "error: model file is shorter than the 128-byte .asmbin header\n"
 MSG_TRUNC = "error: model file is shorter than its header says (truncated or incomplete copy)\n"
 MSG_UNTIED = "error: model stores an untied lm_head (header off_lm_head), which is not supported\n"
@@ -139,12 +141,25 @@ class ModelCheckTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_file_shorter_than_header(self):
-        for size in (1, 64, 127):
+        with self.subTest(size=1):
+            result = self.run_model(self.base[2][:1])
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr.decode(), MSG_MAGIC_READ)
+            self.assertEqual(result.stdout, b"")
+        for size in (4, 64, 127):
             with self.subTest(size=size):
                 self.refused(MSG_SHORT, truncate=size)
         self.refused(MSG_TRUNC, truncate=128)
         self.refused(MSG_TRUNC, truncate=256)
         self.refused(MSG_TRUNC, truncate=self.size - 1)
+
+    def test_bad_magic(self):
+        data = bytearray(self.base[2])
+        data[:4] = b"NOPE"
+        result = self.run_model(data)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr.decode(), MSG_MAGIC_UNKNOWN)
+        self.assertEqual(result.stdout, b"")
 
     def test_lm_head(self):
         # off_lm_head 0 with the tied flag is the accepted case (test_valid_files_load)
@@ -160,7 +175,7 @@ class ModelCheckTests(unittest.TestCase):
         self.refused(MSG_NOHEAD, self.header("flags", 2 | 4))
 
     def test_sections_outside_file(self):
-        for name, length in (("off_embed", VOCAB * 34), ("off_layers", 0), ("off_final_norm", DIM * 4)):
+        for name, length in (("off_embed", VOCAB * (DIM + (DIM >> 4))), ("off_layers", 0), ("off_final_norm", DIM * 4)):
             for value in sorted({self.size - length + 1, self.size + 1, 1 << 63, U64 - 63, U64}):
                 with self.subTest(field=name, value=value):
                     self.refused(MSG_RANGE, self.header(name, value))

@@ -1,0 +1,85 @@
+#version 460
+// ============================================================================
+// vk_embed.comp — Shared Token Embedding Dequantization (Q4_0 / Q8_0)
+//   -DEMBED_QUANT=4 : Q4_0 batched lookup with optional scale (Gemma4, LFM3)
+//   -DEMBED_QUANT=8 : Q8_0 single-token lookup with FP16 or FP32 scales (Qwen3)
+// ============================================================================
+
+#ifndef EMBED_QUANT
+#define EMBED_QUANT 4
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+
+#if EMBED_QUANT == 4
+
+layout(push_constant) uniform PC {
+    uint emb_w_off;    // +0x00: word offset of token_embd Q4_0 in weights_buf
+    uint tok_ids_off;  // +0x04: float offset of tok_ids[B] in arena_buf (stored as uint bits)
+    uint out_f_off;    // +0x08: float offset of h[B, dim] in arena_buf
+    uint dim;          // +0x0C: hidden dim (multiple of 64)
+    uint batch;        // +0x10: B (1..8)
+    float scale;       // +0x14: e.g. sqrt(2560) for Gemma4, 1.0 for LFM3
+}; // 24 bytes
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (d >= dim || b >= batch) return;
+
+    uint tok = floatBitsToUint(a[tok_ids_off + b]);
+    // Row stride in uint32 words: (dim/2 + (dim/32)*2) / 4 = dim/8 + dim/64 = dim * 9 / 64
+    uint row_words = (dim >> 3) + (dim >> 6);
+    uint row_base = emb_w_off + tok * row_words;
+    uint out_idx = out_f_off + b * dim + d;
+
+    uint q_word = w[row_base + (d >> 3)];
+    uint shift = (d & 7u) * 4u;
+    int q = int((q_word >> shift) & 0xFu) - 8;
+
+    uint blk = d >> 5;
+    uint sc_word = w[row_base + (dim >> 3) + (blk >> 1)];
+    vec2 sc2 = unpackHalf2x16(sc_word);
+    float sc = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
+
+    a[out_idx] = float(q) * sc * scale;
+}
+
+#elif EMBED_QUANT == 8
+
+layout(push_constant) uniform PC {
+    uint tok;           // +0x00: token ID
+    uint dim;           // +0x04: hidden dim
+    uint row_stride;    // +0x08: uint32 words per row in weights_buf
+    uint scale_is_fp16; // +0x0C: 1 = packed FP16 scales, 0 = FP32 scales
+    uint out_f_off;     // +0x10: float offset of output in arena_buf
+    uint emb_w_off;     // +0x14: word offset of token_embd Q8_0 in weights_buf
+}; // 24 bytes
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= dim) return;
+
+    uint row_base = emb_w_off + tok * row_stride;
+    uint q_word = w[row_base + (d >> 2u)];
+    int q = bitfieldExtract(int(q_word), int((d & 3u) * 8u), 8);
+
+    uint blk = d >> 5u;
+    uint sc_base = row_base + (dim >> 2u);
+    float sc;
+    if (scale_is_fp16 != 0u) {
+        vec2 sc2 = unpackHalf2x16(w[sc_base + (blk >> 1u)]);
+        sc = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
+    } else {
+        sc = uintBitsToFloat(w[sc_base + blk]);
+    }
+
+    a[out_f_off + d] = float(q) * sc;
+}
+
+#else
+#error "Unsupported EMBED_QUANT (expected 4 or 8)"
+#endif

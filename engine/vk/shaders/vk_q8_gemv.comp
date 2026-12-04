@@ -1,0 +1,105 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// vk_q8_gemv.comp — Shared Q8_0 Matrix-Vector Multiply (4 rows/WG, Wave64)
+//   - Supports FP16 (packed 2x16) or FP32 per-32-element block scales
+//   - Optional residual accumulate (add_to_y != 0)
+//   - Subgroup reduction with automatic Wave32 LDS fallback
+//   - Dispatch: vkCmdDispatch(cmd, (M + 3) / 4, 1, 1)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off;         // +0x00: word offset of Q8_0 weights in weights_buf
+    uint x_off;         // +0x04: float offset of input vector x in arena_buf
+    uint y_off;         // +0x08: float offset of output vector y in arena_buf
+    uint K;             // +0x0C: input dimension (columns)
+    uint M;             // +0x10: output dimension (rows)
+    uint row_stride;    // +0x14: uint32 words per row in weights_buf
+    uint scale_is_fp16; // +0x18: 1 = packed FP16 scales, 0 = FP32 scales
+    uint add_to_y;      // +0x1C: 1 = y[row] += sum, 0 = y[row] = sum
+}; // 32 bytes
+
+shared float smem[4][2];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint local_row = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * 4u + local_row;
+
+    float acc = 0.0;
+    bool active_row = (row < M);
+
+    if (active_row) {
+        uint row_base = w_off + row * row_stride;
+        uint sc_base = row_base + (K >> 2u);
+        bool is_fp16 = (scale_is_fp16 != 0u);
+
+        for (uint k_base = 0u; k_base < K; k_base += 1024u) {
+            uint k = k_base + (tid << 4u);
+            if (k < K) {
+                uint q_idx = row_base + (k >> 2u);
+                int q0 = int(w[q_idx + 0u]);
+                int q1 = int(w[q_idx + 1u]);
+                int q2 = int(w[q_idx + 2u]);
+                int q3 = int(w[q_idx + 3u]);
+
+                uint blk = k >> 5u;
+                uint sc_raw = w[sc_base + (is_fp16 ? (blk >> 1u) : blk)];
+                uint xi = x_off + k;
+
+                float s0 = float(bitfieldExtract(q0,  0, 8)) * a[xi +  0u]
+                         + float(bitfieldExtract(q0,  8, 8)) * a[xi +  1u]
+                         + float(bitfieldExtract(q0, 16, 8)) * a[xi +  2u]
+                         + float(bitfieldExtract(q0, 24, 8)) * a[xi +  3u];
+                float s1 = float(bitfieldExtract(q1,  0, 8)) * a[xi +  4u]
+                         + float(bitfieldExtract(q1,  8, 8)) * a[xi +  5u]
+                         + float(bitfieldExtract(q1, 16, 8)) * a[xi +  6u]
+                         + float(bitfieldExtract(q1, 24, 8)) * a[xi +  7u];
+                float s2 = float(bitfieldExtract(q2,  0, 8)) * a[xi +  8u]
+                         + float(bitfieldExtract(q2,  8, 8)) * a[xi +  9u]
+                         + float(bitfieldExtract(q2, 16, 8)) * a[xi + 10u]
+                         + float(bitfieldExtract(q2, 24, 8)) * a[xi + 11u];
+                float s3 = float(bitfieldExtract(q3,  0, 8)) * a[xi + 12u]
+                         + float(bitfieldExtract(q3,  8, 8)) * a[xi + 13u]
+                         + float(bitfieldExtract(q3, 16, 8)) * a[xi + 14u]
+                         + float(bitfieldExtract(q3, 24, 8)) * a[xi + 15u];
+
+                float sc;
+                if (is_fp16) {
+                    vec2 sc2 = unpackHalf2x16(sc_raw);
+                    sc = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
+                } else {
+                    sc = uintBitsToFloat(sc_raw);
+                }
+
+                acc += ((s0 + s1) + (s2 + s3)) * sc;
+            }
+        }
+    }
+
+    float sum = subgroupAdd(acc);
+    if (gl_SubgroupSize < 64u) {
+        if (subgroupElect()) {
+            smem[local_row][tid >> 5u] = sum;
+        }
+        barrier();
+        if (tid == 0u) {
+            sum = smem[local_row][0] + smem[local_row][1];
+        }
+    }
+
+    if (active_row && tid == 0u) {
+        uint yi = y_off + row;
+        if (add_to_y != 0u) {
+            a[yi] += sum;
+        } else {
+            a[yi] = sum;
+        }
+    }
+}

@@ -18,6 +18,15 @@
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
+SYS_poll                    equ 7
+SYS_rt_sigaction            equ 13
+SYS_socket                  equ 41
+SYS_shutdown                equ 48
+SYS_bind                    equ 49
+SYS_listen                  equ 50
+SYS_setsockopt              equ 54
+SYS_fcntl                   equ 72
+SYS_accept4                 equ 288
 
 ; --- Linux file / mmap / clone / futex constants ---
 %define AT_FDCWD            -100
@@ -29,6 +38,23 @@
 %define MAP_PRIVATE         2
 %define MAP_PRIV_ANON       0x22        ; MAP_PRIVATE | MAP_ANONYMOUS
 %define CLOCK_MONOTONIC     1
+CLOCK_REALTIME              equ 0
+
+; --- Linux socket / poll / signal / errno constants ---
+AF_INET                     equ 2
+SOCK_STREAM                 equ 1
+SOCK_NONBLOCK               equ 0x800
+SOCK_CLOEXEC                equ 0x80000
+SOL_SOCKET                  equ 1
+SO_REUSEADDR                equ 2
+POLLIN                      equ 1
+POLLOUT                     equ 4
+POLLERR                     equ 8
+POLLHUP                     equ 16
+SIGPIPE                     equ 13
+EAGAIN                      equ 11
+EINTR                       equ 4
+EINVAL                      equ 22
 
 ; CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
 %define CLONE_THREAD_FLAGS  0x00010F00

@@ -17,21 +17,45 @@ extern str_len
 section .text
 
 global tok_encode_bpe
+global tok_encode_bpe_v2
 global tok_build_chat_prompt
 global tok_write_stdout
+global tok_lookup_bytes
+global tok_find_exact
 
 ; ----------------------------------------------------------------------------
-; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
-; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
+; uint64 tok_encode_bpe(const uint8 *text [rdi], uint64 len [rsi],
+;                       uint32 *out_toks [rdx], uint64 max_toks [rcx]) -> rax
+; v1 merge table: shift = HT_SHIFT (45), key = (a<<32)|b, empty_rank = 0xFFFFFFFF
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
+    mov     r8d, HT_SHIFT
+    mov     r9d, HT_EMPTY_RANK
+    jmp     tok_encode_bpe_v2.bpe_common
+
+; ----------------------------------------------------------------------------
+; uint64 tok_encode_bpe_v2(const uint8 *text [rdi], uint64 len [rsi],
+;                          uint32 *out_toks [rdx], uint64 max_toks [rcx],
+;                          uint64 ht_shift [r8]) -> rax
+; v2 merge table: variable ht_shift, entry {u32 a, u32 b, u32 merged, u32 rank},
+; empty_rank = 0. Falls straight through into shared BPE body.
+; ----------------------------------------------------------------------------
+tok_encode_bpe_v2:
+    xor     r9d, r9d                    ; empty_rank = 0 (v2 mode)
+.bpe_common:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
+    sub     rsp, 24                     ; 6 pushes (48) + 24 + ret(8) = 80 -> 16B aligned
 
+    mov     [rsp + 0], r8               ; ht_shift
+    mov     [rsp + 8], r9d              ; empty_rank (0xFFFFFFFF=v1, 0=v2)
+
+    test    rcx, rcx
+    jz      .ret_zero
     cmp     rsi, rcx
     jbe     .len_ok
     mov     rsi, rcx
@@ -41,8 +65,8 @@ tok_encode_bpe:
 
     lea     r12, [rel g_ctx]
     mov     r8,  [r12 + CTX_B2T_PTR]    ; uint32 byte_to_tok[256]
-    mov     r13, [r12 + CTX_HT_PTR]     ; MergeEntry[524288]
-    mov     r14, [r12 + CTX_HT_MASK]    ; 524287
+    mov     r13, [r12 + CTX_HT_PTR]     ; MergeEntry[ht_size]
+    mov     r14, [r12 + CTX_HT_MASK]    ; ht_size - 1
     mov     r15, rdx                    ; out_toks
     mov     rbx, rsi                    ; n = len
 
@@ -77,20 +101,28 @@ tok_encode_bpe:
     mov     eax, [r15 + rcx*4]
     shl     rax, 32
     mov     edx, [r15 + rcx*4 + 4]
-    or      rax, rdx                    ; rax = key
+    or      rax, rdx                    ; rax = hash key
 
-    ; slot = (key * FIB_MULT_64) >> 45
+    ; slot = ((key * FIB_MULT_64) >> ht_shift) & ht_mask
     mov     rdx, rax
     imul    rdx, rsi
-    shr     rdx, HT_SHIFT
+    mov     [rsp + 16], rcx             ; preserve i across cl shift
+    mov     cl, byte [rsp + 0]
+    shr     rdx, cl
+    mov     rcx, [rsp + 16]
     and     rdx, r14                    ; clamp initial slot to ht_mask
     mov     r12, rdx                    ; save start_slot to bound probe
+
+    ; v2 stores {u32 a, u32 b} = (b<<32)|a = rol(key, 32)
+    cmp     dword [rsp + 8], 0
+    jne     .probe_lp
+    rol     rax, 32
 
 .probe_lp:
     mov     rdi, rdx
     shl     rdi, 4                      ; slot * 16 bytes
     mov     r8d, [r13 + rdi + HT_RANK]
-    cmp     r8d, HT_EMPTY_RANK
+    cmp     r8d, [rsp + 8]
     je      .scan_next                  ; empty slot -> pair not in merge table
     cmp     [r13 + rdi + HT_KEY], rax
     je      .found_pair
@@ -136,6 +168,7 @@ tok_encode_bpe:
 .done:
     mov     rax, rbx
 .exit:
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -245,4 +278,103 @@ tok_write_stdout:
     mov     rdx, r8                     ; len
     jmp     sys_write_all               ; tail call!
 .ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; (const char *ptr [rax], uint64 len [rdx]) tok_lookup_bytes(uint32 tok_id [edi])
+; Validates tok_id < g_ctx.vocab_size and non-NULL table pointers.
+; Returns rax=0, rdx=0 if out of range, NULL pointers, or end < start.
+; ----------------------------------------------------------------------------
+tok_lookup_bytes:
+    mov     edi, edi                    ; zero-extend uint32 tok_id
+    lea     rcx, [rel g_ctx]
+    cmp     rdi, [rcx + CTX_VOCAB_SIZE]
+    jae     .invalid
+    mov     r8, [rcx + CTX_TOK_OFFS_PTR]
+    test    r8, r8
+    jz      .invalid
+    mov     r9, [rcx + CTX_TOK_BYTES_PTR]
+    test    r9, r9
+    jz      .invalid
+    mov     eax, [r8 + rdi*4]           ; start offset (zero-extended)
+    mov     edx, [r8 + rdi*4 + 4]       ; end offset (zero-extended)
+    cmp     rdx, rax
+    jb      .invalid
+    sub     rdx, rax                    ; len = end - start
+    add     rax, r9                     ; ptr = bytes_ptr + start
+    ret
+.invalid:
+    xor     eax, eax
+    xor     edx, edx
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 tok_find_exact(const char *str [rdi], uint64 len [rsi]) -> rax
+; Linear scan over g_ctx.{CTX_TOK_OFFS_PTR, CTX_TOK_BYTES_PTR, CTX_VOCAB_SIZE}.
+; Returns exact matching tok_id (0..vocab-1), or -1 if not found.
+; Leaf function, preserves callee-saved registers, 100% AVX1-safe.
+; ----------------------------------------------------------------------------
+tok_find_exact:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    test    rdi, rdi
+    jz      .not_found
+    test    rsi, rsi
+    jz      .not_found
+
+    lea     rax, [rel g_ctx]
+    mov     r12, [rax + CTX_VOCAB_SIZE]
+    test    r12, r12
+    jz      .not_found
+    mov     r13, [rax + CTX_TOK_OFFS_PTR]
+    test    r13, r13
+    jz      .not_found
+    mov     r14, [rax + CTX_TOK_BYTES_PTR]
+    test    r14, r14
+    jz      .not_found
+
+    xor     ebx, ebx                    ; tok_id = 0
+.scan_lp:
+    cmp     rbx, r12
+    jae     .not_found
+    mov     eax, [r13 + rbx*4]          ; start offset
+    mov     edx, [r13 + rbx*4 + 4]      ; end offset
+    cmp     rdx, rax
+    jb      .scan_next
+    sub     rdx, rax                    ; tok_len
+    cmp     rdx, rsi
+    jne     .scan_next
+
+    ; Exact byte-by-byte compare: str[0..len-1] vs tok_bytes[start..end-1]
+    lea     r8, [r14 + rax]
+    xor     r9d, r9d
+.cmp_lp:
+    cmp     r9, rsi
+    jae     .found
+    movzx   r10d, byte [rdi + r9]
+    movzx   r11d, byte [r8 + r9]
+    cmp     r10d, r11d
+    jne     .scan_next
+    inc     r9
+    jmp     .cmp_lp
+
+.scan_next:
+    inc     rbx
+    jmp     .scan_lp
+
+.found:
+    mov     rax, rbx
+    jmp     .ret
+.not_found:
+    mov     rax, -1
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
     ret

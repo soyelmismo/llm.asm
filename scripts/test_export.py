@@ -35,7 +35,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXPORT = os.path.join(HERE, "export_weights.py")
+EXPORT = os.path.join(os.path.dirname(HERE), "models", "qwen3-0.6b", "export_weights.py")
 MAKE = os.path.join(HERE, "make_synth_hf.py")
 
 fails = []

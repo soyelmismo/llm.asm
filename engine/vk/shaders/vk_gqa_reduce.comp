@@ -1,0 +1,125 @@
+#version 460
+// Stage 2: Split-K FlashDecoding Reduction (Polaris 10 Wave64)
+//   GQA_REDUCE_MODE == 0: Gemma4 (HEAD_DIM=256|512, exp2, 1.0/(lg*127.0), grid=(8, B, 1))
+//   GQA_REDUCE_MODE == 1: LFM3   (HEAD_DIM=128, SLOT_FLOATS=130, exp, sigmoid gate_off, grid=(n_heads, 1, 1))
+#ifndef GQA_REDUCE_MODE
+#define GQA_REDUCE_MODE 0
+#endif
+#ifndef HEAD_DIM
+#define HEAD_DIM 256
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#if GQA_REDUCE_MODE == 0
+layout(set = 0, binding = 1) readonly buffer ArenaR { float af[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+
+layout(push_constant) uniform PC {
+    uint scratch_off;  // 0:  ARENA_LOGITS
+    uint out_off;      // 4:  ARENA_ATT_OUT
+    uint head_dim;     // 8:  256 or 512
+    uint n_heads;      // 12: 8
+    uint n_splits;     // 16: S
+    uint batch;        // 20: B
+};
+
+void main() {
+    uint HD = head_dim;
+    uint SLOT_FLOATS = HD + 4u;
+    bool is_hd512 = (HD == 512u);
+
+    uint h    = gl_WorkGroupID.x;       // 0..7
+    uint b    = gl_WorkGroupID.y;       // 0..B-1
+    uint lane = gl_LocalInvocationID.x; // 0..63
+
+    uint base_slot = scratch_off + (b * n_heads + h) * n_splits * SLOT_FLOATS;
+
+    float mg = -1e30;
+    for (uint s = 0u; s < n_splits; ++s) {
+        uint so = base_slot + s * SLOT_FLOATS;
+        if (af[so + 1u] > 0.0) {
+            mg = max(mg, af[so]);
+        }
+    }
+
+    float lg = 0.0;
+    vec4 sum0 = vec4(0.0);
+    vec4 sum1 = vec4(0.0);
+    for (uint s = 0u; s < n_splits; ++s) {
+        uint so = base_slot + s * SLOT_FLOATS;
+        float ls = af[so + 1u];
+        if (ls > 0.0) {
+            float w = exp2(af[so] - mg);
+            lg = fma(ls, w, lg);
+            uint acc4 = (so + 4u) >> 2u;
+            sum0 = fma(a4[acc4 + lane], vec4(w), sum0);
+            if (is_hd512) {
+                sum1 = fma(a4[acc4 + 64u + lane], vec4(w), sum1);
+            }
+        }
+    }
+
+    float inv_lg = (lg > 0.0) ? (1.0 / (lg * 127.0)) : 0.0;
+    uint out4 = (out_off + (b * n_heads + h) * HD) >> 2u;
+    a4[out4 + lane] = sum0 * inv_lg;
+    if (is_hd512) {
+        a4[out4 + 64u + lane] = sum1 * inv_lg;
+    }
+}
+
+#elif GQA_REDUCE_MODE == 1
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint scratch_off;  // 0:  LFM3_ST_OFF_SPLIT_SCRATCH
+    uint out_off;      // 4:  LFM3_ST_OFF_ATT_OUT
+    uint gate_off;     // 8:  LFM3_ST_OFF_ATTN_GATE
+    uint n_splits;     // 12: S
+    uint head_dim;     // 16: 128
+};
+
+void main() {
+    const uint SLOT_FLOATS = 130u;
+
+    uint h       = gl_WorkGroupID.x;
+    uint tid     = gl_LocalInvocationID.x;
+    uint half_hd = head_dim >> 1u;
+
+    uint base_slot = scratch_off + h * n_splits * SLOT_FLOATS;
+
+    float mg = -1e30;
+    for (uint s = 0u; s < n_splits; ++s) {
+        uint so = base_slot + s * SLOT_FLOATS;
+        if (a[so + 1u] > 0.0) {
+            mg = max(mg, a[so]);
+        }
+    }
+
+    float lg   = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint s = 0u; s < n_splits; ++s) {
+        uint so = base_slot + s * SLOT_FLOATS;
+        float ls = a[so + 1u];
+        if (ls > 0.0) {
+            float w = exp(a[so] - mg);
+            lg += ls * w;
+            if (tid < half_hd) {
+                acc0 += a[so + 2u + tid] * w;
+                acc1 += a[so + 66u + tid] * w;
+            }
+        }
+    }
+
+    float g = 1.0 / (1.0 + exp(-a[gate_off + h]));
+    float scale = (lg > 0.0) ? (g / lg) : 0.0;
+    if (tid < half_hd) {
+        uint out_idx = out_off + h * head_dim + tid;
+        a[out_idx]           = acc0 * scale;
+        a[out_idx + half_hd] = acc1 * scale;
+    }
+}
+#else
+#error "Unsupported GQA_REDUCE_MODE"
+#endif

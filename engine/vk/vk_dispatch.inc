@@ -5,11 +5,19 @@
 %ifndef ENG_VK_DISPATCH_INC
 %define ENG_VK_DISPATCH_INC
 
-; Standard shared pipeline indices (0..3) expected by eng_vk_dispatch_q4_gemm
-; and eng_vk_dispatch_rmsnorm:
+; Standard shared pipeline indices (0..7) expected by eng_vk_dispatch_rmsnorm,
+; eng_vk_dispatch_q4_gemm, and eng_vk_dispatch_lmhead_argmax:
 %define ENG_PIPE_RMSNORM        0
 %define ENG_PIPE_Q4_GEMM_B1     1
 %define ENG_PIPE_Q4_GEMM_B4     2
 %define ENG_PIPE_Q4_GEMM_B8     3
+%define ENG_PIPE_LMHEAD_B1      4
+%define ENG_PIPE_LMHEAD_B4      5
+%define ENG_PIPE_LMHEAD_B8      6
+%define ENG_PIPE_ARGMAX_PAIRS   7
+
+; Flags in upper bits of B_and_flags for eng_vk_dispatch_q4_gemm:
+%define ENG_Q4_FLAG_ADD_RESIDUAL 0x80000000 ; bit 31: add_residual in y_stride
+%define ENG_Q4_FLAG_NO_BARRIER   0x40000000 ; bit 30: omit trailing compute barrier
 
 %endif ; ENG_VK_DISPATCH_INC

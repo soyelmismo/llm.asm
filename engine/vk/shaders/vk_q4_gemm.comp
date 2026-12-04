@@ -3,11 +3,23 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 // Shared Polaris 10 (GCN 4 Wave64) Q4_0 GEMV/GEMM Kernel
 //   - BATCH=1: (64,4,1), 4 rows/Wave64 (16 rows/WG), K+=512, b = gl_WorkGroupID.z
-//   - BATCH=4: (32,8,1), 4 rows/thread (32 rows/WG), K+=256, 16 accs, 4KB LDS, b0 = gl_WorkGroupID.z * 4
-//   - BATCH=8: (32,8,1), 2 rows/thread (16 rows/WG), K+=256, 16 accs, 8KB LDS, b0 = gl_WorkGroupID.z * 8
-// Supports arbitrary batch > BATCH via gl_WorkGroupID.z (zero overhead when gl_WorkGroupID.z == 0).
+//              (GEMM_EPILOGUE=1: 2 (gate,up) pairs/Wave64 = 8 pairs/WG)
+//   - BATCH=4: (32,8,1), 4 rows/thread (32 rows/WG), K+=256, 16 accs, 8KB double-buf LDS, b0 = gl_WorkGroupID.z * 4
+//   - BATCH=8: (32,8,1), 4 rows/thread (32 rows/WG), K+=256, 32 accs, 8KB transposed LDS, b0 = gl_WorkGroupID.z * 8
+//   - GEMM_EPILOGUE:
+//       0 = standard store + bit-31 y_stride add_residual (default)
+//       1 = FFN GeGLU (BATCH==1, contiguous W_GATE[N,K] + W_UP[N,K], gelu_tanh(gate) * up)
+//       2 = PLE Gate GeGLU (BATCH==1, adds up_off/up_stride in PC, gelu_tanh(acc) * a[up])
+//       3 = Tied LM-Head + workgroup argmax reduction (BATCH==1|4|8, writes (max_val_bits, max_idx))
 #ifndef BATCH
 #define BATCH 1
+#endif
+#ifndef GEMM_EPILOGUE
+#define GEMM_EPILOGUE 0
+#endif
+
+#if GEMM_EPILOGUE == 1 && BATCH != 1
+#error "GEMM_EPILOGUE == 1 (FFN GeGLU) only supports BATCH == 1"
 #endif
 
 #if BATCH == 1
@@ -18,7 +30,13 @@ layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer ArenaR { vec4 a4[]; };
+#if GEMM_EPILOGUE == 3
+layout(set = 0, binding = 1) writeonly buffer ArenaU { uint au[]; };
+#elif GEMM_EPILOGUE == 1
+layout(set = 0, binding = 1) writeonly buffer ArenaW { float a[]; };
+#else
 layout(set = 0, binding = 1) buffer ArenaW { float a[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint w_off;
@@ -29,17 +47,40 @@ layout(push_constant) uniform PC {
     uint batch;
     uint x_stride;
     uint y_stride;
+#if GEMM_EPILOGUE == 2
+    uint up_off;
+    uint up_stride;
+#endif
 };
 
-#if BATCH == 4
+#if BATCH == 1
+#if GEMM_EPILOGUE == 3
+shared float s_mv[4];
+shared uint  s_mi[4];
+#endif
+#elif BATCH == 4
 shared vec4 s_xe[2][4][32];
 shared vec4 s_xo[2][4][32];
-#elif BATCH == 8
+#if GEMM_EPILOGUE == 3
+shared float s_mv[4][8];
+shared uint  s_mi[4][8];
+#endif
+#else
 shared float s_x[8][8][32];
+#if GEMM_EPILOGUE == 3
+shared float s_mv[8][8];
+shared uint  s_mi[8][8];
+#endif
+#endif
+
+#if GEMM_EPILOGUE == 1 || GEMM_EPILOGUE == 2
+float gelu_tanh(float x) {
+    float inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
 #endif
 
 #if BATCH > 1
-
 float reduce32(float v) {
     v += subgroupShuffleXor(v, 16u);
     v += subgroupShuffleXor(v, 8u);
@@ -58,47 +99,76 @@ vec4 unpack_u4_half(uint packed4) {
     );
 }
 
-void dequant_u4_8_eo(uint rb, uint sb, uint sc_shift, out vec4 we, out vec4 wo) {
-    uint qw = w[rb];
-    float sc = unpackHalf2x16((w[sb] >> sc_shift) & 0xFFFFu).x;
-    float bias = -8.0 * sc;
-    uint lo = qw & 0x0F0F0F0Fu;
-    uint hi = (qw >> 4u) & 0x0F0F0F0Fu;
-    we = fma(vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),
-                  float((lo >> 16u) & 0xFFu), float(lo >> 24u)), vec4(sc), vec4(bias));
-    wo = fma(vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu),
-                  float((hi >> 16u) & 0xFFu), float(hi >> 24u)), vec4(sc), vec4(bias));
+#if GEMM_EPILOGUE == 3
+void store_max4(uint b, uint ly, uint row0, float v0, float v1, float v2, float v3) {
+    float neg_inf = -uintBitsToFloat(0x7F800000u);
+    float bv = (row0 < N) ? v0 : neg_inf;
+    uint  bi = (row0 < N) ? row0 : 0xFFFFFFFFu;
+    if (row0 + 1u < N && (v1 > bv || (v1 == bv && (row0 + 1u) < bi))) { bv = v1; bi = row0 + 1u; }
+    if (row0 + 2u < N && (v2 > bv || (v2 == bv && (row0 + 2u) < bi))) { bv = v2; bi = row0 + 2u; }
+    if (row0 + 3u < N && (v3 > bv || (v3 == bv && (row0 + 3u) < bi))) { bv = v3; bi = row0 + 3u; }
+    s_mv[b][ly] = bv;
+    s_mi[b][ly] = bi;
 }
+#endif
 #endif
 
 void main() {
+#if GEMM_EPILOGUE == 3
+    if (batch == 0u || N == 0u) return;
+#endif
     uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint q_words_per_row = K >> 3;
     uint s_words_per_row = K >> 6;
     uint row_stride_w = q_words_per_row + s_words_per_row;
     uint x_off4 = x_off >> 2;
     uint x_str4 = x_stride >> 2;
+#if GEMM_EPILOGUE == 0
     bool add_res = (y_stride & 0x80000000u) != 0u;
     uint y_str   = y_stride & 0x7FFFFFFFu;
+#else
+    uint y_str   = y_stride;
+#endif
 
 #if BATCH == 1
     uint b = gl_WorkGroupID.z;
     if (b >= batch) return;
     uint lane = gl_LocalInvocationID.x;
     uint wy   = gl_LocalInvocationID.y;
-    uint row0 = wg_idx * 16u + wy * 4u;
+#if GEMM_EPILOGUE == 1
+    uint row0 = wg_idx * 8u + wy * 2u;
     if (row0 >= N) return;
+    uint up_off_w = N * row_stride_w;
+#else
+    uint row0 = wg_idx * 16u + wy * 4u;
+#if GEMM_EPILOGUE != 3
+    if (row0 >= N) return;
+#endif
+#endif
 
     uint x_base4 = x_off4 + b * x_str4;
     uint y_base  = y_off  + b * y_str;
+#if GEMM_EPILOGUE == 2
+    uint u_base  = up_off + b * up_stride;
+#endif
 
+#if GEMM_EPILOGUE == 1
+    uint rb0 = w_off + row0 * row_stride_w;                // gate0
+    uint sb0 = rb0 + q_words_per_row;
+    uint rb1 = rb0 + up_off_w, sb1 = sb0 + up_off_w;       // up0
+    uint d1  = (row0 + 1u < N) ? row_stride_w : 0u;
+    uint rb2 = rb0 + d1, sb2 = sb0 + d1;                   // gate1
+    uint rb3 = rb2 + up_off_w, sb3 = sb2 + up_off_w;       // up1
+#else
+    uint r0 = min(row0,      N - 1u);
     uint r1 = min(row0 + 1u, N - 1u);
     uint r2 = min(row0 + 2u, N - 1u);
     uint r3 = min(row0 + 3u, N - 1u);
-    uint rb0 = w_off + row0 * row_stride_w, sb0 = rb0 + q_words_per_row;
-    uint rb1 = w_off + r1   * row_stride_w, sb1 = rb1 + q_words_per_row;
-    uint rb2 = w_off + r2   * row_stride_w, sb2 = rb2 + q_words_per_row;
-    uint rb3 = w_off + r3   * row_stride_w, sb3 = rb3 + q_words_per_row;
+    uint rb0 = w_off + r0 * row_stride_w, sb0 = rb0 + q_words_per_row;
+    uint rb1 = w_off + r1 * row_stride_w, sb1 = rb1 + q_words_per_row;
+    uint rb2 = w_off + r2 * row_stride_w, sb2 = rb2 + q_words_per_row;
+    uint rb3 = w_off + r3 * row_stride_w, sb3 = rb3 + q_words_per_row;
+#endif
     uint sc_shift = ((lane >> 2u) & 1u) * 16u;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
@@ -140,6 +210,8 @@ void main() {
     }
     acc0 = subgroupAdd(acc0); acc1 = subgroupAdd(acc1);
     acc2 = subgroupAdd(acc2); acc3 = subgroupAdd(acc3);
+
+#if GEMM_EPILOGUE == 0
     if (lane == 0u) {
         if (add_res) {
             a[y_base + row0] += acc0;
@@ -153,6 +225,47 @@ void main() {
             if (row0 + 3u < N) a[y_base + row0 + 3u] = acc3;
         }
     }
+#elif GEMM_EPILOGUE == 1
+    if (lane == 0u) {
+        a[y_base + row0] = gelu_tanh(acc0) * acc1;
+        if (row0 + 1u < N) a[y_base + row0 + 1u] = gelu_tanh(acc2) * acc3;
+    }
+#elif GEMM_EPILOGUE == 2
+    if (lane == 0u) {
+        a[y_base + row0] = gelu_tanh(acc0) * a[u_base + row0];
+        if (row0 + 1u < N) a[y_base + row0 + 1u] = gelu_tanh(acc1) * a[u_base + row0 + 1u];
+        if (row0 + 2u < N) a[y_base + row0 + 2u] = gelu_tanh(acc2) * a[u_base + row0 + 2u];
+        if (row0 + 3u < N) a[y_base + row0 + 3u] = gelu_tanh(acc3) * a[u_base + row0 + 3u];
+    }
+#elif GEMM_EPILOGUE == 3
+    if (lane == 0u) {
+        float neg_inf = -uintBitsToFloat(0x7F800000u);
+        float bv = (row0 < N) ? acc0 : neg_inf;
+        uint  bi = (row0 < N) ? row0 : 0xFFFFFFFFu;
+        if (row0 + 1u < N && (acc1 > bv || (acc1 == bv && (row0 + 1u) < bi))) { bv = acc1; bi = row0 + 1u; }
+        if (row0 + 2u < N && (acc2 > bv || (acc2 == bv && (row0 + 2u) < bi))) { bv = acc2; bi = row0 + 2u; }
+        if (row0 + 3u < N && (acc3 > bv || (acc3 == bv && (row0 + 3u) < bi))) { bv = acc3; bi = row0 + 3u; }
+        s_mv[wy] = bv;
+        s_mi[wy] = bi;
+    }
+    barrier();
+
+    if (wy == 0u && lane == 0u) {
+        float bv = s_mv[0];
+        uint  bi = s_mi[0];
+        for (uint i = 1u; i < 4u; ++i) {
+            float v = s_mv[i];
+            uint  idx = s_mi[i];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        uint dst = y_base + wg_idx * 2u;
+        au[dst]      = floatBitsToUint(bv);
+        au[dst + 1u] = bi;
+    }
+#endif
 
 #elif BATCH == 4
     // Exp 3B: (32,8,1), 4 rows/thread = 32 rows/WG, split even/odd (1 row w at a time -> ~48 VGPRs),
@@ -254,6 +367,39 @@ void main() {
         cur = nxt;
     }
 
+#if GEMM_EPILOGUE == 3
+    r0b0=reduce32(r0b0); r0b1=reduce32(r0b1); r0b2=reduce32(r0b2); r0b3=reduce32(r0b3);
+    r1b0=reduce32(r1b0); r1b1=reduce32(r1b1); r1b2=reduce32(r1b2); r1b3=reduce32(r1b3);
+    r2b0=reduce32(r2b0); r2b1=reduce32(r2b1); r2b2=reduce32(r2b2); r2b3=reduce32(r2b3);
+    r3b0=reduce32(r3b0); r3b1=reduce32(r3b1); r3b2=reduce32(r3b2); r3b3=reduce32(r3b3);
+
+    if (klane == 0u) {
+        store_max4(0u, ly, row0, r0b0, r1b0, r2b0, r3b0);
+        store_max4(1u, ly, row0, r0b1, r1b1, r2b1, r3b1);
+        store_max4(2u, ly, row0, r0b2, r1b2, r2b2, r3b2);
+        store_max4(3u, ly, row0, r0b3, r1b3, r2b3, r3b3);
+    }
+    barrier();
+
+    if (ly == 0u && klane < 4u) {
+        uint b = b0 + klane;
+        if (b < batch) {
+            float bv = s_mv[klane][0];
+            uint  bi = s_mi[klane][0];
+            for (uint i = 1u; i < 8u; ++i) {
+                float v = s_mv[klane][i];
+                uint  idx = s_mi[klane][i];
+                if (v > bv || (v == bv && idx < bi)) {
+                    bv = v;
+                    bi = idx;
+                }
+            }
+            uint dst = y_off + b * y_str + wg_idx * 2u;
+            au[dst]      = floatBitsToUint(bv);
+            au[dst + 1u] = bi;
+        }
+    }
+#else
     if (valid) {
         r0b0=reduce32(r0b0); r0b1=reduce32(r0b1); r0b2=reduce32(r0b2); r0b3=reduce32(r0b3);
         r1b0=reduce32(r1b0); r1b1=reduce32(r1b1); r1b2=reduce32(r1b2); r1b3=reduce32(r1b3);
@@ -262,6 +408,13 @@ void main() {
         if (klane == 0u) {
             uint y0 = y_off + b0 * y_str + row0;
             bool v1 = (row0 + 1u < N), v2 = (row0 + 2u < N), v3 = (row0 + 3u < N);
+#if GEMM_EPILOGUE == 2
+            uint u0 = up_off + b0 * up_stride + row0;
+            if (b0      < batch) { a[y0]=gelu_tanh(r0b0)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b0)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b0)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b0)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 1u < batch) { a[y0]=gelu_tanh(r0b1)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b1)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b1)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b1)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 2u < batch) { a[y0]=gelu_tanh(r0b2)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b2)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b2)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b2)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 3u < batch) { a[y0]=gelu_tanh(r0b3)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b3)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b3)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b3)*a[u0+3u]; }
+#else
             if (add_res) {
                 if (b0      < batch) { a[y0]+=r0b0; if(v1) a[y0+1u]+=r1b0; if(v2) a[y0+2u]+=r2b0; if(v3) a[y0+3u]+=r3b0; } y0 += y_str;
                 if (b0 + 1u < batch) { a[y0]+=r0b1; if(v1) a[y0+1u]+=r1b1; if(v2) a[y0+2u]+=r2b1; if(v3) a[y0+3u]+=r3b1; } y0 += y_str;
@@ -273,8 +426,10 @@ void main() {
                 if (b0 + 2u < batch) { a[y0]=r0b2; if(v1) a[y0+1u]=r1b2; if(v2) a[y0+2u]=r2b2; if(v3) a[y0+3u]=r3b2; } y0 += y_str;
                 if (b0 + 3u < batch) { a[y0]=r0b3; if(v1) a[y0+1u]=r1b3; if(v2) a[y0+2u]=r2b3; if(v3) a[y0+3u]=r3b3; }
             }
+#endif
         }
     }
+#endif
 
 #else
     // Exp 3C: BATCH == 8: (32,8,1), 4 rows/thread = 32 rows/WG (gx=(N+31)>>5),
@@ -387,6 +542,47 @@ void main() {
         barrier();
     }
 
+#if GEMM_EPILOGUE == 3
+    r0b0=reduce32(r0b0); r0b1=reduce32(r0b1); r0b2=reduce32(r0b2); r0b3=reduce32(r0b3);
+    r0b4=reduce32(r0b4); r0b5=reduce32(r0b5); r0b6=reduce32(r0b6); r0b7=reduce32(r0b7);
+    r1b0=reduce32(r1b0); r1b1=reduce32(r1b1); r1b2=reduce32(r1b2); r1b3=reduce32(r1b3);
+    r1b4=reduce32(r1b4); r1b5=reduce32(r1b5); r1b6=reduce32(r1b6); r1b7=reduce32(r1b7);
+    r2b0=reduce32(r2b0); r2b1=reduce32(r2b1); r2b2=reduce32(r2b2); r2b3=reduce32(r2b3);
+    r2b4=reduce32(r2b4); r2b5=reduce32(r2b5); r2b6=reduce32(r2b6); r2b7=reduce32(r2b7);
+    r3b0=reduce32(r3b0); r3b1=reduce32(r3b1); r3b2=reduce32(r3b2); r3b3=reduce32(r3b3);
+    r3b4=reduce32(r3b4); r3b5=reduce32(r3b5); r3b6=reduce32(r3b6); r3b7=reduce32(r3b7);
+
+    if (klane == 0u) {
+        store_max4(0u, ly, row0, r0b0, r1b0, r2b0, r3b0);
+        store_max4(1u, ly, row0, r0b1, r1b1, r2b1, r3b1);
+        store_max4(2u, ly, row0, r0b2, r1b2, r2b2, r3b2);
+        store_max4(3u, ly, row0, r0b3, r1b3, r2b3, r3b3);
+        store_max4(4u, ly, row0, r0b4, r1b4, r2b4, r3b4);
+        store_max4(5u, ly, row0, r0b5, r1b5, r2b5, r3b5);
+        store_max4(6u, ly, row0, r0b6, r1b6, r2b6, r3b6);
+        store_max4(7u, ly, row0, r0b7, r1b7, r2b7, r3b7);
+    }
+    barrier();
+
+    if (ly == 0u && klane < 8u) {
+        uint b = b0 + klane;
+        if (b < batch) {
+            float bv = s_mv[klane][0];
+            uint  bi = s_mi[klane][0];
+            for (uint i = 1u; i < 8u; ++i) {
+                float v = s_mv[klane][i];
+                uint  idx = s_mi[klane][i];
+                if (v > bv || (v == bv && idx < bi)) {
+                    bv = v;
+                    bi = idx;
+                }
+            }
+            uint dst = y_off + b * y_str + wg_idx * 2u;
+            au[dst]      = floatBitsToUint(bv);
+            au[dst + 1u] = bi;
+        }
+    }
+#else
     if (valid) {
         r0b0=reduce32(r0b0); r0b1=reduce32(r0b1); r0b2=reduce32(r0b2); r0b3=reduce32(r0b3);
         r0b4=reduce32(r0b4); r0b5=reduce32(r0b5); r0b6=reduce32(r0b6); r0b7=reduce32(r0b7);
@@ -399,6 +595,17 @@ void main() {
         if (klane == 0u) {
             uint y0 = y_off + b0 * y_str + row0;
             bool v1 = (row0 + 1u < N), v2 = (row0 + 2u < N), v3 = (row0 + 3u < N);
+#if GEMM_EPILOGUE == 2
+            uint u0 = up_off + b0 * up_stride + row0;
+            if (b0      < batch) { a[y0]=gelu_tanh(r0b0)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b0)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b0)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b0)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 1u < batch) { a[y0]=gelu_tanh(r0b1)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b1)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b1)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b1)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 2u < batch) { a[y0]=gelu_tanh(r0b2)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b2)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b2)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b2)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 3u < batch) { a[y0]=gelu_tanh(r0b3)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b3)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b3)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b3)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 4u < batch) { a[y0]=gelu_tanh(r0b4)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b4)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b4)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b4)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 5u < batch) { a[y0]=gelu_tanh(r0b5)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b5)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b5)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b5)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 6u < batch) { a[y0]=gelu_tanh(r0b6)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b6)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b6)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b6)*a[u0+3u]; } y0 += y_str; u0 += up_stride;
+            if (b0 + 7u < batch) { a[y0]=gelu_tanh(r0b7)*a[u0]; if(v1) a[y0+1u]=gelu_tanh(r1b7)*a[u0+1u]; if(v2) a[y0+2u]=gelu_tanh(r2b7)*a[u0+2u]; if(v3) a[y0+3u]=gelu_tanh(r3b7)*a[u0+3u]; }
+#else
             if (add_res) {
                 if (b0      < batch) { a[y0]+=r0b0; if(v1) a[y0+1u]+=r1b0; if(v2) a[y0+2u]+=r2b0; if(v3) a[y0+3u]+=r3b0; } y0 += y_str;
                 if (b0 + 1u < batch) { a[y0]+=r0b1; if(v1) a[y0+1u]+=r1b1; if(v2) a[y0+2u]+=r2b1; if(v3) a[y0+3u]+=r3b1; } y0 += y_str;
@@ -418,7 +625,9 @@ void main() {
                 if (b0 + 6u < batch) { a[y0]=r0b6; if(v1) a[y0+1u]=r1b6; if(v2) a[y0+2u]=r2b6; if(v3) a[y0+3u]=r3b6; } y0 += y_str;
                 if (b0 + 7u < batch) { a[y0]=r0b7; if(v1) a[y0+1u]=r1b7; if(v2) a[y0+2u]=r2b7; if(v3) a[y0+3u]=r3b7; }
             }
+#endif
         }
     }
+#endif
 #endif
 }

@@ -25,4 +25,24 @@
 %define ESC_EXP_HOST_PTR            48          ; const void*
 %define ESC_STRUCT_SIZE             56
 
+; Strata batch classification params passed to eng_strata_classify_batch (64 bytes)
+%define ESCL_IDS_PTR                0           ; const uint32* (router exp_ids)
+%define ESCL_WEIGHTS_PTR            8           ; const float*  (router weights)
+%define ESCL_HIT_LIST_PTR           16          ; void*         (out: 16B entries {b, hit_idx, slot, weight})
+%define ESCL_MISS_JOBS_PTR          24          ; void*         (out: 32B entries {b, layer_val, exp_id, weight, exp_off, 0})
+%define ESCL_PROMO_IDS_PTR          32          ; uint32*       (out: deduplicated exp_ids to promote)
+%define ESCL_B                      40          ; uint32        (batch size)
+%define ESCL_K_USED                 44          ; uint32        (routed experts per token)
+%define ESCL_ROUTER_STRIDE          48          ; uint32        (bytes between router entries: 8 interleaved, 4 split)
+%define ESCL_BASE_IDX               52          ; uint32        (flat expert base index for this layer)
+%define ESCL_LAYER_VAL              56          ; uint32        (stored at miss_job +4: layer or phys_layer)
+%define ESCL_K_FILL_FULL            60          ; uint32        (low16 = k_fill, high16 = k_full)
+%define ESCL_STRUCT_SIZE            64
+
+; Output counts struct for eng_strata_classify_batch (12 bytes)
+%define ESCR_N_HITS                 0           ; uint32
+%define ESCR_N_MISSES               4           ; uint32
+%define ESCR_N_PROMOS               8           ; uint32
+%define ESCR_STRUCT_SIZE            12
+
 %endif ; ENG_STRATA_CACHE_INC

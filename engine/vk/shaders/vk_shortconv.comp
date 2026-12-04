@@ -1,0 +1,138 @@
+#version 460
+// ============================================================================
+// vk_shortconv.comp — Shared Causal ShortConv
+//   -DSHORTCONV_MODE=0 : Inkling-2-Mini (l_cache=4, static + optional dyn taps,
+//                        inv_sqrt_s scaling, batched over WorkGroupID.y)
+//   -DSHORTCONV_MODE=1 : LFM3 (7-tap causal conv, 6-float state, gated B*x / C*y,
+//                        sequential batch loop B)
+// ============================================================================
+
+#ifndef SHORTCONV_MODE
+#define SHORTCONV_MODE 0
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#if SHORTCONV_MODE == 0
+
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4 w4[]; };
+layout(set = 0, binding = 1) buffer ArenaF { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint in_off;           // +0x00: [B, C] float offset of x_t in arena_buf
+    uint out_off;          // +0x04: [B, C] float offset of output in arena_buf (may equal in_off)
+    uint state_off;        // +0x08: float offset of conv_state (il + ch_off*3) in arena_buf
+    uint state_seq_stride; // +0x0C: float stride between sequence slots (19968 = 3 * 6656)
+    uint seq_ids_off;      // +0x10: [B] uint32 (as floatBits) offset in arena_buf (ARENA_SEQ_IDS)
+    uint w_conv_off;       // +0x14: [C, 4] float word offset of W_conv in weights_buf (multiple of 4)
+    uint dyn_off;          // +0x18: [B, 8, 4] float offset of dyn taps in arena_buf (if has_dyn!=0)
+    uint C;                // +0x1C: number of channels (1024 or 2304)
+    uint batch;            // +0x20: B (1..8)
+    uint has_dyn;          // +0x24: 0 = static (scale 1/sqrt(5)), 1 = with dyn (scale 1/3)
+}; // 40 bytes
+
+void main() {
+    uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (b >= batch || c >= C) return;
+
+    uint seq    = floatBitsToUint(a[seq_ids_off + b]);
+    uint st_idx = state_off + seq * state_seq_stride + c * 3u;
+
+    float x_m3 = a[st_idx + 0u];
+    float x_m2 = a[st_idx + 1u];
+    float x_m1 = a[st_idx + 2u];
+    float x_0  = a[in_off + b * C + c];
+
+    // Static taps: W_conv[0]=lag3 (x_{t-3}), W_conv[1]=lag2, W_conv[2]=lag1, W_conv[3]=lag0 (x_t)
+    vec4 wc = w4[(w_conv_off >> 2u) + c];
+    float y = fma(x_m3, wc.x, fma(x_m2, wc.y, fma(x_m1, wc.z, x_0 * wc.w)));
+
+    float inv_sqrt_s = 0.4472135955; // 1.0 / sqrt(5.0)
+    if (has_dyn != 0u) {
+        // Dynamic taps per head h = c / 128 (reverse lag order: dyn[0]=lag0 .. dyn[3]=lag3)
+        uint h = c >> 7u;
+        uint d_idx = dyn_off + b * 32u + h * 4u;
+        float d0 = a[d_idx + 0u];
+        float d1 = a[d_idx + 1u];
+        float d2 = a[d_idx + 2u];
+        float d3 = a[d_idx + 3u];
+        y += fma(x_0, d0, fma(x_m1, d1, fma(x_m2, d2, x_m3 * d3)));
+        inv_sqrt_s = 0.3333333433; // 1.0 / 3.0
+    }
+
+    a[out_off + b * C + c] = (x_0 + y) * inv_sqrt_s;
+
+    // Shift causal conv_state to [x_{t-2}, x_{t-1}, x_t]
+    a[st_idx + 0u] = x_m2;
+    a[st_idx + 1u] = x_m1;
+    a[st_idx + 2u] = x_0;
+}
+
+#elif SHORTCONV_MODE == 1
+
+layout(set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform PC {
+    uint in_off;     // +0x00: float offset of [B, in_stride] (B, C, x) in arena_buf
+    uint state_off;  // +0x04: float offset of [D, 6] conv state in arena_buf
+    uint w_off;      // +0x08: float word offset of [D, 7] conv weights in weights_buf
+    uint out_off;    // +0x0C: float offset of [B, out_stride] output in arena_buf
+    uint D;          // +0x10: channel count
+    uint B;          // +0x14: batch / token count
+    uint in_stride;  // +0x18: input stride in floats per token
+    uint out_stride; // +0x1C: output stride in floats per token
+}; // 32 bytes
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= D) return;
+
+    uint st_base = state_off + c * 6u;
+    uint w_base  = w_off + c * 7u;
+
+    float w0 = w[w_base + 0u];
+    float w1 = w[w_base + 1u];
+    float w2 = w[w_base + 2u];
+    float w3 = w[w_base + 3u];
+    float w4 = w[w_base + 4u];
+    float w5 = w[w_base + 5u];
+    float w6 = w[w_base + 6u];
+
+    float s0 = a[st_base + 0u];
+    float s1 = a[st_base + 1u];
+    float s2 = a[st_base + 2u];
+    float s3 = a[st_base + 3u];
+    float s4 = a[st_base + 4u];
+    float s5 = a[st_base + 5u];
+
+    for (uint b = 0u; b < B; ++b) {
+        uint in_base = in_off + b * in_stride;
+        float b_val = a[in_base + c];
+        float c_val = a[in_base + D + c];
+        float x_val = a[in_base + 2u * D + c];
+        float bx = b_val * x_val;
+
+        float conv = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + bx * w6;
+        a[out_off + b * out_stride + c] = c_val * conv;
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = s4;
+        s4 = s5;
+        s5 = bx;
+    }
+
+    a[st_base + 0u] = s0;
+    a[st_base + 1u] = s1;
+    a[st_base + 2u] = s2;
+    a[st_base + 3u] = s3;
+    a[st_base + 4u] = s4;
+    a[st_base + 5u] = s5;
+}
+
+#else
+#error "Unsupported SHORTCONV_MODE (expected 0 or 1)"
+#endif

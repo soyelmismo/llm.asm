@@ -40,8 +40,8 @@ case "$SIZE" in
   *) echo "unknown size: $SIZE (want 0.6b or 1.7b)" >&2; exit 2 ;;
 esac
 
-DIR="models/qwen3-${SIZE}-bf16"
-OUT="models/qwen3-${SIZE}-q8_0.asmbin"
+DIR="models/qwen3-${SIZE}/bf16"
+OUT="models/qwen3-${SIZE}/qwen3-${SIZE}-q8_0.asmbin"
 mkdir -p "$DIR"
 
 fetch() {  # fetch <file> <sha256>
@@ -73,7 +73,7 @@ if [[ ${#SHARDS[@]} -gt 1 ]]; then
     mv "$DIR/model.safetensors.merged" "$DIR/model.safetensors"
 fi
 
-python3 scripts/export_weights.py --model-dir "$DIR" --out "$OUT" --scale-dtype fp16
+python3 models/qwen3-0.6b/export_weights.py --model-dir "$DIR" --out "$OUT" --scale-dtype fp16
 rm -rf "$DIR"   # free runner disk; the .asmbin is all the tests need
 ls -l "$OUT"
 sha256sum "$OUT"

@@ -114,7 +114,7 @@ def main():
             sys.exit("usage: check_isa.py [--profile avx1|ivybridge|sse2] binary...")
         profile = args[1]
         args = args[2:]
-    paths = args or ["build/asm-qwen3"]
+    paths = args or ["build/llm-asm"]
     bad = []
     for p in paths:
         if profile == "sse2":

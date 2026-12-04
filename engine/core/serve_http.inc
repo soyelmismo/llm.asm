@@ -1,0 +1,54 @@
+; ============================================================================
+; serve_http.inc — Shared HTTP Server & OpenAI-Compatible Chat API Definitions
+; Pure x86-64 NASM assembly (zero libc, zero external dependencies)
+; ============================================================================
+
+%ifndef SERVE_HTTP_INC
+%define SERVE_HTTP_INC
+
+; --- Chat Template Formats ---
+%define CHAT_FMT_CHATML         0
+%define CHAT_FMT_GEMMA4         1
+%define CHAT_FMT_INKLING2       2
+
+; --- Tokenizer Modes ---
+%define SERVE_TOK_V1            0
+%define SERVE_TOK_V2            1
+
+; --- EngServeOps (128 bytes) ---
+SERVE_OPS_MODEL_NAME    equ 0           ; const char *
+SERVE_OPS_VOCAB_SIZE    equ 8           ; uint64
+SERVE_OPS_MAX_SLOTS     equ 16          ; uint64 (1..8)
+SERVE_OPS_MAX_SEQ       equ 24          ; uint64 (max tokens per slot)
+SERVE_OPS_CHAT_FMT      equ 32          ; uint32 (CHAT_FMT_*)
+SERVE_OPS_BOS_ID        equ 36          ; uint32 (0xFFFFFFFF if unused)
+SERVE_OPS_EOS1_ID       equ 40          ; uint32
+SERVE_OPS_EOS2_ID       equ 44          ; uint32 (0xFFFFFFFF if unused)
+SERVE_OPS_TOK_MODE      equ 48          ; uint32 (0=v1 tok_encode_bpe, 1=v2 tok_encode_bpe_v2)
+SERVE_OPS_HT_SHIFT      equ 52          ; uint32 (for v2)
+SERVE_OPS_FN_STEP_BATCH equ 56          ; int64 (*)(u32 *toks, u32 *seqs, u32 *poss, u32 B, u32 need_logits, u32 *out_toks)
+SERVE_OPS_FN_RESET_SLOT equ 64          ; void (*)(u32 seq_id), NULL if no-op
+SERVE_OPS_FN_ENCODE     equ 72          ; uint64 (*)(const char *txt, uint64 len, u32 *out, uint64 max), NULL uses v1/v2
+SERVE_OPS_SIZE          equ 128
+
+; --- ServeParsedReq (256 bytes) ---
+SREQ_STREAM             equ 0           ; uint32 (0/1)
+SREQ_MAX_TOKENS         equ 4           ; uint32 (default 512, clamped 1..4096)
+SREQ_HAS_TOOLS          equ 8           ; uint32 (0/1)
+SREQ_ENABLE_THINK       equ 12          ; uint32 (default 1)
+SREQ_IS_COMPLETIONS     equ 16          ; uint32 (0=chat, 1=completions)
+SREQ_PROMPT_LEN         equ 24          ; uint64 (bytes written to prompt_buf)
+SREQ_N_STOPS            equ 32          ; uint32 (0..4)
+SREQ_STOP_LENS          equ 36          ; uint32[4] (offsets 36, 40, 44, 48)
+SREQ_STOP_BUFS          equ 64          ; char[4][32] (128 bytes: offsets 64, 96, 128, 160; max 31B + NUL)
+SREQ_SIZE               equ 256
+
+; --- Server Constants ---
+SERVE_MAX_SLOTS         equ 8
+SERVE_MAX_CONNS         equ 32
+SERVE_DEFAULT_PORT      equ 18089
+SERVE_REQ_BUF_CAP       equ 1048576     ; 1 MiB per connection HTTP request
+SERVE_RESP_BUF_CAP      equ 262144      ; 256 KiB response buffer
+SERVE_PROMPT_BUF_CAP    equ 1048576     ; 1 MiB formatted prompt buffer
+
+%endif ; SERVE_HTTP_INC

@@ -37,6 +37,8 @@ global eng_strata_lookup
 global eng_strata_promo_cap
 global eng_strata_evict_and_assign
 global eng_strata_stage_promo
+global eng_strata_stage_promos_batch
+global eng_strata_classify_batch
 global eng_strata_flush_promos
 global eng_strata_get_stats
 global eng_strata_prof_reset
@@ -295,6 +297,187 @@ eng_strata_stage_promo:
     ret
 .queue_full:
     mov     rax, -1
+    ret
+
+; ============================================================================
+; void eng_strata_stage_promos_batch(uint32 base_idx [edi],
+;                                    const uint32 *promo_ids [rsi],
+;                                    uint32 n_promos [edx])
+; Stages promo_ids[0..n_promos-1] by calling eng_strata_stage_promo(base_idx + id, p).
+; ============================================================================
+eng_strata_stage_promos_batch:
+    test    edx, edx
+    jz      .ret_fast
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                      ; 4 pushes + 8B -> 16B aligned
+
+    mov     ebx, edi                    ; base_idx
+    mov     r12, rsi                    ; promo_ids*
+    mov     r13d, edx                   ; n_promos
+    xor     r14d, r14d                  ; p = 0
+.lp:
+    cmp     r14d, r13d
+    jae     .done
+    mov     edi, ebx
+    add     edi, [r12 + r14 * 4]        ; flat_idx = base_idx + promo_ids[p]
+    mov     esi, r14d                   ; promo_idx = p
+    call    eng_strata_stage_promo
+    inc     r14d
+    jmp     .lp
+.done:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret_fast:
+    ret
+
+; ============================================================================
+; uint32 eng_strata_classify_batch(const EngStrataClassifyParams *p [rdi],
+;                                  uint32 *out_counts3 [rsi])
+; Classifies B * K_used routed experts into GPU hits (16B entries) and CPU
+; miss jobs (32B entries, using g_sc_expert_bytes for exp_off), and collects
+; deduplicated promotion candidates gated by eng_strata_promo_cap.
+; Writes [n_hits, n_misses, n_promos] to out_counts3 (if non-NULL) and
+; returns n_hits in eax.
+; ============================================================================
+eng_strata_classify_batch:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                     ; 6 pushes + 40B -> 16B aligned
+
+    mov     rbx, rdi                    ; params
+    mov     [rsp + 0], rsi              ; out_counts3
+    mov     dword [rsp + 8], 0          ; n_hits
+    mov     dword [rsp + 12], 0         ; n_misses
+    mov     dword [rsp + 16], 0         ; n_promos
+
+    mov     eax, [rbx + ESCL_B]
+    test    eax, eax
+    jz      .finish
+    mov     eax, [rbx + ESCL_K_USED]
+    test    eax, eax
+    jz      .finish
+
+    mov     rbp, [rbx + ESCL_IDS_PTR]
+    mov     r12, [rbx + ESCL_WEIGHTS_PTR]
+    mov     r13, [rbx + ESCL_HIT_LIST_PTR]
+    mov     r14, [rbx + ESCL_MISS_JOBS_PTR]
+    mov     r15, [rbx + ESCL_PROMO_IDS_PTR]
+
+    mov     eax, [rbx + ESCL_ROUTER_STRIDE]
+    mov     [rsp + 28], eax             ; router_stride
+    mov     rax, [rel g_sc_expert_bytes]
+    mov     [rsp + 32], rax             ; expert_bytes
+    mov     dword [rsp + 20], 0         ; b = 0
+
+.loop_b:
+    mov     dword [rsp + 24], 0         ; k = 0
+.loop_k:
+    mov     r9d,  [rbp]                 ; exp_id
+    mov     r11d, [r12]                 ; weight (f32 bits)
+    mov     eax, [rsp + 28]             ; router_stride (zero-extended)
+    add     rbp, rax
+    add     r12, rax
+
+    mov     edi, [rbx + ESCL_BASE_IDX]
+    add     edi, r9d                    ; flat_idx
+    call    eng_strata_lookup           ; eax = slot or -1, edx = miss_cnt (preserves r9, r11)
+    test    eax, eax
+    js      .is_miss
+
+    ; --- HIT ---
+    mov     ecx, [rsp + 8]              ; hit_idx = n_hits
+    inc     dword [rsp + 8]
+    mov     edx, [rsp + 20]             ; b
+    mov     [r13 + 0], edx              ; batch_idx
+    mov     [r13 + 4], ecx              ; hit_idx
+    mov     [r13 + 8], eax              ; vram slot
+    mov     [r13 + 12], r11d            ; weight
+    add     r13, 16
+    jmp     .next_k
+
+.is_miss:
+    ; --- MISS ---
+    mov     r10d, edx                   ; save miss_cnt
+    inc     dword [rsp + 12]            ; n_misses++
+
+    mov     eax, [rsp + 20]             ; b
+    mov     [r14 + 0], eax              ; MJOB_BATCH_IDX
+    mov     eax, [rbx + ESCL_LAYER_VAL]
+    mov     [r14 + 4], eax              ; MJOB_LAYER_IDX / MJOB_LAYER_PHYS
+    mov     [r14 + 8], r9d              ; MJOB_EXP_ID
+    mov     [r14 + 12], r11d            ; MJOB_WEIGHT
+
+    mov     eax, [rbx + ESCL_BASE_IDX]
+    add     eax, r9d                    ; flat_idx (zero-extended to rax)
+    imul    rax, [rsp + 32]             ; flat_idx * expert_bytes
+    mov     [r14 + 16], rax             ; MJOB_EXP_OFF
+    mov     qword [r14 + 24], 0         ; MJOB_RESERVED
+    add     r14, 32
+
+    ; Promotion gating + dedup
+    mov     edi, r10d                   ; miss_cnt
+    mov     esi, [rbx + ESCL_K_FILL_FULL]
+    mov     edx, esi
+    and     esi, 0xFFFF                 ; k_fill
+    shr     edx, 16                     ; k_full
+    call    eng_strata_promo_cap        ; eax = cap (preserves r9, r15)
+    mov     ecx, [rsp + 16]             ; n_promos
+    cmp     ecx, eax
+    jae     .next_k
+
+    xor     esi, esi
+.dup_chk:
+    cmp     esi, ecx
+    jae     .add_promo
+    cmp     [r15 + rsi * 4], r9d
+    je      .next_k
+    inc     esi
+    jmp     .dup_chk
+.add_promo:
+    mov     [r15 + rcx * 4], r9d
+    inc     dword [rsp + 16]
+
+.next_k:
+    mov     eax, [rsp + 24]
+    inc     eax
+    mov     [rsp + 24], eax
+    cmp     eax, [rbx + ESCL_K_USED]
+    jb      .loop_k
+
+    mov     eax, [rsp + 20]
+    inc     eax
+    mov     [rsp + 20], eax
+    cmp     eax, [rbx + ESCL_B]
+    jb      .loop_b
+
+.finish:
+    mov     rdi, [rsp + 0]              ; out_counts3
+    mov     eax, [rsp + 8]              ; n_hits
+    test    rdi, rdi
+    jz      .done
+    mov     [rdi + ESCR_N_HITS], eax
+    mov     ecx, [rsp + 12]
+    mov     [rdi + ESCR_N_MISSES], ecx
+    mov     edx, [rsp + 16]
+    mov     [rdi + ESCR_N_PROMOS], edx
+.done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 ; ============================================================================

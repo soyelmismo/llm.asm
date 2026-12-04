@@ -1,0 +1,676 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// ============================================================================
+// vk_rope_kv.comp — Unified QK-RMSNorm + NeoX RoPE + KV-Cache Quantize/Write
+// Target: Polaris 10 (Wave64) + portable Wave32 fallback
+//
+// Compile-time specialization via -DROPE_MODE={0,1,2,3,4}:
+//   ROPE_MODE == 0 : Gemma 4  (QK-norm + unweighted V-norm + NeoX RoPE hd256/512 + Q8_0 KV)
+//   ROPE_MODE == 1 : MiniCPM5 (NeoX RoPE hd128 theta=5e6 + dual Q4_0 / Q2_0 KV)
+//   ROPE_MODE == 2 : LFM3     (Batched QK-norm + NeoX RoPE + Q8_0 KV ring/linear)
+//   ROPE_MODE == 3 : Qwen3    (QK-norm + NeoX RoPE + FP32 KV in ArenaF)
+//   ROPE_MODE == 4 : Relative-Bias Q/K/R L2-clip + log-scale tau + V-norm + Q4_0 KV
+// ============================================================================
+
+#ifndef ROPE_MODE
+#define ROPE_MODE 0
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// --- Shared NeoX RoPE helpers ---
+void neox_rot_pair(float x0, float x1, float c, float s, out float y0, out float y1) {
+    y0 = x0 * c - x1 * s;
+    y1 = x1 * c + x0 * s;
+}
+
+void neox_cos_sin4(float pos_f, vec4 freq, out vec4 c, out vec4 s) {
+    vec4 ang = pos_f * freq;
+    c = vec4(
+        (freq.x != 0.0) ? cos(ang.x) : 1.0,
+        (freq.y != 0.0) ? cos(ang.y) : 1.0,
+        (freq.z != 0.0) ? cos(ang.z) : 1.0,
+        (freq.w != 0.0) ? cos(ang.w) : 1.0
+    );
+    s = vec4(
+        (freq.x != 0.0) ? sin(ang.x) : 0.0,
+        (freq.y != 0.0) ? sin(ang.y) : 0.0,
+        (freq.z != 0.0) ? sin(ang.z) : 0.0,
+        (freq.w != 0.0) ? sin(ang.w) : 0.0
+    );
+}
+
+#if ROPE_MODE == 0
+// ============================================================================
+// ROPE_MODE 0: Gemma 4 (hd=256 SWA / hd=512 FULL, Q8_0 KV, 0 LDS, 0 barrier)
+// ============================================================================
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4 w4[]; };
+layout(set = 0, binding = 1) buffer Arena { float a[]; };
+layout(set = 0, binding = 1) buffer Arena4 { vec4 a4[]; };
+layout(set = 0, binding = 3) buffer KVCache { uint kv[]; };
+
+layout(push_constant) uniform PC {
+    uint qkv_off;      // [B, qkv_stride] in arena_buf
+    uint qkv_stride;   // q_dim (+ 2*kv_dim if !is_shared)
+    uint q_norm_off;   // word offset in weights_buf (16B-aligned)
+    uint k_norm_off;   // word offset in weights_buf (16B-aligned)
+    uint inv_freq_off; // word offset in weights_buf (16B-aligned, head_dim/2 F32)
+    uint pos_ids_off;  // float offset of pos_ids[B] in arena_buf
+    uint seq_ids_off;  // float offset of seq_ids[B] in arena_buf
+    uint kv_layer_off; // word offset of this layer's KV region in kv_buf
+    uint seq_stride_w; // words per sequence in this layer's KV region
+    uint head_dim;     // 256 (SWA) or 512 (FULL)
+    uint n_heads;      // 8
+    uint n_kv_heads;   // 2
+    uint cap_pos;      // 520 (SWA ring) or max_seq_per_slot (FULL)
+    uint is_swa;       // 1=SWA ring, 0=FULL linear
+    uint is_shared;    // 1=skip K/V
+    float eps;         // 1e-6
+};
+
+void quantize_write_q8(vec4 v4, uint dst_base, uint sc_base, uint wi, uint lane) {
+    vec4 av = abs(v4);
+    float mx = max(max(av.x, av.y), max(av.z, av.w));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+
+    float mx_pair = subgroupShuffleXor(mx, 8u);
+    if ((lane & 15u) == 0u) {
+        kv[sc_base + (wi >> 4u)] = packHalf2x16(vec2(mx, mx_pair));
+    }
+
+    float inv_mx = (mx > 0.0) ? (1.0 / mx) : 0.0;
+    kv[dst_base + wi] = packSnorm4x8(v4 * inv_mx);
+}
+
+void main() {
+    uint HD = head_dim;
+    uint HD4 = HD >> 2u;
+    uint VEC_WORDS = HD4 + (HD >> 6u); // 68 (SWA) or 136 (FULL)
+    bool is_hd512 = (HD == 512u);
+
+    uint wg = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x; // 0..63
+
+    uint pos = floatBitsToUint(a[pos_ids_off + b]);
+    uint seq = floatBitsToUint(a[seq_ids_off + b]);
+    float pos_f = float(pos);
+
+    uint q_dim = n_heads * HD;
+    uint kv_dim = n_kv_heads * HD;
+    uint base_b = qkv_off + b * qkv_stride;
+    uint inv4 = inv_freq_off >> 2u;
+
+    if (wg < n_heads) {
+        uint q4_off = (base_b + wg * HD) >> 2u;
+        uint qn4 = q_norm_off >> 2u;
+
+        if (is_hd512) {
+            vec4 v0 = a4[q4_off + lane];
+            vec4 v1 = a4[q4_off + lane + 64u];
+            float ss = dot(v0, v0) + dot(v1, v1);
+            float inv_rms = inversesqrt(subgroupAdd(ss) * (1.0 / 512.0) + eps);
+            vec4 x0 = v0 * inv_rms * w4[qn4 + lane];
+            vec4 x1 = v1 * inv_rms * w4[qn4 + lane + 64u];
+            vec4 freq = w4[inv4 + lane];
+            if (freq.x == 0.0 && freq.y == 0.0 && freq.z == 0.0 && freq.w == 0.0) {
+                a4[q4_off + lane]       = x0;
+                a4[q4_off + lane + 64u] = x1;
+            } else {
+                vec4 c, s;
+                neox_cos_sin4(pos_f, freq, c, s);
+                a4[q4_off + lane]       = x0 * c - x1 * s;
+                a4[q4_off + lane + 64u] = x1 * c + x0 * s;
+            }
+        } else {
+            vec4 v0 = a4[q4_off + lane];
+            float inv_rms = inversesqrt(subgroupAdd(dot(v0, v0)) * (1.0 / 256.0) + eps);
+            vec4 x = v0 * inv_rms * w4[qn4 + lane];
+            vec4 xp = subgroupShuffleXor(x, 32u);
+            if (lane < 32u) {
+                vec4 freq = w4[inv4 + lane];
+                if (freq.x == 0.0 && freq.y == 0.0 && freq.z == 0.0 && freq.w == 0.0) {
+                    a4[q4_off + lane]       = x;
+                    a4[q4_off + lane + 32u] = xp;
+                } else {
+                    vec4 c, s;
+                    neox_cos_sin4(pos_f, freq, c, s);
+                    a4[q4_off + lane]       = x  * c - xp * s;
+                    a4[q4_off + lane + 32u] = xp * c + x  * s;
+                }
+            }
+        }
+        return;
+    }
+
+    if (is_shared != 0u) return;
+    if (is_swa == 0u && pos >= cap_pos) return;
+
+    uint kvh = wg - n_heads;
+    bool is_v = (kvh >= n_kv_heads);
+    if (is_v) kvh -= n_kv_heads;
+
+    uint src4_off = (base_b + q_dim + (is_v ? kv_dim : 0u) + kvh * HD) >> 2u;
+    uint slot_pos = (is_swa != 0u) ? (pos % cap_pos) : pos;
+    uint half_seq_w = seq_stride_w >> 1u;
+    uint dst_base = kv_layer_off + seq * seq_stride_w + (is_v ? half_seq_w : 0u)
+                  + (kvh * cap_pos + slot_pos) * VEC_WORDS;
+    uint sc_base = dst_base + HD4;
+
+    if (is_hd512) {
+        vec4 v0 = a4[src4_off + lane];
+        vec4 v1 = a4[src4_off + lane + 64u];
+        float ss = dot(v0, v0) + dot(v1, v1);
+        float inv_rms = inversesqrt(subgroupAdd(ss) * (1.0 / 512.0) + eps);
+        vec4 x0, x1;
+        if (!is_v) {
+            uint kn4 = k_norm_off >> 2u;
+            x0 = v0 * inv_rms * w4[kn4 + lane];
+            x1 = v1 * inv_rms * w4[kn4 + lane + 64u];
+            vec4 freq = w4[inv4 + lane];
+            if (freq.x != 0.0 || freq.y != 0.0 || freq.z != 0.0 || freq.w != 0.0) {
+                vec4 c, s;
+                neox_cos_sin4(pos_f, freq, c, s);
+                vec4 r0 = x0 * c - x1 * s;
+                vec4 r1 = x1 * c + x0 * s;
+                x0 = r0;
+                x1 = r1;
+            }
+        } else {
+            x0 = v0 * inv_rms;
+            x1 = v1 * inv_rms;
+        }
+        quantize_write_q8(x0, dst_base, sc_base, lane, lane);
+        quantize_write_q8(x1, dst_base, sc_base, lane + 64u, lane);
+    } else {
+        vec4 v0 = a4[src4_off + lane];
+        float inv_rms = inversesqrt(subgroupAdd(dot(v0, v0)) * (1.0 / 256.0) + eps);
+        vec4 x;
+        if (!is_v) {
+            uint kn4 = k_norm_off >> 2u;
+            x = v0 * inv_rms * w4[kn4 + lane];
+            vec4 xp = subgroupShuffleXor(x, 32u);
+            vec4 freq = w4[inv4 + (lane & 31u)];
+            if (freq.x != 0.0 || freq.y != 0.0 || freq.z != 0.0 || freq.w != 0.0) {
+                vec4 c, s;
+                neox_cos_sin4(pos_f, freq, c, s);
+                x = (lane < 32u) ? (x * c - xp * s) : (x * c + xp * s);
+            }
+        } else {
+            x = v0 * inv_rms;
+        }
+        quantize_write_q8(x, dst_base, sc_base, lane, lane);
+    }
+}
+
+#elif ROPE_MODE == 1
+// ============================================================================
+// ROPE_MODE 1: MiniCPM5 (NeoX RoPE hd=128 theta=5e6 + dual Q4_0 / Q2_0 KV)
+// ============================================================================
+layout(set = 0, binding = 1)           buffer ArenaF    { float a[];  };
+layout(set = 0, binding = 2) readonly  buffer ReadbackU { uint  rb[]; };
+layout(set = 0, binding = 3) writeonly buffer KVCache   { uint  kv[]; };
+
+layout(push_constant) uniform PC {
+    uint  qkvg_off;     // pc[0]: float offset of [B, 8704] QKV+Gate in arena_buf
+    uint  qkvg_stride;  // pc[1]: float stride per batch item (0 -> 8704)
+    uint  pos_off;      // pc[2]: u32 offset of pos[0..B-1] in readback_buf
+    uint  seq_off;      // pc[3]: u32 offset of seq_id[0..B-1] in readback_buf
+    uint  kv_layer_off; // pc[4]: u32 word offset of layer l in kv_buf
+    uint  seq_stride_w; // pc[5]: u32 words per sequence slot in kv_buf
+    float rope_theta;   // pc[6]: 5000000.0
+    uint  batch;        // pc[7]: B (1..8)
+    uint  kv_mode;      // pc[8]: 0 = Q4_0 (288 B/tok/lyr), 1 = Q2_0 (144 B/tok/lyr)
+};
+
+void quantize_write_q4(float v0, float v1, uint dst_base, uint lane) {
+    float mx = max(abs(v0), abs(v1));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+
+    float sc = mx * (1.0 / 7.0);
+    float sc_pair = subgroupShuffleXor(sc, 16u);
+    if ((lane & 31u) == 0u) {
+        kv[dst_base + 16u + (lane >> 5u)] = packHalf2x16(vec2(sc, sc_pair));
+    }
+
+    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    uint q0 = uint(clamp(int(roundEven(v0 * inv_sc)), -8, 7) + 8);
+    uint q1 = uint(clamp(int(roundEven(v1 * inv_sc)), -8, 7) + 8);
+    uint b0 = q0 | (q1 << 4u);
+
+    uint b1 = subgroupShuffleXor(b0, 1u);
+    uint pair01 = b0 | (b1 << 8u);
+    uint pair23 = subgroupShuffleXor(pair01, 2u);
+    if ((lane & 3u) == 0u) {
+        kv[dst_base + (lane >> 2u)] = pair01 | (pair23 << 16u);
+    }
+}
+
+void quantize_write_q2(float v0, float v1, uint dst_base, uint lane) {
+    float mx = max(abs(v0), abs(v1));
+    mx = max(mx, subgroupShuffleXor(mx, 16u));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+
+    float sc = mx * (2.0 / 3.0);
+    float sc_pair = subgroupShuffleXor(sc, 32u);
+    if (lane == 0u) {
+        kv[dst_base + 8u] = packHalf2x16(vec2(sc, sc_pair));
+    }
+
+    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    uint q0 = uint(clamp(int(roundEven(v0 * inv_sc + 1.5)), 0, 3));
+    uint q1 = uint(clamp(int(roundEven(v1 * inv_sc + 1.5)), 0, 3));
+    uint n0 = q0 | (q1 << 2u);
+
+    uint n1  = subgroupShuffleXor(n0, 1u);
+    uint b01 = n0 | (n1 << 4u);
+    uint b23 = subgroupShuffleXor(b01, 2u);
+    uint w03 = b01 | (b23 << 8u);
+    uint w47 = subgroupShuffleXor(w03, 4u);
+    if ((lane & 7u) == 0u) {
+        kv[dst_base + (lane >> 3u)] = w03 | (w47 << 16u);
+    }
+}
+
+void main() {
+    uint wg   = gl_WorkGroupID.x;
+    uint b    = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    if (wg >= 36u || b >= batch) return;
+
+    uint eff_stride = (qkvg_stride == 0u) ? 8704u : qkvg_stride;
+    uint b_base     = qkvg_off + b * eff_stride;
+    uint pos        = rb[pos_off + b];
+    uint seq        = rb[seq_off + b];
+
+    if (wg < 32u) {
+        uint h_base = b_base + wg * 128u;
+        float x0 = a[h_base + lane];
+        float x1 = a[h_base + lane + 64u];
+        float angle = float(pos) * pow(rope_theta, -float(lane) * (1.0 / 64.0));
+        float y0, y1;
+        neox_rot_pair(x0, x1, cos(angle), sin(angle), y0, y1);
+        a[h_base + lane]       = y0;
+        a[h_base + lane + 64u] = y1;
+    } else if (wg < 34u) {
+        uint h_kv   = wg - 32u;
+        uint k_base = b_base + 4096u + h_kv * 128u;
+        float x0 = a[k_base + lane];
+        float x1 = a[k_base + lane + 64u];
+        float angle = float(pos) * pow(rope_theta, -float(lane) * (1.0 / 64.0));
+        float y0, y1;
+        neox_rot_pair(x0, x1, cos(angle), sin(angle), y0, y1);
+        a[k_base + lane]       = y0;
+        a[k_base + lane + 64u] = y1;
+
+        uint src0 = (lane & 31u) * 2u;
+        uint src1 = src0 + 1u;
+        float lo0 = subgroupShuffle(y0, src0);
+        float lo1 = subgroupShuffle(y0, src1);
+        float hi0 = subgroupShuffle(y1, src0);
+        float hi1 = subgroupShuffle(y1, src1);
+        float c0  = (lane < 32u) ? lo0 : hi0;
+        float c1  = (lane < 32u) ? lo1 : hi1;
+
+        if (kv_mode == 0u) {
+            uint dst_k = kv_layer_off + seq * seq_stride_w + pos * 72u + h_kv * 36u;
+            quantize_write_q4(c0, c1, dst_k, lane);
+        } else {
+            uint dst_k = kv_layer_off + seq * seq_stride_w + pos * 36u + h_kv * 18u;
+            quantize_write_q2(c0, c1, dst_k, lane);
+        }
+    } else {
+        uint h_kv   = wg - 34u;
+        uint v_base = b_base + 4352u + h_kv * 128u + lane * 2u;
+        float c0 = a[v_base];
+        float c1 = a[v_base + 1u];
+
+        if (kv_mode == 0u) {
+            uint dst_v = kv_layer_off + seq * seq_stride_w + pos * 72u + h_kv * 36u + 18u;
+            quantize_write_q4(c0, c1, dst_v, lane);
+        } else {
+            uint dst_v = kv_layer_off + seq * seq_stride_w + pos * 36u + h_kv * 18u + 9u;
+            quantize_write_q2(c0, c1, dst_v, lane);
+        }
+    }
+}
+
+#elif ROPE_MODE == 2 || ROPE_MODE == 3
+// ============================================================================
+// ROPE_MODE 2 (LFM3 batched Q8_0 KV) & ROPE_MODE 3 (Qwen3 FP32 KV)
+// Share exact QK-RMSNorm + NeoX RoPE core with portable Wave64/Wave32 reduction.
+// ============================================================================
+layout(set = 0, binding = 0) readonly buffer WeightsU { uint wu[]; };
+layout(set = 0, binding = 1) buffer ArenaF { float a[]; };
+#if ROPE_MODE == 2
+layout(set = 0, binding = 3) buffer KVCache { uint kv[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint pc[16];
+};
+
+shared float sh_red[8];
+#if ROPE_MODE == 2
+shared float sh_k[128];
+shared float sh_v[128];
+shared float sh_sc_k[4];
+shared float sh_sc_v[4];
+
+uint pack_i8x4(float a0, float a1, float a2, float a3, float inv_sc) {
+    uint b0 = uint(clamp(int(round(a0 * inv_sc)), -127, 127)) & 255u;
+    uint b1 = uint(clamp(int(round(a1 * inv_sc)), -127, 127)) & 255u;
+    uint b2 = uint(clamp(int(round(a2 * inv_sc)), -127, 127)) & 255u;
+    uint b3 = uint(clamp(int(round(a3 * inv_sc)), -127, 127)) & 255u;
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+#endif
+
+float qk_rmsnorm_wave64(float ss, uint tid) {
+    float s = subgroupAdd(ss);
+    if (gl_SubgroupSize < 64u) {
+        uint n_sg = 64u / gl_SubgroupSize;
+        if (subgroupElect()) {
+            sh_red[tid / gl_SubgroupSize] = s;
+        }
+        barrier();
+        float acc = 0.0;
+        for (uint i = 0u; i < n_sg; ++i) {
+            acc += sh_red[i];
+        }
+        return acc;
+    }
+    return s;
+}
+
+void main() {
+    uint wg  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+#if ROPE_MODE == 2
+    uint b         = gl_WorkGroupID.y;
+    uint q_off     = pc[0] + b * pc[14];
+    uint k_off     = pc[1] + b * pc[15];
+    uint v_off     = pc[2] + b * pc[15];
+    uint pos       = pc[10] + b;
+    uint is_ring   = pc[13];
+#else
+    uint q_off     = pc[0];
+    uint k_off     = pc[1];
+    uint v_off     = pc[2];
+    uint pos       = pc[10];
+#endif
+    uint q_norm_off   = pc[3];
+    uint k_norm_off   = pc[4];
+    uint inv_freq_off = pc[5];
+    uint k_cache_off  = pc[6];
+    uint v_cache_off  = pc[7];
+    uint n_heads      = pc[8];
+    uint head_dim     = pc[9];
+    uint kv_cap       = pc[11];
+    float eps         = uintBitsToFloat(pc[12]);
+
+    uint half_hd = head_dim >> 1u;
+    bool is_q    = (wg < n_heads);
+    uint h       = is_q ? wg : (wg - n_heads);
+    uint src_off = (is_q ? q_off : k_off) + h * head_dim;
+    uint w_off   = is_q ? q_norm_off : k_norm_off;
+
+    float x0 = (tid < half_hd) ? a[src_off + tid] : 0.0;
+    float x1 = (tid < half_hd) ? a[src_off + tid + half_hd] : 0.0;
+
+    float ss_tot = qk_rmsnorm_wave64(x0 * x0 + x1 * x1, tid);
+
+    float r0 = 0.0;
+    float r1 = 0.0;
+    if (tid < half_hd) {
+        float inv_rms = inversesqrt(ss_tot / float(head_dim) + eps);
+        float n0 = x0 * inv_rms * uintBitsToFloat(wu[w_off + tid]);
+        float n1 = x1 * inv_rms * uintBitsToFloat(wu[w_off + tid + half_hd]);
+        float ang = float(pos) * a[inv_freq_off + tid];
+        neox_rot_pair(n0, n1, cos(ang), sin(ang), r0, r1);
+    }
+
+    if (is_q) {
+        if (tid < half_hd) {
+            a[src_off + tid]           = r0;
+            a[src_off + tid + half_hd] = r1;
+        }
+        return;
+    }
+
+#if ROPE_MODE == 2
+    uint v_src = v_off + h * head_dim;
+    sh_k[tid]       = r0;
+    sh_k[tid + 64u] = r1;
+    sh_v[tid]       = (tid < half_hd) ? a[v_src + tid] : 0.0;
+    sh_v[tid + 64u] = (tid < half_hd) ? a[v_src + tid + half_hd] : 0.0;
+    barrier();
+
+    if (tid < 4u) {
+        uint base = tid << 5u;
+        float mk = 0.0;
+        float mv = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            mk = max(mk, abs(sh_k[base + i]));
+            mv = max(mv, abs(sh_v[base + i]));
+        }
+        sh_sc_k[tid] = mk * (1.0 / 127.0);
+        sh_sc_v[tid] = mv * (1.0 / 127.0);
+    }
+    barrier();
+
+    uint slot_pos  = (is_ring != 0u) ? (pos & 255u) : pos;
+    uint entry_off = (h * kv_cap + slot_pos) * 34u;
+    uint k_dst     = k_cache_off + entry_off;
+    uint v_dst     = v_cache_off + entry_off;
+
+    if (tid < 32u) {
+        uint blk = tid >> 3u;
+        uint i0  = tid << 2u;
+        float sk = sh_sc_k[blk];
+        float sv = sh_sc_v[blk];
+        float inv_sk = (sk > 0.0) ? (1.0 / sk) : 0.0;
+        float inv_sv = (sv > 0.0) ? (1.0 / sv) : 0.0;
+        kv[k_dst + tid] = pack_i8x4(sh_k[i0], sh_k[i0 + 1u], sh_k[i0 + 2u], sh_k[i0 + 3u], inv_sk);
+        kv[v_dst + tid] = pack_i8x4(sh_v[i0], sh_v[i0 + 1u], sh_v[i0 + 2u], sh_v[i0 + 3u], inv_sv);
+    }
+    if (tid < 2u) {
+        uint s0 = tid * 2u;
+        kv[k_dst + 32u + tid] = packHalf2x16(vec2(sh_sc_k[s0], sh_sc_k[s0 + 1u]));
+        kv[v_dst + 32u + tid] = packHalf2x16(vec2(sh_sc_v[s0], sh_sc_v[s0 + 1u]));
+    }
+#else
+    if (tid < half_hd) {
+        uint kv_elem = (h * kv_cap + pos) * head_dim;
+        uint k_dst   = k_cache_off + kv_elem + tid;
+        uint v_dst   = v_cache_off + kv_elem + tid;
+        uint v_src   = v_off + h * head_dim + tid;
+        a[k_dst]           = r0;
+        a[k_dst + half_hd] = r1;
+        a[v_dst]           = a[v_src];
+        a[v_dst + half_hd] = a[v_src + half_hd];
+    }
+#endif
+}
+#elif ROPE_MODE == 4
+// ============================================================================
+// ROPE_MODE 4: Q/K/R L2-clip, log-scale tau(pos), unweighted V RMSNorm & Q4_0 KV
+// ============================================================================
+// ============================================================================
+// ik2_qkv_clip_kv.comp — Inkling-2-Mini Q/K/R L2-clip, log-scale tau(pos),
+//                        unweighted V RMSNorm & Q4_0 KV cache write
+// Target: Polaris 10 (Wave64, local_size_x=64, 0 B LDS, 0 barrier(), B <= 8)
+//
+// Dispatch: vkCmdDispatch(cmd, 64, B, 1)
+//   gl_WorkGroupID.y = b in [0..B-1]
+//   gl_WorkGroupID.x = wg in [0..63]:
+//     0..23  : Q head h = wg       (128 floats -> 2/lane, *q_clip, L2<=22.6274166, *tau if FULL)
+//     24..31 : K head h_kv = wg-24 (128 floats -> 2/lane, L2<=22.6274166, Q4_0 -> kv_buf)
+//     32..39 : V head h_kv = wg-32 (128 floats -> 2/lane, RMSNorm eps=1e-6, Q4_0 -> kv_buf)
+//     40..63 : R head h = wg-40    (16 floats  -> lanes 0..15, *rel_clip, L2<=8.0, *tau if FULL)
+//
+// Exact kv_buf Q4_0 layout (uint32 word offsets):
+//   1 head (128 elems, 4 blocks of 32):
+//     +0..+15 : 16 u32 packed nibbles (8 nibbles/u32, q+8 in [0..15], 4 u32/block)
+//     +16     : packHalf2x16(vec2(scale_blk0, scale_blk1))
+//     +17     : packHalf2x16(vec2(scale_blk2, scale_blk3))
+//     => 18 u32 (72 B) per head
+//   1 token per kv_head (K + V contiguous):
+//     K at base + 0  (18 u32)
+//     V at base + 18 (18 u32)
+//     => 36 u32 (144 B) per (kv_head, token)
+//   1 token across 8 kv_heads:
+//     288 u32 (1,152 B) per token per effective layer
+//   Address of (il, seq, slot, h_kv):
+//     base = kv_layer_off + seq * seq_stride_w + slot * 288u + h_kv * 36u
+//     where slot = (is_swa != 0u) ? (pos % cap_pos) : pos
+//           seq_stride_w = cap_pos * 288u
+// ============================================================================
+
+
+layout(set = 0, binding = 0) readonly buffer WeightsF { float wf[]; };
+layout(set = 0, binding = 1) buffer ArenaF { float a[]; };
+layout(set = 0, binding = 3) writeonly buffer KVCache { uint kv[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;        // +0x00: [B, 3072] float offset in arena_buf
+    uint k_off;        // +0x04: [B, 1024] float offset in arena_buf
+    uint v_off;        // +0x08: [B, 1024] float offset in arena_buf
+    uint r_off;        // +0x0C: [B, 384]  float offset in arena_buf
+    uint q_clip_off;   // +0x10: [24, 128] float word offset in weights_buf
+    uint rel_clip_off; // +0x14: [24, 16]  float word offset in weights_buf
+    uint pos_ids_off;  // +0x18: [B] uint32 (as floatBits) offset in arena_buf
+    uint seq_ids_off;  // +0x1C: [B] uint32 (as floatBits) offset in arena_buf
+    uint kv_layer_off; // +0x20: u32 word offset of effective layer il in kv_buf
+    uint seq_stride_w; // +0x24: cap_pos * 288u (words per sequence slot)
+    uint cap_pos;      // +0x28: 1024 (SWA ring) or max_seq_per_slot (FULL)
+    uint is_swa;       // +0x2C: 1=SWA ring, 0=FULL linear (+ log-scale tau)
+    float qk_clip_t;   // +0x30: 22.6274166 (16 * sqrt(2))
+    float rel_clip_t;  // +0x34: 8.0
+}; // 56 bytes (<= 64 B)
+
+void quantize_write_q4(float v0, float v1, uint dst_base, uint lane) {
+    // 16 consecutive lanes = 32 floats = 1 Q4_0 block (4 blocks across 64 lanes)
+    float mx = max(abs(v0), abs(v1));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+
+    float sc = mx * (1.0 / 7.0);
+    float sc_pair = subgroupShuffleXor(sc, 16u);
+    if ((lane & 31u) == 0u) {
+        // lane 0 writes (blk0, blk1) at +16; lane 32 writes (blk2, blk3) at +17
+        kv[dst_base + 16u + (lane >> 5u)] = packHalf2x16(vec2(sc, sc_pair));
+    }
+
+    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    uint q0 = uint(clamp(int(roundEven(v0 * inv_sc)), -8, 7) + 8);
+    uint q1 = uint(clamp(int(roundEven(v1 * inv_sc)), -8, 7) + 8);
+    uint b0 = q0 | (q1 << 4u);
+
+    // Pack 4 consecutive lanes (4 bytes = 8 nibbles) into 1 uint32 word
+    uint b1 = subgroupShuffleXor(b0, 1u);
+    uint pair01 = b0 | (b1 << 8u);
+    uint pair23 = subgroupShuffleXor(pair01, 2u);
+    if ((lane & 3u) == 0u) {
+        kv[dst_base + (lane >> 2u)] = pair01 | (pair23 << 16u);
+    }
+}
+
+void main() {
+    uint wg   = gl_WorkGroupID.x;
+    uint b    = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint pos = floatBitsToUint(a[pos_ids_off + b]);
+    uint seq = floatBitsToUint(a[seq_ids_off + b]);
+    if (is_swa == 0u && pos >= cap_pos) return;
+    float tau = (is_swa == 0u)
+        ? (1.0 + 0.1 * log(max(1.0, float(pos + 1u) * (1.0 / 8192.0))))
+        : 1.0;
+
+    if (wg < 24u) {
+        // --- Q head h = wg (128 floats, 2 consecutive per lane) ---
+        uint h = wg;
+        uint e0 = lane * 2u;
+        uint q_base = q_off + b * 3072u + h * 128u + e0;
+        uint c_base = q_clip_off + h * 128u + e0;
+
+        float v0 = a[q_base]      * wf[c_base];
+        float v1 = a[q_base + 1u] * wf[c_base + 1u];
+
+        float norm2 = subgroupAdd(v0 * v0 + v1 * v1);
+        float t2 = qk_clip_t * qk_clip_t;
+        float sc = (norm2 > t2) ? (qk_clip_t * inversesqrt(norm2)) : 1.0;
+        sc *= tau;
+
+        a[q_base]      = v0 * sc;
+        a[q_base + 1u] = v1 * sc;
+    } else if (wg < 32u) {
+        // --- K head h_kv = wg - 24 (128 floats -> L2 clip -> Q4_0 kv_buf) ---
+        uint h_kv = wg - 24u;
+        uint e0 = lane * 2u;
+        uint k_base = k_off + b * 1024u + h_kv * 128u + e0;
+
+        float v0 = a[k_base];
+        float v1 = a[k_base + 1u];
+
+        float norm2 = subgroupAdd(v0 * v0 + v1 * v1);
+        float t2 = qk_clip_t * qk_clip_t;
+        float sc = (norm2 > t2) ? (qk_clip_t * inversesqrt(norm2)) : 1.0;
+        v0 *= sc;
+        v1 *= sc;
+
+        uint slot = (is_swa != 0u) ? (pos % cap_pos) : pos;
+        uint dst_k = kv_layer_off + seq * seq_stride_w + slot * 288u + h_kv * 36u;
+        quantize_write_q4(v0, v1, dst_k, lane);
+    } else if (wg < 40u) {
+        // --- V head h_kv = wg - 32 (128 floats -> RMSNorm eps=1e-6 -> Q4_0 kv_buf) ---
+        uint h_kv = wg - 32u;
+        uint e0 = lane * 2u;
+        uint v_base = v_off + b * 1024u + h_kv * 128u + e0;
+
+        float v0 = a[v_base];
+        float v1 = a[v_base + 1u];
+
+        float ss = subgroupAdd(v0 * v0 + v1 * v1);
+        float inv_rms = inversesqrt(ss * (1.0 / 128.0) + 1e-6);
+        v0 *= inv_rms;
+        v1 *= inv_rms;
+
+        uint slot = (is_swa != 0u) ? (pos % cap_pos) : pos;
+        uint dst_v = kv_layer_off + seq * seq_stride_w + slot * 288u + h_kv * 36u + 18u;
+        quantize_write_q4(v0, v1, dst_v, lane);
+    } else {
+        // --- R head h = wg - 40 (16 floats -> lanes 0..15, uniform subgroupAdd) ---
+        uint h = wg - 40u;
+        uint r_base = r_off + b * 384u + h * 16u;
+        uint rc_base = rel_clip_off + h * 16u;
+
+        float v = (lane < 16u) ? (a[r_base + lane] * wf[rc_base + lane]) : 0.0;
+        float norm2 = subgroupAdd(v * v);
+        float t2 = rel_clip_t * rel_clip_t;
+        float sc = (norm2 > t2) ? (rel_clip_t * inversesqrt(norm2)) : 1.0;
+        sc *= tau;
+
+        if (lane < 16u) {
+            a[r_base + lane] = v * sc;
+        }
+    }
+}
+#else
+#error "Unsupported ROPE_MODE"
+#endif

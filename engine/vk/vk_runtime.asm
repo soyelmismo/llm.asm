@@ -69,6 +69,16 @@ global vkrt_setup_descriptors
 global vkrt_create_pipeline_layout
 global vkrt_create_pipelines
 global vkrt_destroy_pipelines
+global vkrt_destroy_compute_resources
+global vkrt_create_cached_mapped_buffer
+global vkrt_setup_compute_pipelines
+global vkrt_copy_oneshot
+
+; Local constants for cached mapped buffer (VkBuf layout: +0=buf, +8=mem, +16=mapped)
+VK_MEMORY_HOST_VIS_COH_CACHED   equ 0x0000000E  ; HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+VKBUF_BUF                       equ 0
+VKBUF_MEM                       equ 8
+VKBUF_MAPPED                    equ 16
 
 section .text
 
@@ -1173,7 +1183,7 @@ vkrt_create_pipeline_layout:
 ; int64 vkrt_create_pipelines(const VkCtx *ctx [rdi], VkPipelineLayout layout [rsi],
 ;                             const void *spv_table [rdx], uint32 count [ecx],
 ;                             VkPipeline *out_pipes [r8])
-; spv_table entries: { int64 rel_off_from_table_start, uint64 byte_size } (16B each).
+; spv_table entries: { const void *spv_ptr, uint64 byte_size } (16B each).
 ; Rolls back all created pipelines on error.
 ; ============================================================================
 vkrt_create_pipelines:
@@ -1210,8 +1220,7 @@ vkrt_create_pipelines:
     ZERO_MEM rsp, VK_SM_CI_SIZE
     mov     rax, rbp
     shl     rax, 4                      ; idx * 16
-    mov     rcx, [r12 + rax]            ; rel_off_from_table_start
-    add     rcx, r12                    ; spv_ptr
+    mov     rcx, [r12 + rax]            ; spv_ptr
     mov     rdx, [r12 + rax + 8]        ; spv_size
     mov     dword [rsp + VK_SM_CI_STYPE], VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
     mov     [rsp + VK_SM_CI_CODE_SIZE], rdx
@@ -1324,6 +1333,330 @@ vkrt_destroy_pipelines:
     pop     r12
     pop     rbx
 .ret_fast:
+    ret
+
+
+; ============================================================================
+; void vkrt_destroy_compute_resources(VkCtx *ctx [rdi], VkPipeline *pipes [rsi],
+;                                     uint32 n_pipes [edx], uint64 *dsl_block [rcx])
+; dsl_block points to 4 contiguous qwords: [+0=DSL, +8=DPOOL, +16=DSET, +24=PLAYOUT].
+; Calls vkDeviceWaitIdle (if device != 0), vkrt_destroy_pipelines, and destroys/zeroes
+; playout, dpool/dset, dsl (checking non-NULL before each destroy).
+; ============================================================================
+vkrt_destroy_compute_resources:
+    test    rdi, rdi
+    jz      .ret_fast
+    mov     rax, [rdi + VKCTX_DEVICE]
+    test    rax, rax
+    jz      .ret_fast
+
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                         ; 5 pushes -> 16B aligned
+
+    mov     rbx, rdi                    ; ctx
+    mov     r12, rax                    ; device
+    mov     r13, rsi                    ; pipes
+    mov     r14d, edx                   ; n_pipes
+    mov     r15, rcx                    ; dsl_block
+
+    mov     rdi, r12
+    call    vkDeviceWaitIdle wrt ..plt
+
+    mov     rdi, rbx
+    mov     rsi, r13
+    mov     edx, r14d
+    call    vkrt_destroy_pipelines
+
+    test    r15, r15
+    jz      .done
+
+    ; Destroy pipeline layout ([dsl_block + 24])
+    mov     rsi, [r15 + 24]
+    test    rsi, rsi
+    jz      .no_playout
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkDestroyPipelineLayout wrt ..plt
+    mov     qword [r15 + 24], 0
+.no_playout:
+
+    ; Destroy descriptor pool ([dsl_block + 8]) and clear descriptor set ([dsl_block + 16])
+    mov     rsi, [r15 + 8]
+    test    rsi, rsi
+    jz      .no_dpool
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkDestroyDescriptorPool wrt ..plt
+    mov     qword [r15 + 8], 0
+.no_dpool:
+    mov     qword [r15 + 16], 0
+
+    ; Destroy descriptor set layout ([dsl_block + 0])
+    mov     rsi, [r15 + 0]
+    test    rsi, rsi
+    jz      .done
+    mov     rdi, r12
+    xor     edx, edx
+    call    vkDestroyDescriptorSetLayout wrt ..plt
+    mov     qword [r15 + 0], 0
+
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret_fast:
+    ret
+
+; ============================================================================
+; int64 vkrt_create_cached_mapped_buffer(VkCtx *ctx [rdi], uint64 size [rsi],
+;                                        uint32 usage [edx], VkBuf *out [rcx])
+; VkBuf layout: [+0 = VkBuffer, +8 = VkDeviceMemory, +16 = void *mapped].
+; Tries HOST_VISIBLE|HOST_COHERENT|HOST_CACHED (0x000E), falls back to
+; VK_MEMORY_HOST_VIS_COH (0x0006), then vkMapMemory into out+VKBUF_MAPPED.
+; Returns 0 on success, -1 on failure (with partial cleanup).
+; ============================================================================
+vkrt_create_cached_mapped_buffer:
+    test    rdi, rdi
+    jz      .err_null
+    test    rcx, rcx
+    jz      .err_null
+
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                      ; 4 pushes + 8B -> 16B aligned
+
+    mov     rbx, rdi                    ; ctx
+    mov     r12, rsi                    ; size
+    mov     r13d, edx                   ; usage
+    mov     r14, rcx                    ; out (VkBuf*)
+
+    mov     qword [r14 + VKBUF_BUF], 0
+    mov     qword [r14 + VKBUF_MEM], 0
+    mov     qword [r14 + VKBUF_MAPPED], 0
+
+    ; Attempt 1: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (0x000E)
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     edx, r13d
+    mov     ecx, VK_MEMORY_HOST_VIS_COH_CACHED
+    lea     r8,  [r14 + VKBUF_BUF]
+    lea     r9,  [r14 + VKBUF_MEM]
+    call    vkrt_create_buffer
+    test    rax, rax
+    jns     .do_map
+
+    ; Attempt 2: fallback to HOST_VISIBLE | HOST_COHERENT (0x0006)
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     edx, r13d
+    mov     ecx, VK_MEMORY_HOST_VIS_COH
+    lea     r8,  [r14 + VKBUF_BUF]
+    lea     r9,  [r14 + VKBUF_MEM]
+    call    vkrt_create_buffer
+    test    rax, rax
+    js      .fail_ret
+
+.do_map:
+    mov     rdi, [rbx + VKCTX_DEVICE]
+    mov     rsi, [r14 + VKBUF_MEM]
+    xor     edx, edx
+    mov     rcx, VK_WHOLE_SIZE
+    xor     r8d, r8d
+    lea     r9,  [r14 + VKBUF_MAPPED]
+    call    vkMapMemory wrt ..plt
+    test    eax, eax
+    jnz     .fail_cleanup
+
+    xor     eax, eax
+    jmp     .done
+
+.fail_cleanup:
+    mov     rdi, rbx
+    lea     rsi, [r14 + VKBUF_BUF]
+    lea     rdx, [r14 + VKBUF_MEM]
+    xor     ecx, ecx
+    call    vkrt_destroy_buffer
+    mov     qword [r14 + VKBUF_MAPPED], 0
+.fail_ret:
+    mov     rax, -1
+.done:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.err_null:
+    mov     rax, -1
+    ret
+
+; ============================================================================
+; int64 vkrt_setup_compute_pipelines(VkCtx *ctx [rdi], uint64 *dsl_block [rsi],
+;                                    const VkBuffer *bufs [rdx],
+;                                    uint32 n_bindings [ecx], uint32 pc_bytes [r8d],
+;                                    const void *spv_table [r9],
+;                                    uint32 n_pipes [rsp+8],
+;                                    VkPipeline *out_pipes [rsp+16])
+; Chains vkrt_setup_descriptors + vkrt_create_pipeline_layout + vkrt_create_pipelines.
+; dsl_block: [+0=DSL, +8=DPOOL, +16=DSET, +24=PLAYOUT].
+; Rolls back all partial resources on failure and returns -1; returns 0 on success.
+; ============================================================================
+vkrt_setup_compute_pipelines:
+    test    rdi, rdi
+    jz      .err_args
+    test    rsi, rsi
+    jz      .err_args
+
+    mov     r10d, [rsp + 8]             ; n_pipes
+    mov     r11,  [rsp + 16]            ; out_pipes
+
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6 pushes + 8B -> 16B aligned
+
+    mov     rbx, rdi                    ; ctx
+    mov     rbp, rsi                    ; dsl_block
+    mov     r12d, r8d                   ; pc_bytes
+    mov     r13, r9                     ; spv_table
+    mov     r14d, r10d                  ; n_pipes
+    mov     r15, r11                    ; out_pipes
+
+    mov     qword [rbp + 24], 0         ; playout = 0
+
+    ; 1. vkrt_setup_descriptors(ctx, bufs, n_bindings, &dsl, &dpool, &dset)
+    mov     rsi, rdx                    ; bufs (const VkBuffer*)
+    mov     edx, ecx                    ; n_bindings
+    mov     rdi, rbx                    ; ctx
+    lea     rcx, [rbp + 0]              ; out_dsl
+    lea     r8,  [rbp + 8]              ; out_pool
+    lea     r9,  [rbp + 16]             ; out_set
+    call    vkrt_setup_descriptors
+    test    rax, rax
+    js      .fail_ret
+
+    ; 2. vkrt_create_pipeline_layout(ctx, dsl, pc_bytes, &playout)
+    mov     rdi, rbx
+    mov     rsi, [rbp + 0]              ; dsl
+    mov     edx, r12d                   ; pc_bytes
+    lea     rcx, [rbp + 24]             ; out_layout
+    call    vkrt_create_pipeline_layout
+    test    rax, rax
+    js      .fail_cleanup
+
+    ; 3. vkrt_create_pipelines(ctx, playout, spv_table, n_pipes, out_pipes)
+    mov     rdi, rbx
+    mov     rsi, [rbp + 24]             ; playout
+    mov     rdx, r13                    ; spv_table
+    mov     ecx, r14d                   ; n_pipes
+    mov     r8,  r15                    ; out_pipes
+    call    vkrt_create_pipelines
+    test    rax, rax
+    js      .fail_cleanup
+
+    xor     eax, eax
+    jmp     .done
+
+.fail_cleanup:
+    mov     rdi, rbx
+    xor     esi, esi
+    xor     edx, edx
+    mov     rcx, rbp
+    call    vkrt_destroy_compute_resources
+.fail_ret:
+    mov     rax, -1
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.err_args:
+    mov     rax, -1
+    ret
+
+; ============================================================================
+; int64 vkrt_copy_oneshot(VkCtx *ctx [rdi], VkCommandBuffer cmd [rsi],
+;                         VkBuffer src [rdx], uint64 src_off [rcx],
+;                         VkBuffer dst [r8], uint64 dst_off [r9],
+;                         uint64 size [rsp+8])
+; Performs reset + begin(ONE_TIME_SUBMIT) + vkCmdCopyBuffer + end + submit_wait + reset.
+; Returns 0 on success (or size == 0), -1 on failure.
+; ============================================================================
+vkrt_copy_oneshot:
+    mov     r10, [rsp + 8]              ; size
+    test    r10, r10
+    jz      .ret_zero
+
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 72                     ; 4 pushes + 72B -> 16B aligned (32B BI + 24B Copy + 16B pad)
+
+    mov     rbx, rdi                    ; ctx
+    mov     r12, rsi                    ; cmd
+    mov     r13, rdx                    ; src
+    mov     r14, r8                     ; dst
+
+    mov     [rsp + 32 + VK_BUF_COPY_SRC_OFF], rcx
+    mov     [rsp + 32 + VK_BUF_COPY_DST_OFF], r9
+    mov     [rsp + 32 + VK_BUF_COPY_COPY_SIZE], r10
+
+    mov     rdi, r12
+    xor     esi, esi
+    call    vkResetCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .fail
+
+    ZERO_MEM rsp, VK_CMD_BUF_BI_SIZE
+    mov     dword [rsp + VK_CMD_BUF_BI_STYPE], VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov     dword [rsp + VK_CMD_BUF_BI_FLAGS], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    mov     rdi, r12
+    mov     rsi, rsp
+    call    vkBeginCommandBuffer wrt ..plt
+    test    eax, eax
+    jnz     .fail
+
+    mov     rdi, r12
+    mov     rsi, r13                    ; src
+    mov     rdx, r14                    ; dst
+    mov     ecx, 1                      ; regionCount
+    lea     r8,  [rsp + 32]             ; pRegions
+    call    vkCmdCopyBuffer wrt ..plt
+
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    vkrt_end_submit_reset
+    test    rax, rax
+    js      .fail
+
+    xor     eax, eax
+    jmp     .done
+.fail:
+    mov     rax, -1
+.done:
+    add     rsp, 72
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.ret_zero:
+    xor     eax, eax
     ret
 
 section .rodata
