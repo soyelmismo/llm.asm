@@ -415,17 +415,117 @@ layout(push_constant) uniform PC {
 
 shared float sh_red[8];
 #if ROPE_MODE == 2
-shared float sh_k[128];
-shared float sh_v[128];
-shared float sh_sc_k[4];
-shared float sh_sc_v[4];
+shared float sh_q8_0[64];
+shared float sh_q8_1[64];
 
-uint pack_i8x4(float a0, float a1, float a2, float a3, float inv_sc) {
-    uint b0 = uint(clamp(int(round(a0 * inv_sc)), -127, 127)) & 255u;
-    uint b1 = uint(clamp(int(round(a1 * inv_sc)), -127, 127)) & 255u;
-    uint b2 = uint(clamp(int(round(a2 * inv_sc)), -127, 127)) & 255u;
-    uint b3 = uint(clamp(int(round(a3 * inv_sc)), -127, 127)) & 255u;
-    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+void quantize_write_q8_hd128(float v0, float v1, uint dst_base, uint tid) {
+    // Lanes 0..31 hold blk0 (v0) & blk2 (v1); lanes 32..63 hold blk1 (v0) & blk3 (v1)
+    if (gl_SubgroupSize >= 64u) {
+        // Polaris 10 Wave64 fast path: 0 LDS, 0 barriers
+        float m0 = abs(v0);
+        m0 = max(m0, subgroupShuffleXor(m0, 16u));
+        m0 = max(m0, subgroupShuffleXor(m0,  8u));
+        m0 = max(m0, subgroupShuffleXor(m0,  4u));
+        m0 = max(m0, subgroupShuffleXor(m0,  2u));
+        m0 = max(m0, subgroupShuffleXor(m0,  1u));
+
+        float m1 = abs(v1);
+        m1 = max(m1, subgroupShuffleXor(m1, 16u));
+        m1 = max(m1, subgroupShuffleXor(m1,  8u));
+        m1 = max(m1, subgroupShuffleXor(m1,  4u));
+        m1 = max(m1, subgroupShuffleXor(m1,  2u));
+        m1 = max(m1, subgroupShuffleXor(m1,  1u));
+
+        float sc0 = m0 * (1.0 / 127.0);
+        float sc1 = m1 * (1.0 / 127.0);
+        float sc0_hi = subgroupShuffleXor(sc0, 32u);
+        float sc1_hi = subgroupShuffleXor(sc1, 32u);
+        if (tid == 0u) {
+            kv[dst_base + 32u] = packHalf2x16(vec2(sc0, sc0_hi));
+            kv[dst_base + 33u] = packHalf2x16(vec2(sc1, sc1_hi));
+        }
+
+        float inv_sc0 = (sc0 > 0.0) ? (1.0 / sc0) : 0.0;
+        float inv_sc1 = (sc1 > 0.0) ? (1.0 / sc1) : 0.0;
+
+        uint q0 = uint(clamp(int(round(v0 * inv_sc0)), -127, 127)) & 255u;
+        uint q1 = uint(clamp(int(round(v1 * inv_sc1)), -127, 127)) & 255u;
+
+        uint p0_01 = q0 | (subgroupShuffleXor(q0, 1u) << 8u);
+        uint w0    = p0_01 | (subgroupShuffleXor(p0_01, 2u) << 16u);
+        uint p1_01 = q1 | (subgroupShuffleXor(q1, 1u) << 8u);
+        uint w1    = p1_01 | (subgroupShuffleXor(p1_01, 2u) << 16u);
+
+        if ((tid & 3u) == 0u) {
+            kv[dst_base + (tid >> 2u)]       = w0;
+            kv[dst_base + 16u + (tid >> 2u)] = w1;
+        }
+    } else {
+        // Portable fallback for gl_SubgroupSize < 64u (Wave32/16/8/4/1).
+        // gl_SubgroupSize is device/workgroup-uniform so barriers here are 100% uniform.
+        sh_q8_0[tid] = abs(v0);
+        sh_q8_1[tid] = abs(v1);
+        memoryBarrierShared();
+        barrier();
+
+        for (uint stride = 16u; stride >= 1u; stride >>= 1u) {
+            if ((tid & 31u) < stride) {
+                sh_q8_0[tid] = max(sh_q8_0[tid], sh_q8_0[tid + stride]);
+                sh_q8_1[tid] = max(sh_q8_1[tid], sh_q8_1[tid + stride]);
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        uint  blk_base = tid & 32u;
+        float sc0 = sh_q8_0[blk_base] * (1.0 / 127.0);
+        float sc1 = sh_q8_1[blk_base] * (1.0 / 127.0);
+        if (tid == 0u) {
+            float sc0_hi = sh_q8_0[32u] * (1.0 / 127.0);
+            float sc1_hi = sh_q8_1[32u] * (1.0 / 127.0);
+            kv[dst_base + 32u] = packHalf2x16(vec2(sc0, sc0_hi));
+            kv[dst_base + 33u] = packHalf2x16(vec2(sc1, sc1_hi));
+        }
+
+        float inv_sc0 = (sc0 > 0.0) ? (1.0 / sc0) : 0.0;
+        float inv_sc1 = (sc1 > 0.0) ? (1.0 / sc1) : 0.0;
+
+        uint q0 = uint(clamp(int(round(v0 * inv_sc0)), -127, 127)) & 255u;
+        uint q1 = uint(clamp(int(round(v1 * inv_sc1)), -127, 127)) & 255u;
+
+        if (gl_SubgroupSize >= 4u) {
+            uint p0_01 = q0 | (subgroupShuffleXor(q0, 1u) << 8u);
+            uint w0    = p0_01 | (subgroupShuffleXor(p0_01, 2u) << 16u);
+            uint p1_01 = q1 | (subgroupShuffleXor(q1, 1u) << 8u);
+            uint w1    = p1_01 | (subgroupShuffleXor(p1_01, 2u) << 16u);
+            if ((tid & 3u) == 0u) {
+                kv[dst_base + (tid >> 2u)]       = w0;
+                kv[dst_base + 16u + (tid >> 2u)] = w1;
+            }
+        } else {
+            memoryBarrierShared();
+            barrier();
+            sh_q8_0[tid] = float(q0);
+            sh_q8_1[tid] = float(q1);
+            memoryBarrierShared();
+            barrier();
+            if ((tid & 3u) == 0u) {
+                uint w0 = uint(sh_q8_0[tid])
+                        | (uint(sh_q8_0[tid + 1u]) << 8u)
+                        | (uint(sh_q8_0[tid + 2u]) << 16u)
+                        | (uint(sh_q8_0[tid + 3u]) << 24u);
+                uint w1 = uint(sh_q8_1[tid])
+                        | (uint(sh_q8_1[tid + 1u]) << 8u)
+                        | (uint(sh_q8_1[tid + 2u]) << 16u)
+                        | (uint(sh_q8_1[tid + 3u]) << 24u);
+                kv[dst_base + (tid >> 2u)]       = w0;
+                kv[dst_base + 16u + (tid >> 2u)] = w1;
+            }
+        }
+        // Prevent WAR race on sh_q8_0/sh_q8_1 between consecutive K and V calls
+        memoryBarrierShared();
+        barrier();
+    }
 }
 #endif
 
@@ -504,45 +604,16 @@ void main() {
 
 #if ROPE_MODE == 2
     uint v_src = v_off + h * head_dim;
-    sh_k[tid]       = r0;
-    sh_k[tid + 64u] = r1;
-    sh_v[tid]       = (tid < half_hd) ? a[v_src + tid] : 0.0;
-    sh_v[tid + 64u] = (tid < half_hd) ? a[v_src + tid + half_hd] : 0.0;
-    barrier();
-
-    if (tid < 4u) {
-        uint base = tid << 5u;
-        float mk = 0.0;
-        float mv = 0.0;
-        for (uint i = 0u; i < 32u; ++i) {
-            mk = max(mk, abs(sh_k[base + i]));
-            mv = max(mv, abs(sh_v[base + i]));
-        }
-        sh_sc_k[tid] = mk * (1.0 / 127.0);
-        sh_sc_v[tid] = mv * (1.0 / 127.0);
-    }
-    barrier();
+    float v0   = (tid < half_hd) ? a[v_src + tid] : 0.0;
+    float v1   = (tid < half_hd) ? a[v_src + tid + half_hd] : 0.0;
 
     uint slot_pos  = (is_ring != 0u) ? (pos & 255u) : pos;
     uint entry_off = (h * kv_cap + slot_pos) * 34u;
     uint k_dst     = k_cache_off + entry_off;
     uint v_dst     = v_cache_off + entry_off;
 
-    if (tid < 32u) {
-        uint blk = tid >> 3u;
-        uint i0  = tid << 2u;
-        float sk = sh_sc_k[blk];
-        float sv = sh_sc_v[blk];
-        float inv_sk = (sk > 0.0) ? (1.0 / sk) : 0.0;
-        float inv_sv = (sv > 0.0) ? (1.0 / sv) : 0.0;
-        kv[k_dst + tid] = pack_i8x4(sh_k[i0], sh_k[i0 + 1u], sh_k[i0 + 2u], sh_k[i0 + 3u], inv_sk);
-        kv[v_dst + tid] = pack_i8x4(sh_v[i0], sh_v[i0 + 1u], sh_v[i0 + 2u], sh_v[i0 + 3u], inv_sv);
-    }
-    if (tid < 2u) {
-        uint s0 = tid * 2u;
-        kv[k_dst + 32u + tid] = packHalf2x16(vec2(sh_sc_k[s0], sh_sc_k[s0 + 1u]));
-        kv[v_dst + 32u + tid] = packHalf2x16(vec2(sh_sc_v[s0], sh_sc_v[s0 + 1u]));
-    }
+    quantize_write_q8_hd128(r0, r1, k_dst, tid);
+    quantize_write_q8_hd128(v0, v1, v_dst, tid);
 #else
     if (tid < half_hd) {
         uint kv_elem = (h * kv_cap + pos) * head_dim;

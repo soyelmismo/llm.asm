@@ -42,25 +42,35 @@ vec4 unpack_i8x4(uint u) {
 void online_softmax_exp_2(float score, float v0, float v1,
                           inout float m, inout float l,
                           inout float acc0, inout float acc1) {
-    float m_new = max(m, score);
-    float a_old = exp(m - m_new);
-    float a_new = exp(score - m_new);
-    l    = fma(l, a_old, a_new);
-    acc0 = fma(acc0, a_old, a_new * v0);
-    acc1 = fma(acc1, a_old, a_new * v1);
-    m    = m_new;
+    if (score > m) {
+        float alpha = exp(m - score);
+        l    = fma(l, alpha, 1.0);
+        acc0 = fma(acc0, alpha, v0);
+        acc1 = fma(acc1, alpha, v1);
+        m    = score;
+    } else {
+        float w_p = exp(score - m);
+        l   += w_p;
+        acc0 = fma(w_p, v0, acc0);
+        acc1 = fma(w_p, v1, acc1);
+    }
 }
 
 void online_softmax_exp2_2(float score, float v0, float v1,
                            inout float m, inout float l,
                            inout float acc0, inout float acc1) {
-    float m_new = max(m, score);
-    float a_old = exp2(m - m_new);
-    float a_new = exp2(score - m_new);
-    l    = fma(l, a_old, a_new);
-    acc0 = fma(acc0, a_old, a_new * v0);
-    acc1 = fma(acc1, a_old, a_new * v1);
-    m    = m_new;
+    if (score > m) {
+        float alpha = exp2(m - score);
+        l    = fma(l, alpha, 1.0);
+        acc0 = fma(acc0, alpha, v0);
+        acc1 = fma(acc1, alpha, v1);
+        m    = score;
+    } else {
+        float w_p = exp2(score - m);
+        l   += w_p;
+        acc0 = fma(w_p, v0, acc0);
+        acc1 = fma(w_p, v1, acc1);
+    }
 }
 
 // ============================================================================
@@ -397,16 +407,23 @@ void v_accum_safe(float d, float sc_v, vec4 v0, vec4 v1, vec4 v2, vec4 v3,
 void v_accum_fast(float d, float sc_v, vec4 v0, vec4 v1, vec4 v2, vec4 v3,
                   inout float m, inout float l,
                   inout vec4 a0, inout vec4 a1, inout vec4 a2, inout vec4 a3) {
-    float mn = max(m, d);
-    float al = exp2(m - mn);
-    float wp = exp2(d - mn);
-    float ws = wp * sc_v;
-    l  = fma(l, al, wp);
-    a0 = fma(vec4(ws), v0, a0 * al);
-    a1 = fma(vec4(ws), v1, a1 * al);
-    a2 = fma(vec4(ws), v2, a2 * al);
-    a3 = fma(vec4(ws), v3, a3 * al);
-    m  = mn;
+    if (d > m) {
+        float al = exp2(m - d);
+        l  = fma(l, al, 1.0);
+        a0 = fma(vec4(sc_v), v0, a0 * al);
+        a1 = fma(vec4(sc_v), v1, a1 * al);
+        a2 = fma(vec4(sc_v), v2, a2 * al);
+        a3 = fma(vec4(sc_v), v3, a3 * al);
+        m  = d;
+    } else {
+        float wp = exp2(d - m);
+        float ws = wp * sc_v;
+        l += wp;
+        a0 = fma(vec4(ws), v0, a0);
+        a1 = fma(vec4(ws), v1, a1);
+        a2 = fma(vec4(ws), v2, a2);
+        a3 = fma(vec4(ws), v3, a3);
+    }
 }
 
 void main() {
@@ -820,15 +837,19 @@ void main() {
 
         float score = dot_qk + rel_dot - t_h;
 
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float w_p   = exp(score - m_new);
-        l = fma(l, alpha, w_p);
-
         vec2 kv_v = dequant_q4_pair(k_base + 18u, w_rel, nib_shift, sc_rel, sc_hi);
-        acc0 = fma(w_p, kv_v.x, acc0 * alpha);
-        acc1 = fma(w_p, kv_v.y, acc1 * alpha);
-        m = m_new;
+        if (score > m) {
+            float alpha = exp(m - score);
+            l    = fma(l, alpha, 1.0);
+            acc0 = fma(acc0, alpha, kv_v.x);
+            acc1 = fma(acc1, alpha, kv_v.y);
+            m    = score;
+        } else {
+            float w_p = exp(score - m);
+            l   += w_p;
+            acc0 = fma(w_p, kv_v.x, acc0);
+            acc1 = fma(w_p, kv_v.y, acc1);
+        }
     }
 
     float inv_l = 1.0 / l;

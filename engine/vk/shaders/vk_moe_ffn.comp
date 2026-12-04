@@ -25,6 +25,7 @@ layout(set = 0, binding = 4) readonly buffer ExpCache { uint  ec[]; };
 
 #if MOE_MODE == 0
 layout(std430, set = 0, binding = 1)  buffer ArenaBuf4 { vec4 a4[]; };
+layout(std430, set = 0, binding = 4) readonly buffer ExpCache4 { uvec4 ec4[]; };
 
 shared float s_x[32][17];
 shared float s_wg[32][33];
@@ -94,8 +95,11 @@ void moe_gate_up_dot(uint g_row, uint u_row, uint q_words, uint x_base, uint K_l
                      out float acc_g, out float acc_u) {
     acc_g = 0.0;
     acc_u = 0.0;
+    uint x_base4 = x_base >> 2u;
     if ((K_len & 2047u) == 0u) {
-        // Fast path for K = 2048 (64 blocks of 32): 1 full Q4_0 block per lane in 1 iter
+        // Fast path for K = 2048 (64 blocks of 32): 1 full Q4_0 block per lane via buffer_load_dwordx4
+        uint g_row4 = g_row >> 2u;
+        uint u_row4 = u_row >> 2u;
         for (uint k0 = 0u; k0 < K_len; k0 += 2048u) {
             uint blk    = (k0 >> 5u) + tid;
             uint s_idx  = blk >> 1u;
@@ -104,41 +108,53 @@ void moe_gate_up_dot(uint g_row, uint u_row, uint q_words, uint x_base, uint K_l
             float dg    = ((blk & 1u) == 0u) ? sc_g.x : sc_g.y;
             float du    = ((blk & 1u) == 0u) ? sc_u.x : sc_u.y;
 
-            uint w_base = blk << 2u;
-            uint x_blk  = x_base + (blk << 5u);
+            uvec4 qg4   = ec4[g_row4 + blk];
+            uvec4 qu4   = ec4[u_row4 + blk];
+            uint x4_blk = x_base4 + (blk << 3u);
             float bg    = 0.0;
             float bu    = 0.0;
 
-            for (uint j = 0u; j < 4u; ++j) {
-                uint x_idx = x_blk + (j << 3u);
-                float x0 = a[x_idx + 0u], x1 = a[x_idx + 1u];
-                float x2 = a[x_idx + 2u], x3 = a[x_idx + 3u];
-                float x4 = a[x_idx + 4u], x5 = a[x_idx + 5u];
-                float x6 = a[x_idx + 6u], x7 = a[x_idx + 7u];
-                vec4 xe  = vec4(x0, x2, x4, x6);
-                vec4 xo  = vec4(x1, x3, x5, x7);
-                float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+            vec4 xv0, xv1, xe, xo;
+            float zp;
 
-                bg += dot_q4_8_unscaled(ec[g_row + w_base + j], xe, xo, zp);
-                bu += dot_q4_8_unscaled(ec[u_row + w_base + j], xe, xo, zp);
-            }
+            xv0 = a4[x4_blk + 0u]; xv1 = a4[x4_blk + 1u];
+            xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z); xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+            zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
+            bg += dot_q4_8_unscaled(qg4.x, xe, xo, zp);
+            bu += dot_q4_8_unscaled(qu4.x, xe, xo, zp);
+
+            xv0 = a4[x4_blk + 2u]; xv1 = a4[x4_blk + 3u];
+            xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z); xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+            zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
+            bg += dot_q4_8_unscaled(qg4.y, xe, xo, zp);
+            bu += dot_q4_8_unscaled(qu4.y, xe, xo, zp);
+
+            xv0 = a4[x4_blk + 4u]; xv1 = a4[x4_blk + 5u];
+            xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z); xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+            zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
+            bg += dot_q4_8_unscaled(qg4.z, xe, xo, zp);
+            bu += dot_q4_8_unscaled(qu4.z, xe, xo, zp);
+
+            xv0 = a4[x4_blk + 6u]; xv1 = a4[x4_blk + 7u];
+            xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z); xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+            zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
+            bg += dot_q4_8_unscaled(qg4.w, xe, xo, zp);
+            bu += dot_q4_8_unscaled(qu4.w, xe, xo, zp);
 
             acc_g = fma(bg, dg, acc_g);
             acc_u = fma(bu, du, acc_u);
         }
     } else {
-        // General path for any K multiple of 64 (8 weights per lane per iter)
+        // General path for any K multiple of 64 (8 weights per lane per iter, vec4 x loads)
         for (uint k0 = 0u; k0 < K_len; k0 += 512u) {
             uint kk = k0 + (tid << 3u);
             if (kk < K_len) {
-                uint x_idx = x_base + kk;
-                float x0 = a[x_idx + 0u], x1 = a[x_idx + 1u];
-                float x2 = a[x_idx + 2u], x3 = a[x_idx + 3u];
-                float x4 = a[x_idx + 4u], x5 = a[x_idx + 5u];
-                float x6 = a[x_idx + 6u], x7 = a[x_idx + 7u];
-                vec4 xe  = vec4(x0, x2, x4, x6);
-                vec4 xo  = vec4(x1, x3, x5, x7);
-                float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+                uint x4 = x_base4 + (kk >> 2u);
+                vec4 xv0 = a4[x4 + 0u];
+                vec4 xv1 = a4[x4 + 1u];
+                vec4 xe  = vec4(xv0.x, xv0.z, xv1.x, xv1.z);
+                vec4 xo  = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+                float zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
 
                 uint w_idx = kk >> 3u;
                 uint blk   = kk >> 5u;
@@ -157,17 +173,16 @@ void moe_gate_up_dot(uint g_row, uint u_row, uint q_words, uint x_base, uint K_l
 
 float moe_down_dot(uint d_row, uint q_words, uint x_base, uint K_len, uint tid) {
     float acc = 0.0;
+    uint x_base4 = x_base >> 2u;
     for (uint k0 = 0u; k0 < K_len; k0 += 512u) {
         uint kk = k0 + (tid << 3u);
         if (kk < K_len) {
-            uint x_idx = x_base + kk;
-            float x0 = a[x_idx + 0u], x1 = a[x_idx + 1u];
-            float x2 = a[x_idx + 2u], x3 = a[x_idx + 3u];
-            float x4 = a[x_idx + 4u], x5 = a[x_idx + 5u];
-            float x6 = a[x_idx + 6u], x7 = a[x_idx + 7u];
-            vec4 xe  = vec4(x0, x2, x4, x6);
-            vec4 xo  = vec4(x1, x3, x5, x7);
-            float zp = -8.0 * ((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7));
+            uint x4  = x_base4 + (kk >> 2u);
+            vec4 xv0 = a4[x4 + 0u];
+            vec4 xv1 = a4[x4 + 1u];
+            vec4 xe  = vec4(xv0.x, xv0.z, xv1.x, xv1.z);
+            vec4 xo  = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
+            float zp = -8.0 * ((xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w));
 
             uint qw  = ec[d_row + (kk >> 3u)];
             uint blk = kk >> 5u;
