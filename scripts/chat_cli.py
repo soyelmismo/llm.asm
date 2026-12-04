@@ -653,14 +653,243 @@ class RawLineEditor:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
 
 
+THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<|thought>", "<thought|>"),
+)
+
+
+class ThinkStreamParser:
+    """Streaming state machine separating inline thinking blocks from final answers.
+
+    Supports:
+      - <think>...</think>
+      - <thought>...</thought>
+      - <|thought>...<thought|>
+
+    Buffers partial tag prefixes across chunk boundaries so raw tags are never emitted
+    or split, while immediately flushing false positives (e.g. '2 < 3', '<span>hi</span>').
+    """
+
+    def __init__(self, tag_pairs: tuple[tuple[str, str], ...] = THINK_TAG_PAIRS) -> None:
+        self._tag_pairs = tag_pairs
+        self._in_think = False
+        self._close_tag = ""
+        self._buf = ""
+        self._strip_leading_answer_nl = False
+
+    @property
+    def in_think(self) -> bool:
+        return self._in_think
+
+    def _emit_answer(self, events: list[tuple[str, str]], text: str) -> None:
+        if not text:
+            return
+        if self._strip_leading_answer_nl:
+            text = text.lstrip("\r\n")
+            if not text:
+                return
+            self._strip_leading_answer_nl = False
+        events.append(("answer", text))
+
+    @staticmethod
+    def _trailing_prefix_start(buf: str, candidates: tuple[str, ...]) -> Optional[int]:
+        earliest: Optional[int] = None
+        blen = len(buf)
+        for tag in candidates:
+            max_len = min(blen, len(tag) - 1)
+            for length in range(max_len, 0, -1):
+                if buf.endswith(tag[:length]):
+                    pos = blen - length
+                    if earliest is None or pos < earliest:
+                        earliest = pos
+                    break
+        return earliest
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        events: list[tuple[str, str]] = []
+        open_tags = tuple(pair[0] for pair in self._tag_pairs)
+
+        while self._buf:
+            if not self._in_think:
+                best_idx = -1
+                best_open = ""
+                best_close = ""
+                for otag, ctag in self._tag_pairs:
+                    idx = self._buf.find(otag)
+                    if idx != -1 and (best_idx == -1 or idx < best_idx):
+                        best_idx = idx
+                        best_open = otag
+                        best_close = ctag
+
+                if best_idx != -1:
+                    if best_idx > 0:
+                        self._emit_answer(events, self._buf[:best_idx])
+                    self._buf = self._buf[best_idx + len(best_open):]
+                    self._in_think = True
+                    self._close_tag = best_close
+                    events.append(("think_start", ""))
+                    continue
+
+                pref_idx = self._trailing_prefix_start(self._buf, open_tags)
+                if pref_idx is not None:
+                    if pref_idx > 0:
+                        self._emit_answer(events, self._buf[:pref_idx])
+                    self._buf = self._buf[pref_idx:]
+                else:
+                    self._emit_answer(events, self._buf)
+                    self._buf = ""
+                break
+            else:
+                idx = self._buf.find(self._close_tag)
+                if idx != -1:
+                    if idx > 0:
+                        events.append(("think", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(self._close_tag):]
+                    self._in_think = False
+                    self._close_tag = ""
+                    self._strip_leading_answer_nl = True
+                    events.append(("think_end", ""))
+                    continue
+
+                pref_idx = self._trailing_prefix_start(self._buf, (self._close_tag,))
+                if pref_idx is not None:
+                    if pref_idx > 0:
+                        events.append(("think", self._buf[:pref_idx]))
+                    self._buf = self._buf[pref_idx:]
+                else:
+                    events.append(("think", self._buf))
+                    self._buf = ""
+                break
+
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        events: list[tuple[str, str]] = []
+        if self._in_think:
+            if self._buf:
+                events.append(("think", self._buf))
+                self._buf = ""
+            self._in_think = False
+            self._close_tag = ""
+            self._strip_leading_answer_nl = True
+            events.append(("think_end", ""))
+        elif self._buf:
+            self._emit_answer(events, self._buf)
+            self._buf = ""
+        return events
+
+
+class _StreamRenderer:
+    """Renders thinking blocks (dim italic or collapsed) and final answer text cleanly."""
+
+    def __init__(self, show_thinking: bool = True, is_tty: bool = True) -> None:
+        self.show_thinking = show_thinking
+        self.is_tty = is_tty
+        self.in_think = False
+        self.think_chars = 0
+        self._think_started_text = False
+        self._think_ended_with_nl = True
+        self._answer_ended_with_nl = False
+        self.answer_parts: list[str] = []
+
+    def start_think(self) -> None:
+        if self.in_think:
+            return
+        self.in_think = True
+        self.think_chars = 0
+        self._think_started_text = False
+        self._think_ended_with_nl = True
+        if self.show_thinking:
+            if self.is_tty:
+                sys.stdout.write("\x1b[2;3m\u256d\u2500 thinking\n")
+            else:
+                sys.stdout.write("Thinking:\n")
+            sys.stdout.flush()
+
+    def write_think(self, text: str) -> None:
+        if not text:
+            return
+        if not self.in_think:
+            self.start_think()
+        self.think_chars += len(text)
+        if self.show_thinking:
+            out = text
+            if not self._think_started_text:
+                out = out.lstrip("\r\n")
+                if not out:
+                    return
+                self._think_started_text = True
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            self._think_ended_with_nl = out.endswith("\n")
+
+    def end_think(self) -> None:
+        if not self.in_think:
+            return
+        self.in_think = False
+        if self.show_thinking:
+            if not self._think_ended_with_nl:
+                sys.stdout.write("\n")
+            if self.is_tty:
+                sys.stdout.write("\u2570\u2500\x1b[0m\n")
+            else:
+                sys.stdout.write("---\n")
+        else:
+            indicator = f"[thought: {self.think_chars} chars]\n"
+            if self.is_tty:
+                sys.stdout.write(f"\x1b[2m{indicator}\x1b[0m")
+            else:
+                sys.stdout.write(indicator)
+        sys.stdout.flush()
+
+    def write_answer(self, text: str) -> None:
+        if not text:
+            return
+        if self.in_think:
+            self.end_think()
+        self.answer_parts.append(text)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        self._answer_ended_with_nl = text.endswith("\n")
+
+    def apply_events(self, events: list[tuple[str, str]]) -> None:
+        for kind, text in events:
+            if kind == "think_start":
+                self.start_think()
+            elif kind == "think":
+                self.write_think(text)
+            elif kind == "think_end":
+                self.end_think()
+            elif kind == "answer":
+                self.write_answer(text)
+
+    def finish(self) -> str:
+        if self.in_think:
+            self.end_think()
+        if self.is_tty:
+            sys.stdout.write("\x1b[0m")
+        if self.answer_parts and not self._answer_ended_with_nl:
+            sys.stdout.write("\n")
+        elif not self.answer_parts and self.think_chars == 0:
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+        return "".join(self.answer_parts)
+
+
 def stream_chat_completion(
     base_url: str,
     model_name: str,
     messages: list[dict[str, str]],
     max_tokens: int,
     max_ctx: int,
+    show_thinking: bool = True,
 ) -> tuple[str, dict[str, Any], bool]:
-    """Stream /v1/chat/completions over SSE and return (assistant_text, metrics, interrupted)."""
+    """Stream /v1/chat/completions over SSE and return (final_answer, metrics, interrupted)."""
     parsed = urlparse(f"{base_url.rstrip('/')}/v1/chat/completions")
     conn_cls = (
         http.client.HTTPSConnection
@@ -682,12 +911,12 @@ def stream_chat_completion(
 
     conn = conn_cls(host, port, timeout=600)
     is_tty = sys.stdout.isatty()
-    content_parts: list[str] = []
+    parser = ThinkStreamParser()
+    renderer = _StreamRenderer(show_thinking=show_thinking, is_tty=is_tty)
     streamed_chunks = 0
     prompt_tokens = 0
     cached_tokens = 0
     completion_tokens = 0
-    in_reasoning = False
     interrupted = False
 
     t_req = time.perf_counter()
@@ -742,34 +971,21 @@ def stream_chat_completion(
                 if t_first_tok is None:
                     t_first_tok = time.perf_counter()
                 streamed_chunks += 1
-                if not in_reasoning:
-                    in_reasoning = True
-                    if is_tty:
-                        sys.stdout.write("\x1b[2m")
-                sys.stdout.write(rc)
-                sys.stdout.flush()
+                renderer.write_think(rc)
 
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
                 if t_first_tok is None:
                     t_first_tok = time.perf_counter()
                 streamed_chunks += 1
-                if in_reasoning:
-                    in_reasoning = False
-                    if is_tty:
-                        sys.stdout.write("\x1b[0m\n")
-                    else:
-                        sys.stdout.write("\n")
-                content_parts.append(piece)
-                sys.stdout.write(piece)
-                sys.stdout.flush()
+                if renderer.in_think and not parser.in_think:
+                    renderer.end_think()
+                renderer.apply_events(parser.feed(piece))
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        if in_reasoning and is_tty:
-            sys.stdout.write("\x1b[0m")
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+        renderer.apply_events(parser.flush())
+        final_answer = renderer.finish()
         conn.close()
 
     t_end = time.perf_counter()
@@ -787,7 +1003,7 @@ def stream_chat_completion(
         decode_s=decode_s,
         max_ctx=max_ctx,
     )
-    return "".join(content_parts), metrics, interrupted
+    return final_answer, metrics, interrupted
 
 
 def print_models_list(
@@ -835,6 +1051,7 @@ def print_help(console: Optional[Any] = None) -> None:
         "  /ctx <N>          Change context limit and reload current model",
         "  /max <N>          Change max_tokens per reply (default 1024)",
         "  /system [text]    Show or update system prompt ('/system clear' to clear)",
+        "  /think [show|hide] Toggle thinking display (default: show)",
         "  /clear            Reset conversation history",
         "  /help             Show this help",
         "  /exit, /quit      Exit",
@@ -891,6 +1108,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ctx_override: Optional[int] = args.ctx
     max_tokens = max(1, int(args.max_tokens))
     system_prompt: Optional[str] = args.system
+    show_thinking: bool = True
     history: list[dict[str, str]] = []
 
     try:
@@ -1041,6 +1259,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                         system_prompt = arg
                         print("System prompt updated.")
                     continue
+                if cmd == "/think":
+                    val = arg.lower()
+                    if not val:
+                        show_thinking = not show_thinking
+                    elif val in ("show", "on", "1", "true"):
+                        show_thinking = True
+                    elif val in ("hide", "off", "0", "false"):
+                        show_thinking = False
+                    else:
+                        cur = "show" if show_thinking else "hide"
+                        print(f"Usage: /think [show|hide] (current: {cur})")
+                        continue
+                    mode_str = "show" if show_thinking else "hide (collapsed)"
+                    print(f"Thinking display: {mode_str}")
+                    continue
 
                 print(f"Unknown command: {cmd}. Use /help to list commands.")
                 continue
@@ -1061,12 +1294,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                     messages=messages,
                     max_tokens=max_tokens,
                     max_ctx=backend.active_ctx,
+                    show_thinking=show_thinking,
                 )
             except Exception as exc:
                 print(f"Generation error: {exc}", file=sys.stderr)
                 continue
 
-            if reply and not interrupted:
+            if reply.strip() and not interrupted:
                 history.append({"role": "user", "content": line})
                 history.append({"role": "assistant", "content": reply})
 
