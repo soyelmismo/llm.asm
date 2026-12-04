@@ -206,3 +206,29 @@
 | `c8_256k_sat_q2` (`256K`, `Q2`) | `21.21` | `21.16` | `20.62` | **`23.31`** (`+9.9%`) | `20.21 → 20.18 → 20.14` | `24.98 → 20.69` | `0.17` | `1.05` | `0.59` | `3410.9` |
 
 `*` Nota `c1_32k_sat_q4`: varianza bimodal de `hit_rate` Strata (`79.0%` en R18a vs `75.5–75.6%` en R17/R19a/R20); comparando en la misma rama `75.5%`, R20 mejora `cpu_miss` de `30.84–32.54 → 26.83–26.91 ms/tok` (`-13%` a `-17%`) y decode de `12.33–12.49 → 13.03–13.17 tok/s` (`+5.4%`).
+
+---
+
+## Fase 2 — Prefill >200 tok/s + SealKV RHT 2-bit KV + KVHawk 4–8×8K RAM Prefix Cache (20 Rondas, 2026-12-04)
+
+- **Hardware**: RX 470 4 GiB (Polaris 10, 32 CUs, Wave64, `155 GB/s`, `2.13 TFLOPS` @ 50% MFU, PCIe 3.0 x16 `8.0 GT/s × 16`) + i5-3470 (4 cores AVX1, `21.55 GB/s` DDR3).
+- **Baseline R0**: `c1_prefill_128` (`ctx=8192, kv=q4`) = **`15.54 tok/s`**; `--kv-type q2` producía basura por outliers sin QK-RMSNorm.
+- **Resultado Final (`edfe2e8`, M1+M2 `@martillar` `VERDICT: GREEN`, `0 non-AVX1`, solo `libvulkan.so.1`)**:
+  - **`P=1024` (`kv=q4`)**: **`209.37 tok/s`** (`4,891 ms` — **`13.5×`** vs baseline `15.54 tok/s`).
+  - **`P=1024` (`kv=q2` SealKV-RHT)**: **`203.31 tok/s`** (`5,037 ms` — **`13.1×`** vs baseline), 100% coherente (`Paris, which is the most important city in the country.`) en `4,032 B/tok` (`252 MiB` VRAM para `8×8K`).
+  - **`P=2048` (`kv=q2` SealKV-RHT)**: **`191.50 tok/s`** (`10,694 ms`).
+  - **Live `--serve` 4 sesiones paralelas × 8K (`kv=q2`)**: **`99.4%` cache hit** (`1881/1892` tok) en `3.82 s` wall time.
+  - **Live `--serve` 8 sesiones paralelas × 8K (`kv=q2`)**: **`99.4%` cache hit** (`1182/1189` tok en las 8 sesiones simultáneas) en `5.82 s` wall time, arranque `236 ms`.
+- **Palancas ganadoras (`KEEP`)**:
+  1. `vk_q4_gemm_b32.spv` (`BM=32, BN=64, BK=32`, 128 threads, `12.5 KiB` LDS) + fix crítico `gz = ceil(B/tile_B)` en `vk_dispatch.asm`.
+  2. CPU MoE AVX1 CSR counting-sort `O(B*K+160)` + inner-row 8-tok tiling (`B <= 64`) en `moe_offload.asm`/`q4_0_avx1.asm`.
+  3. **GPU-Streamed MoE Prefill por PCIe 3.0 x16**: doble-buffer WC `2×32 MiB` (`16` expertos/ola), `32` scratch slots VRAM, copia paralela 4-hilos AVX1 `vmovntdq`, eliminando el cuello CPU de ~45 GFLOPS.
+  4. **2D-Tiled `vk_moe_ffn.comp` (`mode 2/3/4`)**: `BM=16, BN=32, BK=32`, `0` arrays locales, `0` scratch spill, `subgroupMemoryBarrierShared()` (0 `s_barrier`), `32×` menos tráfico de activaciones (`59 -> 165 -> 209 tok/s`).
+  5. **Chunked Prefill `B=1024` + eliminación de stalls (`83 -> 53` waits/chunk)** + `k_fill=0, k_full=0` para `B >= 128`.
+  6. **SealKV (`arXiv:2612.02036`) RHT 128-pt (`R = H_128·D`) + cuantización Gaussiana Lloyd-Max 2-bit** en `vk_rope_kv.comp` / `vk_gqa_attn.comp` (`0` LDS, `0` barriers, paridad `3.55e-15`) + 1-pass `mode=2` para `n_splits=1`.
+  7. **KVHawk (`github.com/barrhawk/kvhawk`) 64-tok Paged RAM Prefix-Cache Pool + VRAM Active CoW (`FN_COPY_KV_SLOT`, `FN_EXPORT_KV`, `FN_IMPORT_KV`)** + `FN_PREFILL_CHUNK` con *interleaving* 1:1 en `http_server.asm`.
+- **Experimentos rechazados (`REJECT` por A/B controlado)**:
+  - `H1`: Double-buffered LDS (`25.1 KiB`) en `vk_q4_gemm_b32` → `-10.8%` (`204 -> 182 tok/s`) por caída de ocupación (5 -> 2 WGs/CU).
+  - `H2`: `BM=32` en `vk_moe_ffn.comp` `mode 2` → `-2%` (cruce del umbral de 64 VGPRs en Polaris 10).
+  - `I1`: `1-Wave64 (8,8,1)` `BN=32` en `vk_q4_gemm_b32` → `-1.6%` (`209.37 -> 206.05 tok/s`, dentro/bajo ruido).
+- **STATUS (Plateau alcanzado)**: `T(P) = 1,100 ms + 3.84 ms/tok` (`~1.23 TFLOPS` efectivos en Polaris 10 FP32 + `6.5 GB/s` PCIe efectivos). Para superar `300+ tok/s` el siguiente lever estructural sería `VK_EXT_external_memory_host` zero-copy DMA (eliminando la copia CPU->WC) o pesos MoE Q2_0 para prefill.
