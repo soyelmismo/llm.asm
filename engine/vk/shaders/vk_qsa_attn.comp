@@ -1,0 +1,643 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// vk_qsa_attn.comp — Shared Full-Attention GQA 16Q/2KV (hd=256) + QSA Indexer
+//   Partial NeoX RoPE 0.25 (64 dims), theta=1e7, KV Q4_0 / Q2_0,
+//   QSA Indexer (4x128 iq, 1x128 ik, 4-tok compress -> FP16, top_g=512 = 2048 tok)
+// Target: Vulkan 1.3, Polaris 10 Wave64 fast path + portable Wave32 fallback
+//
+// Modes (packed_cfg & 3u):
+//   0 = QSA_ROPE_KV    : QK-RMSNorm (1+w, hd=256), partial RoPE 64 dims,
+//                        quantize & write K/V to kv_buf (Q4_0=144w / Q2_0=72w),
+//                        normalize & rotate iq (4x128, 1+w + RoPE 64 dims),
+//                        ring-buffer ik (4 toks) and every 4 toks average FP32 ->
+//                        idx_k_norm (1+w) -> RoPE 64 dims at pos 4*g -> FP16 qsa_k_cmp[g].
+//                        Dispatch: (25, B, 1)
+//   1 = QSA_INDEX_TOPK : when kv_len > 2048, evaluates
+//                        score(g) = (1/sqrt(128)) * sum_{h=0..3} max(0, dot(iq_h, qsa_k_cmp[g]))
+//                        for g < (pos+1)/4 and writes top 512 group indices.
+//                        Dispatch: (1, B, 1)
+//   2 = QSA_ATTN       : GQA 16Q/2KV hd=256 online softmax 1-exp2
+//                        (dense if kv_len <= 2048; sparse top-512 groups + 0..3 tail if > 2048)
+//                        fused with out *= sigmoid(gate).
+//                        Dispatch: (16, B, 1)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WeightsF { float wf[];  };
+layout(set = 0, binding = 1)          buffer ArenaF   { float a[];   };
+layout(set = 0, binding = 1)          buffer Arena4   { vec4  a4[];  };
+layout(set = 0, binding = 3)          buffer KVCache  { uint  kv[];  };
+layout(set = 0, binding = 5)          buffer StateU   { uint  stu[]; };
+layout(set = 0, binding = 5)          buffer StateF   { float stf[]; };
+
+layout(push_constant) uniform PC {
+    uint  q_off;           // +0x00: [B, 8192] float offset of interleaved Q+Gate [16, 512] in arena_buf
+    uint  kv_in_off;       // +0x04: mode 0: [B, 1024] K[512]+V[512]; mode 2: [B, 4096] out_off in arena_buf
+    uint  idx_qk_off;      // +0x08: [B, 640] iq[512]+ik[128] in arena_buf (mode 0, 1)
+    uint  topk_off;        // +0x0C: [B, 512] u32 (as floatBits) top-K group indices in arena_buf (mode 1, 2)
+    uint  pos_ids_off;     // +0x10: [B] u32 (as floatBits) in arena_buf
+    uint  seq_ids_off;     // +0x14: [B] u32 (as floatBits) in arena_buf
+    uint  kv_layer_off;    // +0x18: u32 word offset of this full-attn layer in kv_buf (binding 3)
+    uint  kv_seq_stride_w; // +0x1C: u32 words per slot in kv_buf (max_ctx * tok_w)
+    uint  idx_state_off;   // +0x20: u32 word offset of this layer's QSA indexer state in state_buf (binding 5)
+    uint  idx_slot_stride; // +0x24: u32 words per slot in QSA indexer state (512 ring + max_groups * 64)
+    uint  w_qnorm_off;     // +0x28: [256] F32 in weights_buf (mode 0)
+    uint  w_knorm_off;     // +0x2C: [256] F32 in weights_buf (mode 0)
+    uint  w_idx_qnorm_off; // +0x30: [128] F32 in weights_buf (mode 0)
+    uint  w_idx_knorm_off; // +0x34: [128] F32 in weights_buf (mode 0)
+    uint  packed_cfg;      // +0x38: [1:0]=mode, [2]=kv_mode(0=Q4_0,1=Q2_0), [15:4]=batch, [27:16]=top_g(0->512)
+    float rope_theta;      // +0x3C: 10000000.0 (mode 0)
+}; // 64 bytes exact
+
+const float RMS_EPS        = 1e-6;
+const float INV_SQRT_128   = 0.08838834764831845;
+const float KQ_SCALE_LOG2E = 0.09016844005556021; // log2(e) / sqrt(256)
+const float LM2[4]         = float[4](-1.5104, -0.4528, 0.4528, 1.5104);
+
+// Shared scratch (~6.6 KiB max across modes)
+shared float s_red[64];
+shared float s_vec[256];
+shared float s_iq[4][128];
+shared float s_val[512];
+shared uint  s_idx[512];
+shared float s_tval[64];
+shared uint  s_tidx[64];
+
+float wg_sum64(float v) {
+    if (gl_SubgroupSize >= 64u) {
+        return subgroupAdd(v);
+    }
+    uint lane = gl_LocalInvocationID.x;
+    s_red[lane] = v;
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 32u; s >= 1u; s >>= 1u) {
+        if (lane < s) {
+            s_red[lane] += s_red[lane + s];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = s_red[0];
+    barrier();
+    return res;
+}
+
+float wg_max64(float v) {
+    if (gl_SubgroupSize >= 64u) {
+        return subgroupMax(v);
+    }
+    uint lane = gl_LocalInvocationID.x;
+    s_red[lane] = v;
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 32u; s >= 1u; s >>= 1u) {
+        if (lane < s) {
+            s_red[lane] = max(s_red[lane], s_red[lane + s]);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = s_red[0];
+    barrier();
+    return res;
+}
+
+void partial_rope64_in_svec(uint lane, float pos_f, float theta) {
+    memoryBarrierShared();
+    barrier();
+    if (lane < 32u) {
+        float x0    = s_vec[lane];
+        float x1    = s_vec[lane + 32u];
+        float angle = pos_f * pow(theta, -float(lane) * (1.0 / 32.0));
+        float c     = cos(angle);
+        float s     = sin(angle);
+        s_vec[lane]       = x0 * c - x1 * s;
+        s_vec[lane + 32u] = x1 * c + x0 * s;
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+// Quantize 256 floats in s_vec[0..255] -> kv_buf at dst_base
+//   kv_mode == 0 (Q4_0, block=32): 32 nibble words + 4 packed fp16 scale words = 36 words
+//   kv_mode == 1 (Q2_0, block=64): 16 2-bit words  + 2 packed fp16 scale words = 18 words
+void quantize_svec256_to_kv(uint lane, uint dst_base, uint kv_mode) {
+    if (kv_mode == 0u) {
+        // Compute 8 block scales (blocks of 32 floats) in lanes 0..7
+        if (lane < 8u) {
+            uint  b0 = lane * 32u;
+            float mx = 0.0;
+            for (uint i = 0u; i < 32u; ++i) {
+                mx = max(mx, abs(s_vec[b0 + i]));
+            }
+            s_red[lane] = mx * (1.0 / 7.0);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (lane < 4u) {
+            kv[dst_base + 32u + lane] = packHalf2x16(vec2(s_red[lane * 2u], s_red[lane * 2u + 1u]));
+        }
+
+        // Lanes 0..31 each pack 8 nibbles (1 uint32 word)
+        if (lane < 32u) {
+            uint  blk    = lane >> 2u;
+            float sc     = s_red[blk];
+            float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+            uint  base   = lane * 8u;
+            uint  packed = 0u;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint q = uint(clamp(int(roundEven(s_vec[base + i] * inv_sc)), -8, 7) + 8);
+                packed |= (q << (i * 4u));
+            }
+            kv[dst_base + lane] = packed;
+        }
+    } else {
+        // Q2_0 Lloyd-Max (4 blocks of 64 floats)
+        if (lane < 4u) {
+            uint  b0 = lane * 64u;
+            float ss = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                float v = s_vec[b0 + i];
+                ss = fma(v, v, ss);
+            }
+            s_red[lane] = max(sqrt(ss * (1.0 / 64.0)), 1e-8);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (lane < 2u) {
+            kv[dst_base + 16u + lane] = packHalf2x16(vec2(s_red[lane * 2u], s_red[lane * 2u + 1u]));
+        }
+
+        // Lanes 0..15 each pack 16 2-bit codes (1 uint32 word)
+        if (lane < 16u) {
+            uint  blk    = lane >> 2u;
+            float inv_sc = 1.0 / s_red[blk];
+            uint  base   = lane * 16u;
+            uint  packed = 0u;
+            for (uint i = 0u; i < 16u; ++i) {
+                float u = s_vec[base + i] * inv_sc;
+                uint  q = (u < 0.0) ? ((u < -0.9816) ? 0u : 1u) : ((u < 0.9816) ? 2u : 3u);
+                packed |= (q << (i * 2u));
+            }
+            kv[dst_base + lane] = packed;
+        }
+    }
+}
+
+float pick_half(uint packed_sc, uint hi) {
+    vec2 sc2 = unpackHalf2x16(packed_sc);
+    return (hi == 0u) ? sc2.x : sc2.y;
+}
+
+vec4 dequant_kv4(uint row_base, uint lane, uint kv_mode) {
+    if (kv_mode == 0u) {
+        uint  blk = lane >> 3u; // 0..7
+        uint  w   = kv[row_base + (lane >> 1u)];
+        int   sh  = int((lane & 1u) * 16u);
+        float sc  = pick_half(kv[row_base + 32u + (blk >> 1u)], blk & 1u);
+        return vec4(
+            float(int(bitfieldExtract(w, sh +  0, 4)) - 8),
+            float(int(bitfieldExtract(w, sh +  4, 4)) - 8),
+            float(int(bitfieldExtract(w, sh +  8, 4)) - 8),
+            float(int(bitfieldExtract(w, sh + 12, 4)) - 8)
+        ) * sc;
+    } else {
+        uint  blk = lane >> 4u; // 0..3
+        uint  w   = kv[row_base + (lane >> 2u)];
+        int   sh  = int((lane & 3u) * 8u);
+        float sc  = pick_half(kv[row_base + 16u + (blk >> 1u)], blk & 1u);
+        return vec4(
+            LM2[bitfieldExtract(w, sh + 0, 2)],
+            LM2[bitfieldExtract(w, sh + 2, 2)],
+            LM2[bitfieldExtract(w, sh + 4, 2)],
+            LM2[bitfieldExtract(w, sh + 6, 2)]
+        ) * sc;
+    }
+}
+
+void attn_accum_token(
+    uint tok_base, uint h_kv, uint head_w, uint kv_mode, uint lane,
+    vec4 q_vec, inout float m, inout float l, inout vec4 acc
+) {
+    uint k_row = tok_base + h_kv * head_w;
+    uint v_row = tok_base + (2u + h_kv) * head_w;
+
+    vec4  k_vec = dequant_kv4(k_row, lane, kv_mode);
+    float score = wg_sum64(dot(q_vec, k_vec)) * KQ_SCALE_LOG2E;
+    vec4  v_vec = dequant_kv4(v_row, lane, kv_mode);
+
+    if (score > m) {
+        float alpha = exp2(m - score);
+        l   = fma(l, alpha, 1.0);
+        acc = fma(acc, vec4(alpha), v_vec);
+        m   = score;
+    } else {
+        float w_p = exp2(score - m);
+        l  += w_p;
+        acc = fma(vec4(w_p), v_vec, acc);
+    }
+}
+
+// Bitonic sort s_val[0..511] / s_idx[0..511] descending (higher value first, lower index tie-break)
+void bitonic_sort_512_desc(uint lane) {
+    for (uint size = 2u; size <= 512u; size <<= 1u) {
+        for (uint stride = size >> 1u; stride >= 1u; stride >>= 1u) {
+            // 256 pairs total -> 4 pairs per lane (64 lanes)
+            for (uint p = 0u; p < 4u; ++p) {
+                uint pair_id = p * 64u + lane;
+                uint block   = pair_id / stride;
+                uint pos     = pair_id - block * stride;
+                uint i0      = block * (stride << 1u) + pos;
+                uint i1      = i0 + stride;
+                bool desc    = ((i0 & size) == 0u);
+
+                float v0 = s_val[i0];
+                float v1 = s_val[i1];
+                uint  k0 = s_idx[i0];
+                uint  k1 = s_idx[i1];
+
+                bool lt = (v0 < v1) || (v0 == v1 && k0 > k1);
+                bool gt = (v0 > v1) || (v0 == v1 && k0 < k1);
+                if (desc ? lt : gt) {
+                    s_val[i0] = v1; s_idx[i0] = k1;
+                    s_val[i1] = v0; s_idx[i1] = k0;
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+    }
+}
+
+// Bitonic sort s_tval[0..63] / s_tidx[0..63] ascending (lower value first)
+void bitonic_sort_64_asc(uint lane) {
+    for (uint size = 2u; size <= 64u; size <<= 1u) {
+        for (uint stride = size >> 1u; stride >= 1u; stride >>= 1u) {
+            if (lane < 32u) {
+                uint block = lane / stride;
+                uint pos   = lane - block * stride;
+                uint i0    = block * (stride << 1u) + pos;
+                uint i1    = i0 + stride;
+                bool asc   = ((i0 & size) == 0u);
+
+                float v0 = s_tval[i0];
+                float v1 = s_tval[i1];
+                uint  k0 = s_tidx[i0];
+                uint  k1 = s_tidx[i1];
+
+                bool gt = (v0 > v1) || (v0 == v1 && k0 < k1);
+                bool lt = (v0 < v1) || (v0 == v1 && k0 > k1);
+                if (asc ? gt : lt) {
+                    s_tval[i0] = v1; s_tidx[i0] = k1;
+                    s_tval[i1] = v0; s_tidx[i1] = k0;
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+    }
+}
+
+void main() {
+    uint  mode    = packed_cfg & 3u;
+    uint  kv_mode = (packed_cfg >> 2u) & 1u;
+    uint  batch   = (packed_cfg >> 4u) & 0xFFFu;
+    uint  top_g   = (packed_cfg >> 16u) & 0xFFFu;
+    if (top_g == 0u || top_g > 512u) top_g = 512u;
+
+    uint  lane    = gl_LocalInvocationID.x;
+    uint  b       = gl_WorkGroupID.y;
+    if (b >= batch) return;
+
+    // ========================================================================
+    // MODE 0: QSA_ROPE_KV (Dispatch: 25, B, 1)
+    // ========================================================================
+    if (mode == 0u) {
+        uint  wg     = gl_WorkGroupID.x;
+        float theta  = (rope_theta > 0.0) ? rope_theta : 10000000.0;
+        uint  head_w = (kv_mode == 0u) ? 36u : 18u;
+        uint  tok_w  = head_w * 4u; // 144 (Q4_0) or 72 (Q2_0)
+
+        if (wg < 16u) {
+            // Q head h = wg (head_dim = 256, interleaved Q[256] + Gate[256])
+            uint  pos    = floatBitsToUint(a[pos_ids_off + b]);
+            uint  q_base = q_off + b * 8192u + wg * 512u;
+            float x0 = a[q_base + lane];
+            float x1 = a[q_base + lane + 64u];
+            float x2 = a[q_base + lane + 128u];
+            float x3 = a[q_base + lane + 192u];
+
+            float ss      = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+            float inv_rms = inversesqrt(wg_sum64(ss) * (1.0 / 256.0) + RMS_EPS);
+
+            s_vec[lane] = x0 * inv_rms * (1.0 + wf[w_qnorm_off + lane]);
+            x1          = x1 * inv_rms * (1.0 + wf[w_qnorm_off + lane + 64u]);
+            x2          = x2 * inv_rms * (1.0 + wf[w_qnorm_off + lane + 128u]);
+            x3          = x3 * inv_rms * (1.0 + wf[w_qnorm_off + lane + 192u]);
+
+            partial_rope64_in_svec(lane, float(pos), theta);
+
+            a[q_base + lane]        = s_vec[lane];
+            a[q_base + lane + 64u]  = x1;
+            a[q_base + lane + 128u] = x2;
+            a[q_base + lane + 192u] = x3;
+            return;
+        }
+
+        if (wg < 18u) {
+            // K head h_kv = wg - 16 (head_dim = 256)
+            uint  h_kv   = wg - 16u;
+            uint  pos    = floatBitsToUint(a[pos_ids_off + b]);
+            uint  seq    = floatBitsToUint(a[seq_ids_off + b]);
+            uint  k_base = kv_in_off + b * 1024u + h_kv * 256u;
+
+            float x0 = a[k_base + lane];
+            float x1 = a[k_base + lane + 64u];
+            float x2 = a[k_base + lane + 128u];
+            float x3 = a[k_base + lane + 192u];
+
+            float ss      = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+            float inv_rms = inversesqrt(wg_sum64(ss) * (1.0 / 256.0) + RMS_EPS);
+
+            s_vec[lane]        = x0 * inv_rms * (1.0 + wf[w_knorm_off + lane]);
+            s_vec[lane + 64u]  = x1 * inv_rms * (1.0 + wf[w_knorm_off + lane + 64u]);
+            s_vec[lane + 128u] = x2 * inv_rms * (1.0 + wf[w_knorm_off + lane + 128u]);
+            s_vec[lane + 192u] = x3 * inv_rms * (1.0 + wf[w_knorm_off + lane + 192u]);
+
+            partial_rope64_in_svec(lane, float(pos), theta);
+
+            uint dst_base = kv_layer_off + seq * kv_seq_stride_w + pos * tok_w + h_kv * head_w;
+            quantize_svec256_to_kv(lane, dst_base, kv_mode);
+            return;
+        }
+
+        if (wg < 20u) {
+            // V head h_kv = wg - 18 (head_dim = 256)
+            uint h_kv   = wg - 18u;
+            uint pos    = floatBitsToUint(a[pos_ids_off + b]);
+            uint seq    = floatBitsToUint(a[seq_ids_off + b]);
+            uint v_base = kv_in_off + b * 1024u + 512u + h_kv * 256u;
+
+            s_vec[lane]        = a[v_base + lane];
+            s_vec[lane + 64u]  = a[v_base + lane + 64u];
+            s_vec[lane + 128u] = a[v_base + lane + 128u];
+            s_vec[lane + 192u] = a[v_base + lane + 192u];
+            memoryBarrierShared();
+            barrier();
+
+            uint dst_base = kv_layer_off + seq * kv_seq_stride_w + pos * tok_w + (2u + h_kv) * head_w;
+            quantize_svec256_to_kv(lane, dst_base, kv_mode);
+            return;
+        }
+
+        if (wg < 24u) {
+            // Indexer Query iq head ih = wg - 20 (idx_hd = 128)
+            uint  ih      = wg - 20u;
+            uint  pos     = floatBitsToUint(a[pos_ids_off + b]);
+            uint  iq_base = idx_qk_off + b * 640u + ih * 128u;
+
+            float x0      = a[iq_base + lane];
+            float x1      = a[iq_base + lane + 64u];
+            float inv_rms = inversesqrt(wg_sum64(x0 * x0 + x1 * x1) * (1.0 / 128.0) + RMS_EPS);
+
+            s_vec[lane] = x0 * inv_rms * (1.0 + wf[w_idx_qnorm_off + lane]);
+            x1          = x1 * inv_rms * (1.0 + wf[w_idx_qnorm_off + lane + 64u]);
+
+            partial_rope64_in_svec(lane, float(pos), theta);
+
+            a[iq_base + lane]       = s_vec[lane];
+            a[iq_base + lane + 64u] = x1;
+            return;
+        }
+
+        if (wg == 24u && b == 0u) {
+            // Indexer Key ik: sequential over bi = 0..batch-1 for exact race-free 4-token ring compression
+            for (uint bi = 0u; bi < batch; ++bi) {
+                uint pos       = floatBitsToUint(a[pos_ids_off + bi]);
+                uint seq       = floatBitsToUint(a[seq_ids_off + bi]);
+                uint ik_base   = idx_qk_off + bi * 640u + 512u;
+                uint ring_base = idx_state_off + seq * idx_slot_stride;
+                uint r_slot    = pos & 3u;
+
+                stf[ring_base + r_slot * 128u + lane]       = a[ik_base + lane];
+                stf[ring_base + r_slot * 128u + lane + 64u] = a[ik_base + lane + 64u];
+
+                if (r_slot == 3u) {
+                    // Average 4 ring tokens in FP32 -> idx_k_norm (1+w) -> RoPE 64 dims at pos 4*g -> FP16
+                    float m0 = 0.25 * (
+                        stf[ring_base +   0u + lane] +
+                        stf[ring_base + 128u + lane] +
+                        stf[ring_base + 256u + lane] +
+                        stf[ring_base + 384u + lane]
+                    );
+                    float m1 = 0.25 * (
+                        stf[ring_base +   0u + lane + 64u] +
+                        stf[ring_base + 128u + lane + 64u] +
+                        stf[ring_base + 256u + lane + 64u] +
+                        stf[ring_base + 384u + lane + 64u]
+                    );
+
+                    float inv_rms = inversesqrt(wg_sum64(m0 * m0 + m1 * m1) * (1.0 / 128.0) + RMS_EPS);
+                    s_vec[lane]       = m0 * inv_rms * (1.0 + wf[w_idx_knorm_off + lane]);
+                    s_vec[lane + 64u] = m1 * inv_rms * (1.0 + wf[w_idx_knorm_off + lane + 64u]);
+
+                    uint g = pos >> 2u;
+                    partial_rope64_in_svec(lane, float(g << 2u), theta);
+
+                    // Pack 128 FP32 -> 64 uint32 (FP16 pairs) into qsa_k_cmp[g]
+                    uint cmp_base = ring_base + 512u + g * 64u;
+                    stu[cmp_base + lane] = packHalf2x16(vec2(s_vec[lane * 2u], s_vec[lane * 2u + 1u]));
+                    barrier();
+                }
+            }
+        }
+        return;
+    }
+
+    // ========================================================================
+    // MODE 1: QSA_INDEX_TOPK (Dispatch: 1, B, 1)
+    // ========================================================================
+    if (mode == 1u) {
+        uint pos      = floatBitsToUint(a[pos_ids_off + b]);
+        uint seq      = floatBitsToUint(a[seq_ids_off + b]);
+        uint kv_len   = pos + 1u;
+        uint n_groups = kv_len >> 2u;
+
+        if (kv_len <= 2048u || n_groups <= top_g) {
+            return;
+        }
+
+        // Load iq[0..3][0..127] into LDS
+        uint iq_base = idx_qk_off + b * 640u;
+        for (uint h = 0u; h < 4u; ++h) {
+            s_iq[h][lane]       = a[iq_base + h * 128u + lane];
+            s_iq[h][lane + 64u] = a[iq_base + h * 128u + lane + 64u];
+        }
+        for (uint k = lane; k < 512u; k += 64u) {
+            s_val[k] = -3.402823466e+38;
+            s_idx[k] = 0xFFFFFFFFu;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        uint cmp_base0 = idx_state_off + seq * idx_slot_stride + 512u;
+
+        // First 512 groups populate s_val[0..511] directly, then sort descending
+        for (uint base = 0u; base < 512u; base += 64u) {
+            uint  g   = base + lane;
+            float sc  = -3.402823466e+38;
+            if (g < n_groups) {
+                uint  g_base = cmp_base0 + g * 64u;
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                for (uint w = 0u; w < 64u; w += 4u) {
+                    vec2 k0 = unpackHalf2x16(stu[g_base + w + 0u]);
+                    vec2 k1 = unpackHalf2x16(stu[g_base + w + 1u]);
+                    vec2 k2 = unpackHalf2x16(stu[g_base + w + 2u]);
+                    vec2 k3 = unpackHalf2x16(stu[g_base + w + 3u]);
+                    uint i = w * 2u;
+                    d0 = fma(s_iq[0][i+0u], k0.x, fma(s_iq[0][i+1u], k0.y, d0));
+                    d0 = fma(s_iq[0][i+2u], k1.x, fma(s_iq[0][i+3u], k1.y, d0));
+                    d0 = fma(s_iq[0][i+4u], k2.x, fma(s_iq[0][i+5u], k2.y, d0));
+                    d0 = fma(s_iq[0][i+6u], k3.x, fma(s_iq[0][i+7u], k3.y, d0));
+                    d1 = fma(s_iq[1][i+0u], k0.x, fma(s_iq[1][i+1u], k0.y, d1));
+                    d1 = fma(s_iq[1][i+2u], k1.x, fma(s_iq[1][i+3u], k1.y, d1));
+                    d1 = fma(s_iq[1][i+4u], k2.x, fma(s_iq[1][i+5u], k2.y, d1));
+                    d1 = fma(s_iq[1][i+6u], k3.x, fma(s_iq[1][i+7u], k3.y, d1));
+                    d2 = fma(s_iq[2][i+0u], k0.x, fma(s_iq[2][i+1u], k0.y, d2));
+                    d2 = fma(s_iq[2][i+2u], k1.x, fma(s_iq[2][i+3u], k1.y, d2));
+                    d2 = fma(s_iq[2][i+4u], k2.x, fma(s_iq[2][i+5u], k2.y, d2));
+                    d2 = fma(s_iq[2][i+6u], k3.x, fma(s_iq[2][i+7u], k3.y, d2));
+                    d3 = fma(s_iq[3][i+0u], k0.x, fma(s_iq[3][i+1u], k0.y, d3));
+                    d3 = fma(s_iq[3][i+2u], k1.x, fma(s_iq[3][i+3u], k1.y, d3));
+                    d3 = fma(s_iq[3][i+4u], k2.x, fma(s_iq[3][i+5u], k2.y, d3));
+                    d3 = fma(s_iq[3][i+6u], k3.x, fma(s_iq[3][i+7u], k3.y, d3));
+                }
+                sc = (max(0.0, d0) + max(0.0, d1) + max(0.0, d2) + max(0.0, d3)) * INV_SQRT_128;
+            }
+            s_val[g] = sc;
+            s_idx[g] = (g < n_groups) ? g : 0xFFFFFFFFu;
+        }
+        memoryBarrierShared();
+        barrier();
+        bitonic_sort_512_desc(lane);
+
+        // Stream remaining groups in chunks of 64 using exact Bitonic Top-512 merge
+        for (uint base = 512u; base < n_groups; base += 64u) {
+            uint  g  = base + lane;
+            float sc = -3.402823466e+38;
+            if (g < n_groups) {
+                uint  g_base = cmp_base0 + g * 64u;
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                for (uint w = 0u; w < 64u; w += 4u) {
+                    vec2 k0 = unpackHalf2x16(stu[g_base + w + 0u]);
+                    vec2 k1 = unpackHalf2x16(stu[g_base + w + 1u]);
+                    vec2 k2 = unpackHalf2x16(stu[g_base + w + 2u]);
+                    vec2 k3 = unpackHalf2x16(stu[g_base + w + 3u]);
+                    uint i = w * 2u;
+                    d0 = fma(s_iq[0][i+0u], k0.x, fma(s_iq[0][i+1u], k0.y, d0));
+                    d0 = fma(s_iq[0][i+2u], k1.x, fma(s_iq[0][i+3u], k1.y, d0));
+                    d0 = fma(s_iq[0][i+4u], k2.x, fma(s_iq[0][i+5u], k2.y, d0));
+                    d0 = fma(s_iq[0][i+6u], k3.x, fma(s_iq[0][i+7u], k3.y, d0));
+                    d1 = fma(s_iq[1][i+0u], k0.x, fma(s_iq[1][i+1u], k0.y, d1));
+                    d1 = fma(s_iq[1][i+2u], k1.x, fma(s_iq[1][i+3u], k1.y, d1));
+                    d1 = fma(s_iq[1][i+4u], k2.x, fma(s_iq[1][i+5u], k2.y, d1));
+                    d1 = fma(s_iq[1][i+6u], k3.x, fma(s_iq[1][i+7u], k3.y, d1));
+                    d2 = fma(s_iq[2][i+0u], k0.x, fma(s_iq[2][i+1u], k0.y, d2));
+                    d2 = fma(s_iq[2][i+2u], k1.x, fma(s_iq[2][i+3u], k1.y, d2));
+                    d2 = fma(s_iq[2][i+4u], k2.x, fma(s_iq[2][i+5u], k2.y, d2));
+                    d2 = fma(s_iq[2][i+6u], k3.x, fma(s_iq[2][i+7u], k3.y, d2));
+                    d3 = fma(s_iq[3][i+0u], k0.x, fma(s_iq[3][i+1u], k0.y, d3));
+                    d3 = fma(s_iq[3][i+2u], k1.x, fma(s_iq[3][i+3u], k1.y, d3));
+                    d3 = fma(s_iq[3][i+4u], k2.x, fma(s_iq[3][i+5u], k2.y, d3));
+                    d3 = fma(s_iq[3][i+6u], k3.x, fma(s_iq[3][i+7u], k3.y, d3));
+                }
+                sc = (max(0.0, d0) + max(0.0, d1) + max(0.0, d2) + max(0.0, d3)) * INV_SQRT_128;
+            }
+
+            float chunk_max = wg_max64(sc);
+            if (chunk_max > s_val[top_g - 1u]) {
+                s_tval[lane] = sc;
+                s_tidx[lane] = g;
+                memoryBarrierShared();
+                barrier();
+                bitonic_sort_64_asc(lane);
+
+                uint  dst_i = 448u + lane;
+                float cur_v = s_val[dst_i];
+                uint  cur_k = s_idx[dst_i];
+                float new_v = s_tval[lane];
+                uint  new_k = s_tidx[lane];
+                if (new_v > cur_v || (new_v == cur_v && new_k < cur_k)) {
+                    s_val[dst_i] = new_v;
+                    s_idx[dst_i] = new_k;
+                }
+                memoryBarrierShared();
+                barrier();
+                bitonic_sort_512_desc(lane);
+            }
+        }
+
+        // Write top_g selected group indices to arena_buf[topk_off + b * top_g]
+        uint out_base = topk_off + b * top_g;
+        for (uint k = lane; k < top_g; k += 64u) {
+            a[out_base + k] = uintBitsToFloat(s_idx[k]);
+        }
+        return;
+    }
+
+    // ========================================================================
+    // MODE 2: QSA_ATTN (Dispatch: 16, B, 1) — GQA 16Q/2KV hd=256 + sigmoid(gate)
+    // ========================================================================
+    uint h = gl_WorkGroupID.x;
+    if (h >= 16u) return;
+
+    uint h_kv     = h >> 3u; // 0..1 (16Q / 2KV = 8:1 GQA)
+    uint pos      = floatBitsToUint(a[pos_ids_off + b]);
+    uint seq      = floatBitsToUint(a[seq_ids_off + b]);
+    uint kv_len   = pos + 1u;
+    uint head_w   = (kv_mode == 0u) ? 36u : 18u;
+    uint tok_w    = head_w * 4u;
+    uint kv_base0 = kv_layer_off + seq * kv_seq_stride_w;
+
+    uint q_base4    = (q_off + b * 8192u + h * 512u) >> 2u;
+    uint gate_base4 = q_base4 + 64u;
+    vec4 q_vec      = a4[q_base4 + lane];
+
+    float m   = -3.402823466e+38;
+    float l   = 0.0;
+    vec4  acc = vec4(0.0);
+
+    if (kv_len <= 2048u || (kv_len >> 2u) <= top_g) {
+        // Dense attention over all tokens 0..kv_len-1
+        for (uint t = 0u; t < kv_len; ++t) {
+            attn_accum_token(kv_base0 + t * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+        }
+    } else {
+        // Sparse QSA attention: top_g selected groups (4 tokens each) + local tail (0..3 tokens)
+        uint tk_base = topk_off + b * top_g;
+        for (uint gi = 0u; gi < top_g; ++gi) {
+            uint g  = floatBitsToUint(a[tk_base + gi]);
+            uint t0 = g << 2u;
+            attn_accum_token(kv_base0 + (t0 + 0u) * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+            attn_accum_token(kv_base0 + (t0 + 1u) * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+            attn_accum_token(kv_base0 + (t0 + 2u) * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+            attn_accum_token(kv_base0 + (t0 + 3u) * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+        }
+        uint tail_start = kv_len & ~3u;
+        for (uint t = tail_start; t < kv_len; ++t) {
+            attn_accum_token(kv_base0 + t * tok_w, h_kv, head_w, kv_mode, lane, q_vec, m, l, acc);
+        }
+    }
+
+    vec4 o_vec    = acc * (1.0 / max(l, 1e-20));
+    vec4 gate_vec = a4[gate_base4 + lane];
+    vec4 sig_gate = vec4(1.0) / (vec4(1.0) + exp(-clamp(gate_vec, vec4(-88.0), vec4(88.0))));
+
+    uint out_base4 = (kv_in_off + b * 4096u + h * 256u) >> 2u;
+    a4[out_base4 + lane] = o_vec * sig_gate;
+}

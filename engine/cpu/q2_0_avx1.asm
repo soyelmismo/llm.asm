@@ -29,6 +29,7 @@ default rel
 
 extern eng_fp16_to_f32
 extern eng_expf_avx1
+extern eng_swiglu_vec_avx1
 
 global eng_q2_row_dot4
 global eng_q2_row_dot2
@@ -40,6 +41,7 @@ global eng_q2_precompute_blk_sum1p5
 global eng_safe_tanh_avx1
 global eng_situ_vec_avx1
 global eng_moe_ops_q2_ik2
+global eng_moe_ops_q2_qw4
 
 ; ============================================================================
 ; Q2_0 Inline Microkernel Macros (100% inline, zero call overhead)
@@ -887,6 +889,359 @@ eng_situ_vec_avx1:
     ret
 
 
+
+; ============================================================================
+; Qwen4-35B-A3B Q2_0 MoE Kernels (dim=2048, ff=512, SwiGLU)
+; ============================================================================
+%define QW4_Q2_GU_N             512
+%define QW4_Q2_GU_N8            64
+%define QW4_Q2_GU_NB            32
+%define QW4_Q2_GU_QBYTES        512
+%define QW4_Q2_GU_ROW_B         576
+%define QW4_Q2_GU_HALF_B        294912
+%define QW4_Q2_GU_TOTAL_B       589824
+%define QW4_Q2_DN_N             2048
+%define QW4_Q2_DN_N2            1024
+%define QW4_Q2_DN_NB            8
+%define QW4_Q2_DN_QBYTES        128
+%define QW4_Q2_DN_ROW_B         144
+%define QW4_Q2_DIM_BYTES        8192
+%define QW4_Q2_FFN_BYTES        2048
+%define QW4_Q2_XSUM_STRIDE      128
+
+%macro QW4_Q2_GUG_ROW_DISPATCH 2
+    mov     rdi, %1
+    lea     rsi, [rsp + 0]
+    lea     rdx, [rsp + 64]
+    mov     ecx, QW4_Q2_GU_NB
+    mov     r8d, QW4_Q2_GU_QBYTES
+    lea     r9,  [%1 + rbp]
+    cmp     r14, 2
+    jbe     %%t0_dot2
+    call    eng_q2_row_dot4
+    jmp     %%t0_store
+%%t0_dot2:
+    call    eng_q2_row_dot2
+%%t0_store:
+    lea     rax, [r15 + %2 + rbx*4]
+    vmovss  [rax], xmm0
+    vshufps xmm1, xmm0, xmm0, 1
+    vmovss  [rax + QW4_Q2_FFN_BYTES], xmm1
+    cmp     r14, 3
+    jb      %%done
+    vshufps xmm1, xmm0, xmm0, 2
+    vmovss  [rax + QW4_Q2_FFN_BYTES*2], xmm1
+    cmp     r14, 4
+    jb      %%done
+    vshufps xmm1, xmm0, xmm0, 3
+    vmovss  [rax + QW4_Q2_FFN_BYTES*3], xmm1
+
+    cmp     r14, 4
+    jbe     %%done
+    mov     rdi, %1
+    lea     rsi, [rsp + 32]
+    lea     rdx, [rsp + 96]
+    mov     ecx, QW4_Q2_GU_NB
+    mov     r8d, QW4_Q2_GU_QBYTES
+    lea     r9,  [%1 + rbp]
+    cmp     r14, 6
+    jbe     %%t1_dot2
+    call    eng_q2_row_dot4
+    jmp     %%t1_store
+%%t1_dot2:
+    call    eng_q2_row_dot2
+%%t1_store:
+    lea     rax, [r15 + %2 + QW4_Q2_FFN_BYTES*4 + rbx*4]
+    vmovss  [rax], xmm0
+    cmp     r14, 6
+    jb      %%done
+    vshufps xmm1, xmm0, xmm0, 1
+    vmovss  [rax + QW4_Q2_FFN_BYTES], xmm1
+    cmp     r14, 7
+    jb      %%done
+    vshufps xmm1, xmm0, xmm0, 2
+    vmovss  [rax + QW4_Q2_FFN_BYTES*2], xmm1
+    cmp     r14, 8
+    jb      %%done
+    vshufps xmm1, xmm0, xmm0, 3
+    vmovss  [rax + QW4_Q2_FFN_BYTES*3], xmm1
+%%done:
+%endmacro
+
+eng_q2_qw4_gu_range_grp:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 168
+
+    mov     [rsp + 128], r9
+    mov     eax, [rsi + ENG_GRP_M]
+    mov     [rsp + 136], rax
+    mov     [rsp + 144], rcx
+
+    xor     r10d, r10d
+.prep_lp:
+    cmp     r10, 8
+    jae     .prep_done
+    mov     r11, r10
+    cmp     r11, [rsp + 136]
+    jb      .valid_k
+    xor     r11d, r11d
+.valid_k:
+    movzx   eax, byte [rsi + ENG_GRP_B_IDX + r11]
+    imul    rax, rax, QW4_Q2_DIM_BYTES
+    add     rax, rdx
+    mov     [rsp + r10*8], rax
+    imul    rax, r11, QW4_Q2_XSUM_STRIDE
+    lea     rax, [rcx + rax + ENG_SCR_XSUM_OFF]
+    mov     [rsp + 64 + r10*8], rax
+    inc     r10
+    jmp     .prep_lp
+.prep_done:
+
+    imul    rax, r8, QW4_Q2_GU_ROW_B
+    lea     r12, [rdi + rax]
+    lea     r13, [r12 + QW4_Q2_GU_HALF_B]
+    mov     rbx, r8
+    mov     r15, [rsp + 144]
+
+.row_lp:
+    cmp     rbx, [rsp + 128]
+    jae     .done
+    lea     r14, [rbx + 1]
+    xor     ebp, ebp
+    cmp     r14, [rsp + 128]
+    jae     .pf_zero
+    mov     ebp, QW4_Q2_GU_ROW_B
+.pf_zero:
+    mov     r14, [rsp + 136]
+    QW4_Q2_GUG_ROW_DISPATCH r12, ENG_SCR_G_OFF
+    QW4_Q2_GUG_ROW_DISPATCH r13, ENG_SCR_U_OFF
+    add     r12, QW4_Q2_GU_ROW_B
+    add     r13, QW4_Q2_GU_ROW_B
+    inc     rbx
+    jmp     .row_lp
+
+.done:
+    vzeroupper
+    add     rsp, 168
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+eng_q2_qw4_dn_range_grp:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 232
+
+    mov     [rsp + 192], r9
+    mov     eax, [rsi + ENG_GRP_M]
+    mov     [rsp + 200], rax
+    mov     [rsp + 208], rsi
+
+    xor     r10d, r10d
+.prep_lp:
+    cmp     r10, 8
+    jae     .prep_done
+    mov     r11, r10
+    cmp     r11, [rsp + 200]
+    jb      .valid_k
+    xor     r11d, r11d
+.valid_k:
+    imul    rax, r11, QW4_Q2_FFN_BYTES
+    lea     rax, [rdx + rax + ENG_SCR_H_OFF]
+    mov     [rsp + r10*8], rax
+    imul    rax, r11, QW4_Q2_XSUM_STRIDE
+    lea     rax, [rdx + rax + ENG_SCR_XSUM_OFF]
+    mov     [rsp + 64 + r10*8], rax
+    movzx   eax, byte [rsi + ENG_GRP_B_IDX + r11]
+    imul    rax, rax, QW4_Q2_DIM_BYTES
+    add     rax, rcx
+    mov     [rsp + 128 + r10*8], rax
+    inc     r10
+    jmp     .prep_lp
+.prep_done:
+
+    imul    rax, r8, QW4_Q2_DN_ROW_B
+    lea     r12, [rdi + QW4_Q2_GU_TOTAL_B]
+    add     r12, rax
+    mov     r13, [rsp + 208]
+    mov     r14, [rsp + 200]
+    mov     rbx, r8
+
+.row_lp:
+    cmp     rbx, [rsp + 192]
+    jae     .done
+    lea     rax, [rbx + 1]
+    xor     ebp, ebp
+    cmp     rax, [rsp + 192]
+    jae     .pf_zero
+    mov     ebp, QW4_Q2_DN_ROW_B
+.pf_zero:
+    mov     rdi, r12
+    lea     rsi, [rsp + 0]
+    lea     rdx, [rsp + 64]
+    mov     ecx, QW4_Q2_DN_NB
+    mov     r8d, QW4_Q2_DN_QBYTES
+    lea     r9,  [r12 + rbp]
+    cmp     r14, 2
+    jbe     .t0_dot2
+    call    eng_q2_row_dot4
+    jmp     .t0_acc
+.t0_dot2:
+    call    eng_q2_row_dot2
+.t0_acc:
+    AVX1_DNG_ACCUM4 0, 128, 1, .next_row, 1
+
+    cmp     r14, 4
+    jbe     .next_row
+    mov     rdi, r12
+    lea     rsi, [rsp + 32]
+    lea     rdx, [rsp + 96]
+    mov     ecx, QW4_Q2_DN_NB
+    mov     r8d, QW4_Q2_DN_QBYTES
+    lea     r9,  [r12 + rbp]
+    cmp     r14, 6
+    jbe     .t1_dot2
+    call    eng_q2_row_dot4
+    jmp     .t1_acc
+.t1_dot2:
+    call    eng_q2_row_dot2
+.t1_acc:
+    AVX1_DNG_ACCUM4 16, 160, 5, .next_row, 1
+
+.next_row:
+    add     r12, QW4_Q2_DN_ROW_B
+    inc     rbx
+    jmp     .row_lp
+
+.done:
+    vzeroupper
+    add     rsp, 232
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+eng_q2_qw4_gu_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+    mov     [rsp + 0], r8
+
+    vmovdqa xmm10, [rel shuf_b0]
+    vmovdqa xmm11, [rel shuf_b1]
+    vmovdqa xmm12, [rel w_shift_mul]
+    vmovdqa xmm13, [rel i_mask3]
+
+    imul    rax, rcx, QW4_Q2_GU_ROW_B
+    lea     r12, [rdi + rax]
+    lea     r13, [r12 + QW4_Q2_GU_HALF_B]
+    mov     r14, rsi
+    mov     r15, rdx
+    lea     rbp, [r15 + ENG_SCR_XSUM_OFF]
+    mov     rbx, rcx
+
+.row_lp:
+    cmp     rbx, [rsp + 0]
+    jae     .done
+    prefetcht0 [r12 + QW4_Q2_GU_ROW_B + QW4_Q2_GU_QBYTES]
+    prefetcht0 [r13 + QW4_Q2_GU_ROW_B + QW4_Q2_GU_QBYTES]
+    vxorps  xmm14, xmm14, xmm14
+    vxorps  xmm15, xmm15, xmm15
+    xor     r8d, r8d
+    Q2_BLK_2ROW_LOOP QW4_Q2_GU_NB, QW4_Q2_GU_QBYTES, QW4_Q2_GU_ROW_B
+    vmovss  [r15 + ENG_SCR_G_OFF + rbx*4], xmm14
+    vmovss  [r15 + ENG_SCR_U_OFF + rbx*4], xmm15
+    add     r12, QW4_Q2_GU_ROW_B
+    add     r13, QW4_Q2_GU_ROW_B
+    inc     rbx
+    jmp     .row_lp
+.done:
+    vzeroupper
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+eng_q2_qw4_dn_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+    mov     [rsp + 0], r8
+    vmovss  [rsp + 32], xmm0
+
+    vmovdqa xmm10, [rel shuf_b0]
+    vmovdqa xmm11, [rel shuf_b1]
+    vmovdqa xmm12, [rel w_shift_mul]
+    vmovdqa xmm13, [rel i_mask3]
+
+    imul    rax, rcx, QW4_Q2_DN_ROW_B
+    lea     r12, [rdi + QW4_Q2_GU_TOTAL_B]
+    add     r12, rax
+    lea     r13, [r12 + QW4_Q2_DN_ROW_B]
+    lea     r14, [rsi + ENG_SCR_H_OFF]
+    lea     rbp, [rsi + ENG_SCR_XSUM_OFF]
+    mov     r15, rdx
+    mov     rbx, rcx
+
+.row_lp:
+    cmp     rbx, [rsp + 0]
+    jae     .done
+    prefetcht0 [r12 + QW4_Q2_DN_ROW_B*2 + QW4_Q2_DN_QBYTES]
+    prefetcht0 [r13 + QW4_Q2_DN_ROW_B*2 + QW4_Q2_DN_QBYTES]
+    vxorps  xmm14, xmm14, xmm14
+    vxorps  xmm15, xmm15, xmm15
+    xor     r8d, r8d
+    Q2_BLK_2ROW_LOOP QW4_Q2_DN_NB, QW4_Q2_DN_QBYTES, QW4_Q2_DN_ROW_B * 2
+    vmovss  xmm0, [rsp + 32]
+    vmulss  xmm14, xmm14, xmm0
+    vmulss  xmm15, xmm15, xmm0
+    vaddss  xmm14, xmm14, [r15 + rbx*4]
+    vaddss  xmm15, xmm15, [r15 + rbx*4 + 4]
+    vmovss  [r15 + rbx*4], xmm14
+    vmovss  [r15 + rbx*4 + 4], xmm15
+    add     r12, QW4_Q2_DN_ROW_B * 2
+    add     r13, QW4_Q2_DN_ROW_B * 2
+    add     rbx, 2
+    jmp     .row_lp
+.done:
+    vzeroupper
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 section .rodata
 align 32
 shuf_b0:        db 0, -1, -1, -1,  0, -1, -1, -1,  0, -1, -1, -1,  0, -1, -1, -1
@@ -926,5 +1281,24 @@ eng_moe_ops_q2_ik2:
     dq eng_q2_dn_range
     dq eng_q2_gu_range_grp
     dq eng_q2_dn_range_grp
+
+
+align 8
+eng_moe_ops_q2_qw4:
+    dq QW4_Q2_DIM_BYTES                 ; EMOE_DIM_BYTES (8192)
+    dq QW4_Q2_FFN_BYTES                 ; EMOE_FFN_BYTES (2048)
+    dq QW4_Q2_XSUM_STRIDE               ; EMOE_XSUM_STRIDE (128)
+    dd QW4_Q2_GU_N                      ; EMOE_GU_N (512)
+    dd QW4_Q2_GU_N8                     ; EMOE_GU_N8 (64)
+    dd QW4_Q2_GU_NB                     ; EMOE_GU_NB (32)
+    dd QW4_Q2_DN_N                      ; EMOE_DN_N (2048)
+    dd QW4_Q2_DN_N2                     ; EMOE_DN_N2 (1024)
+    dd QW4_Q2_DN_NB                     ; EMOE_DN_NB (8)
+    dq eng_q2_precompute_blk_sum1p5     ; EMOE_FN_PRECOMPUTE
+    dq eng_swiglu_vec_avx1              ; EMOE_FN_ACT
+    dq eng_q2_qw4_gu_range              ; EMOE_FN_GU_RANGE
+    dq eng_q2_qw4_dn_range              ; EMOE_FN_DN_RANGE
+    dq eng_q2_qw4_gu_range_grp          ; EMOE_FN_GU_RANGE_GRP
+    dq eng_q2_qw4_dn_range_grp          ; EMOE_FN_DN_RANGE_GRP
 
 section .note.GNU-stack noalloc noexec nowrite progbits

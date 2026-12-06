@@ -5,8 +5,8 @@
 %ifndef ENG_STRATA_CACHE_INC
 %define ENG_STRATA_CACHE_INC
 
-%define ENG_STRATA_MAX_EXPERTS      8192        ; covers up to e.g. 27*160=4320, 24*128=3072, etc.
-%define ENG_STRATA_MAX_SLOTS        2560
+%define ENG_STRATA_MAX_EXPERTS      16384        ; covers up to e.g. 27*160=4320, 24*128=3072, etc.
+%define ENG_STRATA_MAX_SLOTS        4096
 %define ENG_STRATA_MAX_PROMOS       8
 
 ; Pending promotion descriptor (32 bytes)

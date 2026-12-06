@@ -195,8 +195,9 @@ float moe_down_dot(uint d_row, uint q_words, uint x_base, uint K_len, uint tid) 
     return acc;
 }
 
-#elif MOE_MODE == 1
-const uint EXP_STRIDE_W   = 559872u; // 2,239,488 bytes (Q2_0)
+#elif MOE_MODE == 1 || MOE_MODE == 2
+#if MOE_MODE == 1
+const uint EXP_STRIDE_W   = 559872u; // 2,239,488 bytes (Inkling-2 Q2_0)
 const uint EXP_DOWN_OFF_W = 373248u; // 1,492,992 bytes
 
 float safe_tanh(float x) {
@@ -209,42 +210,73 @@ float moe_act(float g, float u) {
     float up_a   = 25.0 * safe_tanh(u * 0.04);
     return gate_a * up_a;
 }
+#else
+const uint EXP_STRIDE_W   = 221184u; // 884,736 bytes (Qwen4-35B-A3B Q2_0)
+const uint EXP_DOWN_OFF_W = 147456u; // 589,824 bytes
+
+float moe_act(float g, float u) {
+    return (g / (1.0 + exp(-clamp(g, -88.0, 88.0)))) * u;
+}
+#endif
 
 void moe_gate_up_dot(uint g_row, uint u_row, uint q_words, uint x_base, uint nb,
                      uint word_in_blk, int shift, uint tid, out float acc_g, out float acc_u) {
     acc_g = 0.0;
     acc_u = 0.0;
-    for (uint bi = 0u; bi < nb; ++bi) {
+    uint bi = 0u;
+    for (; bi + 1u < nb; bi += 2u) {
+        float xv0   = a[x_base + (bi << 6u) + tid];
+        float xv1   = a[x_base + ((bi + 1u) << 6u) + tid];
+        uint  qw_g0 = ec[g_row + (bi << 2u) + word_in_blk];
+        uint  qw_g1 = ec[g_row + ((bi + 1u) << 2u) + word_in_blk];
+        uint  qw_u0 = ec[u_row + (bi << 2u) + word_in_blk];
+        uint  qw_u1 = ec[u_row + ((bi + 1u) << 2u) + word_in_blk];
+        vec2  sc_g  = unpackHalf2x16(ec[g_row + q_words + (bi >> 1u)]);
+        vec2  sc_u  = unpackHalf2x16(ec[u_row + q_words + (bi >> 1u)]);
+        float qg0   = float(bitfieldExtract(qw_g0, shift, 2)) - 1.5;
+        float qg1   = float(bitfieldExtract(qw_g1, shift, 2)) - 1.5;
+        float qu0   = float(bitfieldExtract(qw_u0, shift, 2)) - 1.5;
+        float qu1   = float(bitfieldExtract(qw_u1, shift, 2)) - 1.5;
+        acc_g = fma(sc_g.x, qg0 * xv0, acc_g);
+        acc_g = fma(sc_g.y, qg1 * xv1, acc_g);
+        acc_u = fma(sc_u.x, qu0 * xv0, acc_u);
+        acc_u = fma(sc_u.y, qu1 * xv1, acc_u);
+    }
+    if (bi < nb) {
         float xv   = a[x_base + (bi << 6u) + tid];
         uint  qw_g = ec[g_row + (bi << 2u) + word_in_blk];
         uint  qw_u = ec[u_row + (bi << 2u) + word_in_blk];
-        float qg   = float(bitfieldExtract(qw_g, shift, 2));
-        float qu   = float(bitfieldExtract(qw_u, shift, 2));
         vec2  sc_g = unpackHalf2x16(ec[g_row + q_words + (bi >> 1u)]);
         vec2  sc_u = unpackHalf2x16(ec[u_row + q_words + (bi >> 1u)]);
-        float dg   = ((bi & 1u) == 0u) ? sc_g.x : sc_g.y;
-        float du   = ((bi & 1u) == 0u) ? sc_u.x : sc_u.y;
-        acc_g += dg * ((qg - 1.5) * xv);
-        acc_u += du * ((qu - 1.5) * xv);
+        acc_g = fma(sc_g.x, (float(bitfieldExtract(qw_g, shift, 2)) - 1.5) * xv, acc_g);
+        acc_u = fma(sc_u.x, (float(bitfieldExtract(qw_u, shift, 2)) - 1.5) * xv, acc_u);
     }
 }
 
 float moe_down_dot(uint d_row, uint q_words, uint x_base, uint nb,
                    uint word_in_blk, int shift, uint tid) {
     float acc = 0.0;
-    for (uint bi = 0u; bi < nb; ++bi) {
+    uint bi = 0u;
+    for (; bi + 1u < nb; bi += 2u) {
+        float xv0 = a[x_base + (bi << 6u) + tid];
+        float xv1 = a[x_base + ((bi + 1u) << 6u) + tid];
+        uint  qw0 = ec[d_row + (bi << 2u) + word_in_blk];
+        uint  qw1 = ec[d_row + ((bi + 1u) << 2u) + word_in_blk];
+        vec2  sc  = unpackHalf2x16(ec[d_row + q_words + (bi >> 1u)]);
+        acc = fma(sc.x, (float(bitfieldExtract(qw0, shift, 2)) - 1.5) * xv0, acc);
+        acc = fma(sc.y, (float(bitfieldExtract(qw1, shift, 2)) - 1.5) * xv1, acc);
+    }
+    if (bi < nb) {
         float xv = a[x_base + (bi << 6u) + tid];
         uint  qw = ec[d_row + (bi << 2u) + word_in_blk];
-        float q  = float(bitfieldExtract(qw, shift, 2));
         vec2  sc = unpackHalf2x16(ec[d_row + q_words + (bi >> 1u)]);
-        float d  = ((bi & 1u) == 0u) ? sc.x : sc.y;
-        acc += d * ((q - 1.5) * xv);
+        acc = fma(sc.x, (float(bitfieldExtract(qw, shift, 2)) - 1.5) * xv, acc);
     }
     return acc;
 }
 
 #else
-#error "Unsupported MOE_MODE (expected 0 or 1)"
+#error "Unsupported MOE_MODE (expected 0, 1, or 2)"
 #endif
 
 void main() {
@@ -357,6 +389,25 @@ void main() {
         } else {
             // Batched hit-list mode: gy = target batch index b (0..B-1)
             float total = 0.0;
+#if MOE_MODE == 2
+            if (slot_idx != 0u) {
+                // O(<=8) per-token indexed hit list: a[slot_idx + gy*9] = {cnt, h0..h7}
+                uint tbase = slot_idx + gy * 9u;
+                uint cnt   = min(floatBitsToUint(a[tbase]), 8u);
+                for (uint i = 0u; i < cnt; ++i) {
+                    uint  h        = floatBitsToUint(a[tbase + 1u + i]);
+                    uint  hbase    = hit_list_off + h * 4u;
+                    uint  hit_idx  = floatBitsToUint(a[hbase + 1u]);
+                    uint  cur_slot = floatBitsToUint(a[hbase + 2u]);
+                    float cur_w    = a[hbase + 3u];
+
+                    uint  x_base = x_off + hit_idx * x_stride;
+                    uint  d_row  = cur_slot * EXP_STRIDE_W + EXP_DOWN_OFF_W + r * row_words;
+                    float acc    = moe_down_dot(d_row, q_words, x_base, nb, word_in_blk, shift, tid);
+                    total += cur_w * subgroupAdd(acc);
+                }
+            } else
+#endif
             for (uint h = 0u; h < n_hits; ++h) {
                 uint hbase = hit_list_off + h * 4u;
                 uint b_idx = floatBitsToUint(a[hbase + 0u]);

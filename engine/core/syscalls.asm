@@ -23,6 +23,7 @@ CPU_NEED_ECX equ 0x38001000             ; FMA(12) | OSXSAVE(27) | AVX(28) | F16C
 section .text
 
 global sys_openat_ro
+global sys_pread64
 global sys_openat_wr
 global sys_close
 global sys_fstat
@@ -58,6 +59,17 @@ global sys_time_sec
 ; int64 sys_openat_ro(const char *path)
 ; rdi = path -> rax = fd (or negative errno)
 ; ----------------------------------------------------------------------------
+
+; int64 sys_pread64(int fd [edi], void *buf [rsi], uint64 count [rdx], int64 offset [rcx])
+sys_pread64:
+    mov     r10, rcx
+.retry:
+    mov     eax, SYS_pread64
+    syscall
+    cmp     rax, -EINTR
+    je      .retry
+    ret
+
 sys_openat_ro:
     mov     rsi, rdi
     mov     rdi, AT_FDCWD

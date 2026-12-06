@@ -51,7 +51,7 @@ ENG_SHADER_OUT := $(ENG_VK_BUILD)/shaders
 
 MODELS_DIR     := models
 MODELS_BUILD   := $(BUILD)/models
-MODEL_DIRS     := gemma4-e4b minicpm5-15b inkling2-mini lfm3-1.7b qwen3-0.6b
+MODEL_DIRS     := gemma4-e4b minicpm5-15b inkling2-mini lfm3-1.7b qwen3-0.6b qwen4-35b-a3b
 MODEL_BUILD_DIRS := $(patsubst %,$(MODELS_BUILD)/%,$(MODEL_DIRS))
 
 ENG_AFLAGS     := -f elf64 -DAVX1=1 -DF16C=0 -I$(ENG_DIR)/core/ -I$(ENG_DIR)/cpu/ -I$(ENG_DIR)/vk/
@@ -92,7 +92,10 @@ LFM3_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 QWEN3_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 	qwen3_dequant_embed qwen3_q8_gemv qwen3_qk_norm_rope_kv qwen3_gqa_attn)
 
-ALL_SPVS := $(ENG_SHARED_SPVS) $(MC5_SPVS) $(IK2_SPVS) $(G4_SPVS) $(LFM3_SPVS) $(QWEN3_SPVS)
+QW4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
+	vk_gated_residual vk_deltanet vk_ple_gate vk_qsa_attn vk_moe_router_softmax qw4_moe_q2_0)
+
+ALL_SPVS := $(ENG_SHARED_SPVS) $(MC5_SPVS) $(IK2_SPVS) $(G4_SPVS) $(LFM3_SPVS) $(QWEN3_SPVS) $(QW4_SPVS)
 
 # --- Object Files ---
 ENG_CORE_OBJS := $(patsubst %,$(ENG_CORE_BUILD)/%.o, \
@@ -117,7 +120,9 @@ MODEL_OBJS := \
 	$(MODELS_BUILD)/lfm3-1.7b/lfm3_main.o \
 	$(MODELS_BUILD)/qwen3-0.6b/qwen3_loader.o \
 	$(MODELS_BUILD)/qwen3-0.6b/qwen3_graph.o \
-	$(MODELS_BUILD)/qwen3-0.6b/qwen3_main.o
+	$(MODELS_BUILD)/qwen3-0.6b/qwen3_main.o \
+	$(MODELS_BUILD)/qwen4-35b-a3b/qw4_graph.o \
+	$(MODELS_BUILD)/qwen4-35b-a3b/qw4_main.o
 
 CORE_INCS := $(ENG_DIR)/core/constants.inc $(ENG_DIR)/core/isa.inc \
              $(ENG_DIR)/core/cli_common.inc $(ENG_DIR)/core/serve_http.inc
@@ -179,11 +184,17 @@ $(ENG_SHADER_OUT)/mc5_moe_router.spv: $(ENG_SHADER_SRC)/vk_moe_router.comp | $(E
 $(ENG_SHADER_OUT)/ik2_moe_router.spv: $(ENG_SHADER_SRC)/vk_moe_router.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DROUTER_MODE=1)
 
+$(ENG_SHADER_OUT)/vk_moe_router_softmax.spv: $(ENG_SHADER_SRC)/vk_moe_router.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DROUTER_MODE=2)
+
 $(ENG_SHADER_OUT)/mc5_moe_q2_0.spv: $(ENG_SHADER_SRC)/vk_moe_ffn.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DMOE_MODE=0)
 
 $(ENG_SHADER_OUT)/ik2_moe_q2_0.spv: $(ENG_SHADER_SRC)/vk_moe_ffn.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DMOE_MODE=1)
+
+$(ENG_SHADER_OUT)/qw4_moe_q2_0.spv: $(ENG_SHADER_SRC)/vk_moe_ffn.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DMOE_MODE=2)
 
 # 5. Token Embeddings (vk_embed.comp)
 $(ENG_SHADER_OUT)/vk_embed_q4.spv: $(ENG_SHADER_SRC)/vk_embed.comp | $(ENG_SHADER_OUT)
@@ -278,6 +289,7 @@ $(MODELS_BUILD)/inkling2-mini/ik2_graph.o: $(IK2_SPVS)
 $(MODELS_BUILD)/gemma4-e4b/g4_graph.o:     $(G4_SPVS)
 $(MODELS_BUILD)/lfm3-1.7b/lfm3_graph.o:    $(LFM3_SPVS)
 $(MODELS_BUILD)/qwen3-0.6b/qwen3_graph.o:  $(QWEN3_SPVS)
+$(MODELS_BUILD)/qwen4-35b-a3b/qw4_graph.o: $(QW4_SPVS) $(ENG_SHADER_OUT)/ik2_f32_gemv.spv
 
 # --- Unified Single Binary (`build/llm-asm`) ---
 $(TARGET): $(ENG_CORE_OBJS) $(ENG_CPU_OBJS) $(ENG_VK_OBJS) $(MODEL_OBJS)

@@ -1,0 +1,266 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// vk_ple_gate.comp — Shared Layer-2 PLE N-Gram Gating + Dilated Conv1D (k=4, d=3)
+// Target: Vulkan 1.3, Polaris 10 Wave64 fast path + portable Wave32 fallback
+//
+// Modes (pc.mode):
+//   0 = PLE_GATE :
+//       Grouped RMSNorm (group=dim=2048, zero-centered 1+w, eps=1e-6) on
+//       k_raw [B, 4, 2048] (w_norm_key) and h [B, 4, 2048] (w_norm_query).
+//       Per stream c=0..3:
+//         g  = dot(k_n[c], q_n[c]) / sqrt(dim)
+//         gt = sign(g) * sqrt(max(abs(g), 1e-6))
+//         gv[b, c, d] = sigmoid(gt) * v[b, d]
+//       Grouped RMSNorm (group=dim, 1+w, w_norm_conv) on gv -> gv_norm [B, 4, 2048].
+//       Dispatch: (B, hc_count, 1)
+//
+//   1 = PLE_DILATED_CONV :
+//       Causal depthwise dilated Conv1D (kernel=4, dilation=3, state [C_MAX, 9, C]
+//       FP32 in state_buf binding 5) on gv_norm [B, C], plus residual:
+//         h[b, ch] += gv[b, ch] + silu(conv_out)
+//       Handles both B concurrent decode slots and T sequential prefill tokens
+//       in 1 slot with zero race.
+//       Dispatch: (ceil(C / 256), 1, 1)
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4  w4[]; };
+layout(set = 0, binding = 1)          buffer Arena4   { vec4  a4[]; };
+layout(set = 0, binding = 1)          buffer ArenaF   { float a[];  };
+layout(set = 0, binding = 5)          buffer StateF   { float st[]; };
+
+layout(push_constant) uniform PC {
+    uint  h_off;             // +0x00: [B, 4, 2048] h in arena_buf (read mode 0, += mode 1)
+    uint  k_off;             // +0x04: [B, 4, 2048] k_raw in arena_buf (mode 0)
+    uint  v_off;             // +0x08: [B, 2048] v in arena_buf (mode 0)
+    uint  gv_off;            // +0x0C: [B, 4, 2048] gv in arena_buf (out mode 0, in mode 1)
+    uint  gv_norm_off;       // +0x10: [B, 4, 2048] gv_norm in arena_buf (out mode 0, in mode 1)
+    uint  seq_ids_off;       // +0x14: [B] u32 (as floatBits) in arena_buf (mode 1)
+    uint  state_off;         // +0x18: float offset of ple_conv_state [C_MAX, 9, C] in state_buf (mode 1)
+    uint  state_slot_stride; // +0x1C: float stride between slots (0 -> 9 * C = 73728)
+    uint  w_norm_key_off;    // +0x20: mode 0: norm_key [8192]; mode 1: w_conv [8192, 4] in weights_buf
+    uint  w_norm_q_off;      // +0x24: mode 0: norm_query [8192] in weights_buf
+    uint  w_norm_conv_off;   // +0x28: mode 0: norm_conv [8192] in weights_buf
+    uint  batch;             // +0x2C: B (1..512)
+    uint  dim;               // +0x30: mode 0: group dim (2048); mode 1: total channels C (0 -> hc_count*2048 = 8192)
+    uint  hc_count;          // +0x34: 4
+    uint  mode;              // +0x38: 0 = PLE_GATE, 1 = PLE_DILATED_CONV
+    float eps;               // +0x3C: 1e-6
+}; // 64 bytes exact
+
+shared float s_red0[32];
+shared float s_red1[32];
+
+float sigmoid_clamped(float x) {
+    return 1.0 / (1.0 + exp(-clamp(x, -88.0, 88.0)));
+}
+
+float wg_sum256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red0[gl_SubgroupID] = sg;
+    }
+    memoryBarrierShared();
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_red0[s];
+    }
+    barrier();
+    return total;
+}
+
+void wg_sum256_pair(float v0, float v1, out float t0, out float t1) {
+    float sg0 = subgroupAdd(v0);
+    float sg1 = subgroupAdd(v1);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red0[gl_SubgroupID] = sg0;
+        s_red1[gl_SubgroupID] = sg1;
+    }
+    memoryBarrierShared();
+    barrier();
+    t0 = 0.0;
+    t1 = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        t0 += s_red0[s];
+        t1 += s_red1[s];
+    }
+    barrier();
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (mode == 0u) {
+        // PLE_GATE: dispatch (B, hc_count, 1)
+        uint b = gl_WorkGroupID.x;
+        uint c = gl_WorkGroupID.y;
+        if (b >= batch || c >= hc_count) return;
+
+        uint  eff_dim = (dim == 0u) ? 2048u : dim;
+        uint  dim4    = eff_dim >> 2u;
+        uint  stream  = b * hc_count + c;
+        uint  k4b     = (k_off >> 2u) + stream * dim4;
+        uint  h4b     = (h_off >> 2u) + stream * dim4;
+        uint  v4b     = (v_off >> 2u) + b * dim4;
+        uint  gv4b    = (gv_off >> 2u) + stream * dim4;
+        uint  gvn4b   = (gv_norm_off >> 2u) + stream * dim4;
+        uint  wk4b    = (w_norm_key_off >> 2u) + c * dim4;
+        uint  wq4b    = (w_norm_q_off >> 2u) + c * dim4;
+        uint  wc4b    = (w_norm_conv_off >> 2u) + c * dim4;
+        float eff_eps = (eps > 0.0) ? eps : 1e-6;
+        float inv_d   = 1.0 / float(eff_dim);
+
+        if (dim4 <= 512u) {
+            // Fast register-cached path for dim=2048 (2 vec4/thread)
+            uint i0 = tid;
+            uint i1 = tid + 256u;
+
+            vec4 kv0 = (i0 < dim4) ? a4[k4b + i0] : vec4(0.0);
+            vec4 kv1 = (i1 < dim4) ? a4[k4b + i1] : vec4(0.0);
+            vec4 hv0 = (i0 < dim4) ? a4[h4b + i0] : vec4(0.0);
+            vec4 hv1 = (i1 < dim4) ? a4[h4b + i1] : vec4(0.0);
+
+            float tot_k, tot_q;
+            wg_sum256_pair(
+                dot(kv0, kv0) + dot(kv1, kv1),
+                dot(hv0, hv0) + dot(hv1, hv1),
+                tot_k, tot_q
+            );
+
+            float inv_k = inversesqrt(tot_k * inv_d + eff_eps);
+            float inv_q = inversesqrt(tot_q * inv_d + eff_eps);
+
+            float dot_kq = 0.0;
+            if (i0 < dim4) {
+                vec4 kn0 = kv0 * inv_k * (vec4(1.0) + w4[wk4b + i0]);
+                vec4 qn0 = hv0 * inv_q * (vec4(1.0) + w4[wq4b + i0]);
+                dot_kq += dot(kn0, qn0);
+            }
+            if (i1 < dim4) {
+                vec4 kn1 = kv1 * inv_k * (vec4(1.0) + w4[wk4b + i1]);
+                vec4 qn1 = hv1 * inv_q * (vec4(1.0) + w4[wq4b + i1]);
+                dot_kq += dot(kn1, qn1);
+            }
+
+            float g  = wg_sum256(dot_kq) * inversesqrt(float(eff_dim));
+            float gt = sign(g) * sqrt(max(abs(g), 1e-6));
+            float sg = sigmoid_clamped(gt);
+
+            vec4 gv0 = (i0 < dim4) ? (a4[v4b + i0] * sg) : vec4(0.0);
+            vec4 gv1 = (i1 < dim4) ? (a4[v4b + i1] * sg) : vec4(0.0);
+            if (i0 < dim4) a4[gv4b + i0] = gv0;
+            if (i1 < dim4) a4[gv4b + i1] = gv1;
+
+            float tot_gv = wg_sum256(dot(gv0, gv0) + dot(gv1, gv1));
+            float inv_gv = inversesqrt(tot_gv * inv_d + eff_eps);
+
+            if (i0 < dim4) a4[gvn4b + i0] = gv0 * inv_gv * (vec4(1.0) + w4[wc4b + i0]);
+            if (i1 < dim4) a4[gvn4b + i1] = gv1 * inv_gv * (vec4(1.0) + w4[wc4b + i1]);
+        } else {
+            float ss_k = 0.0;
+            float ss_q = 0.0;
+            for (uint i = tid; i < dim4; i += 256u) {
+                vec4 kv = a4[k4b + i];
+                vec4 hv = a4[h4b + i];
+                ss_k += dot(kv, kv);
+                ss_q += dot(hv, hv);
+            }
+            float tot_k, tot_q;
+            wg_sum256_pair(ss_k, ss_q, tot_k, tot_q);
+            float inv_k = inversesqrt(tot_k * inv_d + eff_eps);
+            float inv_q = inversesqrt(tot_q * inv_d + eff_eps);
+
+            float dot_kq = 0.0;
+            for (uint i = tid; i < dim4; i += 256u) {
+                vec4 kn = a4[k4b + i] * inv_k * (vec4(1.0) + w4[wk4b + i]);
+                vec4 qn = a4[h4b + i] * inv_q * (vec4(1.0) + w4[wq4b + i]);
+                dot_kq += dot(kn, qn);
+            }
+            float g  = wg_sum256(dot_kq) * inversesqrt(float(eff_dim));
+            float gt = sign(g) * sqrt(max(abs(g), 1e-6));
+            float sg = sigmoid_clamped(gt);
+
+            float ss_gv = 0.0;
+            for (uint i = tid; i < dim4; i += 256u) {
+                vec4 gv = a4[v4b + i] * sg;
+                a4[gv4b + i] = gv;
+                ss_gv += dot(gv, gv);
+            }
+            float tot_gv = wg_sum256(ss_gv);
+            float inv_gv = inversesqrt(tot_gv * inv_d + eff_eps);
+            for (uint i = tid; i < dim4; i += 256u) {
+                a4[gvn4b + i] = a4[gv4b + i] * inv_gv * (vec4(1.0) + w4[wc4b + i]);
+            }
+        }
+        return;
+    }
+
+    // mode == 1: PLE_DILATED_CONV (kernel=4, dilation=3, state [C_MAX, 9, C])
+    uint C  = (dim == 0u) ? (hc_count * 2048u) : dim;
+    uint ch = gl_WorkGroupID.x * 256u + tid;
+    if (ch >= C || batch == 0u) return;
+
+    // Static taps: wc.x=lag9 (x_{t-9}), wc.y=lag6 (x_{t-6}), wc.z=lag3 (x_{t-3}), wc.w=lag0 (x_t)
+    vec4 wc       = w4[(w_norm_key_off >> 2u) + ch];
+    uint slot_str = (state_slot_stride == 0u) ? (9u * C) : state_slot_stride;
+
+    uint  cur_slot = 0xFFFFFFFFu;
+    uint  cur_base = 0u;
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0;
+    float s3 = 0.0, s4 = 0.0, s5 = 0.0;
+    float s6 = 0.0, s7 = 0.0, s8 = 0.0;
+
+    for (uint b = 0u; b < batch; ++b) {
+        uint slot = floatBitsToUint(a[seq_ids_off + b]);
+        if (slot != cur_slot) {
+            if (cur_slot != 0xFFFFFFFFu) {
+                st[cur_base + 0u * C + ch] = s0;
+                st[cur_base + 1u * C + ch] = s1;
+                st[cur_base + 2u * C + ch] = s2;
+                st[cur_base + 3u * C + ch] = s3;
+                st[cur_base + 4u * C + ch] = s4;
+                st[cur_base + 5u * C + ch] = s5;
+                st[cur_base + 6u * C + ch] = s6;
+                st[cur_base + 7u * C + ch] = s7;
+                st[cur_base + 8u * C + ch] = s8;
+            }
+            cur_slot = slot;
+            cur_base = state_off + slot * slot_str;
+            s0 = st[cur_base + 0u * C + ch];
+            s1 = st[cur_base + 1u * C + ch];
+            s2 = st[cur_base + 2u * C + ch];
+            s3 = st[cur_base + 3u * C + ch];
+            s4 = st[cur_base + 4u * C + ch];
+            s5 = st[cur_base + 5u * C + ch];
+            s6 = st[cur_base + 6u * C + ch];
+            s7 = st[cur_base + 7u * C + ch];
+            s8 = st[cur_base + 8u * C + ch];
+        }
+
+        uint  tok_ch   = b * C + ch;
+        float x0       = a[gv_norm_off + tok_ch];
+        float conv_out = fma(s0, wc.x, fma(s3, wc.y, fma(s6, wc.z, x0 * wc.w)));
+        float silu_c   = conv_out * sigmoid_clamped(conv_out);
+
+        a[h_off + tok_ch] += a[gv_off + tok_ch] + silu_c;
+
+        s0 = s1; s1 = s2; s2 = s3;
+        s3 = s4; s4 = s5; s5 = s6;
+        s6 = s7; s7 = s8; s8 = x0;
+    }
+
+    if (cur_slot != 0xFFFFFFFFu) {
+        st[cur_base + 0u * C + ch] = s0;
+        st[cur_base + 1u * C + ch] = s1;
+        st[cur_base + 2u * C + ch] = s2;
+        st[cur_base + 3u * C + ch] = s3;
+        st[cur_base + 4u * C + ch] = s4;
+        st[cur_base + 5u * C + ch] = s5;
+        st[cur_base + 6u * C + ch] = s6;
+        st[cur_base + 7u * C + ch] = s7;
+        st[cur_base + 8u * C + ch] = s8;
+    }
+}

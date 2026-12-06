@@ -8,6 +8,7 @@
 %define SYS_write           1
 %define SYS_close           3
 %define SYS_fstat           5
+%define SYS_pread64         17
 %define SYS_mmap            9
 %define SYS_munmap          11
 %define SYS_sched_yield     24

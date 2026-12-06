@@ -38,6 +38,7 @@ default rel
 extern eng_vk_cmd_copy
 
 global eng_strata_init
+global eng_strata_prewarm_slot
 global eng_strata_reset
 global eng_strata_lookup
 global eng_strata_promo_cap
@@ -595,6 +596,37 @@ eng_strata_flush_promos:
 ; void eng_strata_get_stats(uint64 *out4 [rdi])
 ; Writes [hits, misses, promotions, n_slots].
 ; ============================================================================
+
+; ============================================================================
+; int32 eng_strata_prewarm_slot(uint32 flat_idx [edi])
+; Assigns the next free VRAM slot to flat_idx during startup warmup (before
+; inference begins), setting initial TinyLFU freq = 16. Returns slot or -1.
+; ============================================================================
+eng_strata_prewarm_slot:
+    mov     ecx, edi
+    cmp     rcx, [rel g_sc_total_experts]
+    jae     .full
+    ; Already resident?
+    lea     r8, [rel g_sc_slot_table]
+    movsx   eax, word [r8 + rcx * 2]
+    test    eax, eax
+    jns     .ret
+    ; Free slot available?
+    mov     eax, [rel g_sc_slots_used]
+    cmp     rax, [rel g_sc_n_slots]
+    jae     .full
+    inc     dword [rel g_sc_slots_used]
+    mov     [r8 + rcx * 2], ax          ; slot_table[flat_idx] = slot
+    lea     r9, [rel g_sc_slot_owner]
+    mov     [r9 + rax * 2], cx          ; slot_owner[slot] = flat_idx
+    lea     r9, [rel g_sc_freq]
+    mov     byte [r9 + rcx], 16         ; warm TinyLFU frequency
+.ret:
+    ret
+.full:
+    mov     eax, -1
+    ret
+
 eng_strata_get_stats:
     test    rdi, rdi
     jz      .ret

@@ -21,6 +21,7 @@ EMOF_SINGLE_FWD         equ 2       ; use EMO_FN_FORWARD_SINGLE + eng_single_ste
 EMOF_HAS_CHAT           equ 4       ; supports interactive --chat REPL
 EMOF_HAS_SAMPLING       equ 8       ; supports --temp, --topp, --seed, --dump-logits, --print-tokens, --tokens
 EMOF_PREFILL_CHUNK8     equ 16      ; prefill in 8-token chunks via ENG_OPS_FN_STEP_BATCH
+EMOF_DEFAULT_KV_Q2      equ 32      ; default --kv mode to Q2_0 unless overridden
 
 ; --- EngModelOps tokenizer mode (EMO_TOK_MODE) ---
 EMO_TOK_DEFAULT         equ 0       ; backward-compat default: SERVE_TOK_V2 (ht_shift=44 or header-derived)

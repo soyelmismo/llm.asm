@@ -48,6 +48,8 @@ global eng_cli_run
 global eng_parse_u64_strict
 global eng_parse_tokens_csv
 global eng_single_step_batch
+global opt_router_mode
+global opt_model
 
 section .text
 
@@ -245,6 +247,11 @@ eng_cli_run:
     mov     qword [opt_conc], 1
     mov     qword [opt_conc_set], 0
     mov     qword [opt_kv_mode], 0
+    test    dword [rbp + EMO_FLAGS], EMOF_DEFAULT_KV_Q2
+    jz      .def_kv_ok
+    mov     qword [opt_kv_mode], 1
+.def_kv_ok:
+    mov     dword [opt_router_mode], 0
     mov     qword [opt_bench], 0
     mov     eax, [rbp + EMO_DEF_BENCH_PROMPT]
     test    eax, eax
@@ -361,6 +368,18 @@ eng_cli_run:
     call    str_eq
     test    rax, rax
     jnz     .parse_kv_type
+
+    mov     rdi, r14
+    lea     rsi, [str_opt_kv]
+    call    str_eq
+    test    rax, rax
+    jnz     .parse_kv_type
+
+    mov     rdi, r14
+    lea     rsi, [str_opt_router_mode]
+    call    str_eq
+    test    rax, rax
+    jnz     .parse_router_mode
 
     mov     rdi, r14
     lea     rsi, [str_opt_kv_q2]
@@ -574,6 +593,24 @@ eng_cli_run:
 
 .parse_kv_q2_flag:
     mov     qword [opt_kv_mode], 1
+    inc     rbx
+    jmp     .arg_loop
+
+.parse_router_mode:
+    inc     rbx
+    cmp     rbx, r12
+    jge     .args_done
+    mov     r14, [r13 + rbx * 8]
+    mov     rdi, r14
+    lea     rsi, [str_router_fast]
+    call    str_eq
+    test    rax, rax
+    jnz     .rm_set_fast
+    mov     dword [opt_router_mode], 0
+    jmp     .rm_done
+.rm_set_fast:
+    mov     dword [opt_router_mode], 1
+.rm_done:
     inc     rbx
     jmp     .arg_loop
 
@@ -3013,6 +3050,9 @@ str_opt_ctx:            db "--ctx", 0
 str_opt_c:              db "-c", 0
 str_opt_conc:           db "--conc", 0
 str_opt_kv_type:        db "--kv-type", 0
+str_opt_kv:             db "--kv", 0
+str_opt_router_mode:    db "--router-mode", 0
+str_router_fast:        db "fast", 0
 str_opt_kv_q2:          db "--kv-q2", 0
 str_opt_bench:          db "--bench", 0
 str_opt_prompt:         db "--prompt", 0
@@ -3152,6 +3192,7 @@ opt_spec:               resd 1
 opt_chat:               resd 1
 opt_print_toks:         resd 1
 opt_temp:               resd 1
+opt_router_mode:        resd 1
 opt_topp:               resd 1
 alignb 8
 

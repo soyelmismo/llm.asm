@@ -1,0 +1,207 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// ============================================================================
+// vk_gated_residual.comp — Shared Hyper-Connections & Shared-Expert Gate
+// Target: Vulkan 1.3, Polaris 10 Wave64 fast path + portable Wave32 fallback
+//
+// Modes (pc.mode):
+//   0 = HC_PRE          : Grouped RMSNorm (group=dim, zero-centered 1+w, eps=1e-6)
+//                         over h [B, hc_count, dim] -> h_norm [B, hc_count, dim]
+//                         Dispatch: (B, hc_count, 1)
+//   1 = HC_SILU_DIV4    : m[i] = silu(u_down[i] * scale) over [B, dim] (scale=0.25)
+//                         Dispatch: (B, 1, 1)
+//   2 = HC_MIX          : h_in[b, d] = inv_hc * sum_{c=0..hc_count-1}
+//                         sigmoid(u_up[b, c, d]) * h_norm[b, c, d]
+//                         Dispatch: (B, 1, 1)
+//   3 = HC_COMBINE      : inj_c = 2.0 * sigmoid(inj_raw[b, c] * 0.25);
+//                         h[b, c, d] += inj_c * delta[b, d]
+//                         Dispatch: (B, 1, 1)
+//   4 = HC_INIT_STREAMS : replicates x_emb [B, dim] into h [B, hc_count, dim]
+//                         Dispatch: (B, 1, 1)
+//   5 = HC_SHARED_GATE  : sh_out[b, d] = sigmoid(gate_scalar[b]) * sh_in[b, d]
+//                         + optional MoE residual sum (flags bit0 or w_off!=0xFFFFFFFFu)
+//                         Dispatch: (B, 1, 1)
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights4 { vec4  w4[]; };
+layout(set = 0, binding = 1)          buffer Arena4   { vec4  a4[]; };
+layout(set = 0, binding = 1)          buffer ArenaF   { float a[];  };
+
+layout(push_constant) uniform PC {
+    uint  in_off;    // +0x00: float offset of primary input in arena_buf (16B aligned for modes 0,2,3,4,5)
+    uint  aux_off;   // +0x04: float offset of secondary input in arena_buf (mode 2: h_norm, mode 3: inj_raw, mode 5: gate_scalar)
+    uint  out_off;   // +0x08: float offset of output in arena_buf (16B aligned for modes 0,2,3,4,5)
+    uint  w_off;     // +0x0C: mode 0: float offset of norm weight in weights_buf; mode 5: optional moe_in float offset in arena_buf (0xFFFFFFFFu = none)
+    uint  batch;     // +0x10: B (1..512)
+    uint  dim;       // +0x14: H (2048) or hc_lowrank (256 in mode 1)
+    uint  hc_count;  // +0x18: number of streams (4)
+    uint  mode;      // +0x1C: 0..5
+    uint  flags;     // +0x20: mode 5 bit0=1 -> in-place accumulate out += gated_sh
+    float eps;       // +0x24: RMSNorm epsilon (default 1e-6 if <= 0.0)
+    float scale;     // +0x28: optional scale override (0.0 -> mode default)
+    uint  rsvd0;     // +0x2C: reserved (0)
+}; // 48 bytes (<= 64 B)
+
+shared float s_sum[32];
+
+float sigmoid_clamped(float x) {
+    return 1.0 / (1.0 + exp(-clamp(x, -88.0, 88.0)));
+}
+
+vec4 sigmoid_clamped4(vec4 x) {
+    return vec4(1.0) / (vec4(1.0) + exp(-clamp(x, vec4(-88.0), vec4(88.0))));
+}
+
+float wg_sum256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = sg;
+    }
+    memoryBarrierShared();
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_sum[s];
+    }
+    barrier();
+    return total;
+}
+
+void main() {
+    uint b   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= batch) return;
+
+    if (mode == 0u) {
+        // HC_PRE: Grouped RMSNorm (group=dim, zero-centered 1+w, eps=1e-6)
+        uint c = gl_WorkGroupID.y;
+        if (c >= hc_count) return;
+
+        uint dim4   = dim >> 2u;
+        uint stream = b * hc_count + c;
+        uint in4    = (in_off >> 2u) + stream * dim4;
+        uint out4   = (out_off >> 2u) + stream * dim4;
+        uint w4b    = (w_off >> 2u) + c * dim4;
+        float eff_eps = (eps > 0.0) ? eps : 1e-6;
+
+        if (dim4 <= 512u) {
+            // Register-cached fast path (H <= 2048 -> 2 vec4/thread, zero spills)
+            uint i0 = tid;
+            uint i1 = tid + 256u;
+            vec4 v0 = (i0 < dim4) ? a4[in4 + i0] : vec4(0.0);
+            vec4 v1 = (i1 < dim4) ? a4[in4 + i1] : vec4(0.0);
+
+            float total   = wg_sum256(dot(v0, v0) + dot(v1, v1));
+            float inv_rms = inversesqrt(total / float(dim) + eff_eps);
+
+            if (i0 < dim4) a4[out4 + i0] = v0 * inv_rms * (vec4(1.0) + w4[w4b + i0]);
+            if (i1 < dim4) a4[out4 + i1] = v1 * inv_rms * (vec4(1.0) + w4[w4b + i1]);
+        } else {
+            float ss = 0.0;
+            for (uint i = tid; i < dim4; i += 256u) {
+                vec4 v = a4[in4 + i];
+                ss += dot(v, v);
+            }
+            float total   = wg_sum256(ss);
+            float inv_rms = inversesqrt(total / float(dim) + eff_eps);
+            for (uint i = tid; i < dim4; i += 256u) {
+                a4[out4 + i] = a4[in4 + i] * inv_rms * (vec4(1.0) + w4[w4b + i]);
+            }
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        // HC_SILU_DIV4: m[i] = silu(u_down[i] * 0.25) over [B, dim]
+        float sc       = (scale != 0.0) ? scale : 0.25;
+        uint  in_base  = in_off + b * dim;
+        uint  out_base = out_off + b * dim;
+        for (uint i = tid; i < dim; i += 256u) {
+            float x = a[in_base + i] * sc;
+            a[out_base + i] = x * sigmoid_clamped(x);
+        }
+        return;
+    }
+
+    uint dim4 = dim >> 2u;
+
+    if (mode == 2u) {
+        // HC_MIX: h_in[b, d] = 0.25 * sum_{c=0..hc_count-1} sigmoid(u_up[b,c,d]) * h_norm[b,c,d]
+        float inv_hc   = (scale != 0.0) ? scale : (1.0 / float(hc_count));
+        uint  up4_base = (in_off >> 2u) + b * hc_count * dim4;
+        uint  hn4_base = (aux_off >> 2u) + b * hc_count * dim4;
+        uint  out4     = (out_off >> 2u) + b * dim4;
+
+        for (uint i = tid; i < dim4; i += 256u) {
+            vec4 acc = vec4(0.0);
+            for (uint c = 0u; c < hc_count; ++c) {
+                uint off4 = c * dim4 + i;
+                acc = fma(sigmoid_clamped4(a4[up4_base + off4]), a4[hn4_base + off4], acc);
+            }
+            a4[out4 + i] = acc * inv_hc;
+        }
+        return;
+    }
+
+    if (mode == 3u) {
+        // HC_COMBINE: inj_c = 2.0 * sigmoid(inj_raw[b,c] * 0.25); h[b,c,d] += inj_c * delta[b,d]
+        float sc_in    = (scale != 0.0) ? scale : 0.25;
+        uint  inj_base = aux_off + b * hc_count;
+        uint  del4     = (in_off >> 2u) + b * dim4;
+        uint  h4_base  = (out_off >> 2u) + b * hc_count * dim4;
+
+        // Precompute stream injection weights (hc_count <= 8)
+        float inj[8];
+        uint eff_hc = min(hc_count, 8u);
+        for (uint c = 0u; c < eff_hc; ++c) {
+            inj[c] = 2.0 * sigmoid_clamped(a[inj_base + c] * sc_in);
+        }
+
+        for (uint i = tid; i < dim4; i += 256u) {
+            vec4 dv = a4[del4 + i];
+            for (uint c = 0u; c < eff_hc; ++c) {
+                uint idx4 = h4_base + c * dim4 + i;
+                a4[idx4] = fma(vec4(inj[c]), dv, a4[idx4]);
+            }
+        }
+        return;
+    }
+
+    if (mode == 4u) {
+        // HC_INIT_STREAMS: replicate x_emb [B, dim] into h [B, hc_count, dim]
+        uint in4     = (in_off >> 2u) + b * dim4;
+        uint h4_base = (out_off >> 2u) + b * hc_count * dim4;
+
+        for (uint i = tid; i < dim4; i += 256u) {
+            vec4 v = a4[in4 + i];
+            for (uint c = 0u; c < hc_count; ++c) {
+                a4[h4_base + c * dim4 + i] = v;
+            }
+        }
+        return;
+    }
+
+    if (mode == 5u) {
+        // HC_SHARED_GATE: sh_out[b,d] = sigmoid(gate_scalar[b]) * sh_in[b,d] (+ optional MoE output)
+        float g    = (aux_off != 0xFFFFFFFFu) ? sigmoid_clamped(a[aux_off + b]) : 1.0;
+        uint  in4  = (in_off >> 2u) + b * dim4;
+        uint  out4 = (out_off >> 2u) + b * dim4;
+
+        if ((flags & 1u) != 0u) {
+            for (uint i = tid; i < dim4; i += 256u) {
+                a4[out4 + i] = fma(a4[in4 + i], vec4(g), a4[out4 + i]);
+            }
+        } else if (w_off != 0xFFFFFFFFu) {
+            uint moe4 = (w_off >> 2u) + b * dim4;
+            for (uint i = tid; i < dim4; i += 256u) {
+                a4[out4 + i] = fma(a4[in4 + i], vec4(g), a4[moe4 + i]);
+            }
+        } else {
+            for (uint i = tid; i < dim4; i += 256u) {
+                a4[out4 + i] = a4[in4 + i] * g;
+            }
+        }
+    }
+}

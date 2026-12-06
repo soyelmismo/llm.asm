@@ -44,6 +44,7 @@ global eng_q4_dn_range
 global eng_q4_precompute_blk_sum8
 global eng_swiglu_vec_avx1
 global eng_moe_ops_q4_mc5
+global eng_cpu_q4_embed_lookup
 
 ; ============================================================================
 ; Q4_0 Inline Microkernel Macros (100% inline, zero call overhead)
@@ -1307,6 +1308,113 @@ eng_swiglu_vec_avx1:
     pop         rbx
     ret
 
+
+
+; ============================================================================
+; void eng_cpu_q4_embed_lookup(const void *emb_q4 [rdi], const uint32 *tok_ids [rsi],
+;                              uint32 B [edx], float *dst_f32 [rcx], uint32 dim [r8d])
+; Dequantizes B rows of row-wise Q4_0 [dim/2 nibbles][dim/32 fp16 scales]
+; into FP32 [B, dim]. Strictly AVX1 (zero AVX2, zero F16C).
+; ============================================================================
+eng_cpu_q4_embed_lookup:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                     ; 6 pushes + 24 + 8 = 80 -> 16B aligned
+
+    mov     r12, rdi                    ; emb_q4
+    mov     r13, rsi                    ; tok_ids
+    mov     r14d, edx                   ; B
+    mov     r15, rcx                    ; dst_f32
+    mov     ebp, r8d                    ; dim (mult of 32)
+    mov     eax, ebp
+    shr     eax, 5                      ; nb = dim / 32
+    mov     [rsp + 0], eax              ; nb
+    mov     ecx, ebp
+    shr     ecx, 1                      ; qbytes = dim / 2
+    mov     [rsp + 4], ecx              ; qbytes
+    imul    eax, 18                     ; row_bytes = nb * 18
+    mov     [rsp + 8], rax              ; row_bytes (u64)
+
+    xor     ebx, ebx                    ; b = 0..B-1
+.tok_lp:
+    cmp     ebx, r14d
+    jae     .done
+    mov     eax, [r13 + rbx * 4]        ; tok_id
+    imul    rax, [rsp + 8]
+    lea     rdi, [r12 + rax]            ; row_ptr
+    mov     ecx, [rsp + 4]
+    lea     rsi, [rdi + rcx]            ; sc_ptr (fp16[nb])
+
+    mov     rax, rbx
+    imul    rax, rbp
+    lea     rax, [r15 + rax * 4]        ; out_ptr
+    mov     [rsp + 16], rax             ; save out_ptr across eng_fp16_to_f32 (clobbers ecx)
+
+    xor     r8d, r8d                    ; bi = 0..nb-1
+.blk_lp:
+    cmp     r8d, [rsp + 0]
+    jae     .next_tok
+
+    ; scale = fp16_to_f32(sc_ptr[bi])
+    movzx   eax, word [rsi + r8 * 2]
+    call    eng_fp16_to_f32             ; xmm0 = scale (clobbers eax, ecx, edx, r10d; preserves rdi, rsi, r8)
+    vshufps xmm0, xmm0, xmm0, 0         ; xmm0 = [sc, sc, sc, sc]
+
+    ; 16 packed bytes -> 32 floats in 8 groups of 2 bytes (4 floats)
+    mov     r9, r8
+    shl     r9, 4                       ; bi * 16 bytes
+    add     r9, rdi                     ; blk_q_ptr
+    mov     r11, r8
+    shl     r11, 7                      ; bi * 128 bytes (32 floats)
+    add     r11, [rsp + 16]             ; blk_out_ptr
+    xor     edx, edx                    ; j = 0..15 (step 2)
+.byte_lp:
+    movzx   eax, byte [r9 + rdx]
+    mov     r10d, eax
+    and     eax, 15
+    sub     eax, 8
+    vcvtsi2ss xmm1, xmm1, eax
+    shr     r10d, 4
+    sub     r10d, 8
+    vcvtsi2ss xmm2, xmm2, r10d
+    vinsertps xmm1, xmm1, xmm2, 0x10
+
+    movzx   eax, byte [r9 + rdx + 1]
+    mov     r10d, eax
+    and     eax, 15
+    sub     eax, 8
+    vcvtsi2ss xmm2, xmm2, eax
+    vinsertps xmm1, xmm1, xmm2, 0x20
+    shr     r10d, 4
+    sub     r10d, 8
+    vcvtsi2ss xmm2, xmm2, r10d
+    vinsertps xmm1, xmm1, xmm2, 0x30
+
+    vmulps  xmm1, xmm1, xmm0
+    vmovups [r11 + rdx * 8], xmm1
+    add     edx, 2
+    cmp     edx, 16
+    jb      .byte_lp
+
+    inc     r8d
+    jmp     .blk_lp
+.next_tok:
+    inc     ebx
+    jmp     .tok_lp
+.done:
+    vzeroupper
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 section .rodata
 align 32
