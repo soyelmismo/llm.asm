@@ -43,6 +43,111 @@ tok_encode_bpe:
 tok_encode_bpe_v2:
     xor     r9d, r9d                    ; empty_rank = 0 (v2 mode)
 .bpe_common:
+    ; Fast O(N) chunking when len > 64: splits before ASCII space (0x20) or
+    ; after newline (0x0A) so BPE word-leading-space merges stay intact while
+    ; avoiding O(N^2) scans and avoiding pre-BPE truncation on 256K prompts.
+    cmp     rsi, 64
+    jbe     .bpe_single
+
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                     ; 6 pushes(48) + 40 + ret(8) = 96 -> 16B aligned
+
+    mov     r12, rdi                    ; text_base
+    mov     r13, rsi                    ; total_len
+    mov     r14, rdx                    ; out_toks_base
+    mov     r15, rcx                    ; max_toks
+    mov     [rsp + 0], r8               ; ht_shift
+    mov     [rsp + 8], r9d              ; empty_rank
+    xor     ebx, ebx                    ; pos = 0
+    xor     ebp, ebp                    ; out_cnt = 0
+
+.chunk_lp:
+    cmp     rbx, r13
+    jae     .chunk_done
+    cmp     rbp, r15
+    jae     .chunk_done
+
+    mov     rax, r13
+    sub     rax, rbx                    ; rem_bytes
+    mov     rcx, r15
+    sub     rcx, rbp                    ; rem_toks
+    mov     rdx, 64
+    cmp     rax, rdx
+    jb      .c_use_rem
+    mov     rax, rdx
+.c_use_rem:
+    cmp     rax, rcx
+    jbe     .c_cap_ok
+    mov     rax, rcx                    ; max_chunk = min(rem_bytes, 64, rem_toks)
+.c_cap_ok:
+    ; If this chunk reaches end of input, take it whole
+    lea     rsi, [rbx + rax]
+    cmp     rsi, r13
+    jae     .c_do_encode
+
+    ; Scan backward from k = max_chunk - 1 down to 1 for ' ' or '\n'
+    lea     rsi, [r12 + rbx]
+    mov     rcx, rax
+    dec     rcx
+.c_scan:
+    cmp     rcx, 1
+    jb      .c_utf8_back                ; no delimiter -> avoid splitting UTF-8
+    movzx   edx, byte [rsi + rcx]
+    cmp     dl, 0x20                    ; space -> split BEFORE space
+    je      .c_split_before
+    cmp     dl, 0x0A                    ; newline -> split AFTER newline
+    je      .c_split_after
+    dec     rcx
+    jmp     .c_scan
+
+.c_split_before:
+    mov     rax, rcx
+    jmp     .c_do_encode
+.c_split_after:
+    lea     rax, [rcx + 1]
+    jmp     .c_do_encode
+
+.c_utf8_back:
+    cmp     rax, 1
+    jbe     .c_do_encode
+    movzx   edx, byte [rsi + rax]
+    and     dl, 0xC0
+    cmp     dl, 0x80
+    jne     .c_do_encode
+    dec     rax
+    jmp     .c_utf8_back
+
+.c_do_encode:
+    mov     [rsp + 16], rax             ; save chunk_len
+    lea     rdi, [r12 + rbx]            ; chunk text ptr
+    mov     rsi, rax                    ; chunk_len
+    lea     rdx, [r14 + rbp*4]          ; out_toks + out_cnt*4
+    mov     rcx, r15
+    sub     rcx, rbp                    ; rem_toks
+    mov     r8,  [rsp + 0]              ; ht_shift
+    mov     r9d, [rsp + 8]              ; empty_rank
+    call    .bpe_single
+    add     rbp, rax                    ; out_cnt += n_toks
+    add     rbx, [rsp + 16]             ; pos += chunk_len
+    jmp     .chunk_lp
+
+.chunk_done:
+    mov     rax, rbp
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.bpe_single:
     push    rbx
     push    rbp
     push    r12

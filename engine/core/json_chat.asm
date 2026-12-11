@@ -690,9 +690,147 @@ j_parse_u64_span:
 .done:
     ret
 
+; uint64 j_parse_u64_full(const char *p [rdi], const char *end [rsi])
+; Parses an unsigned 64-bit decimal integer (no 1e6 cap, for "seed").
+; -> rax = value, edx = 1 if valid digit found else 0
+j_parse_u64_full:
+    xor     eax, eax
+    xor     edx, edx
+.lp:
+    cmp     rdi, rsi
+    jae     .done
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .done
+    mov     edx, 1
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     rdi
+    jmp     .lp
+.done:
+    ret
+
+; float32 j_parse_f32(const char *p [rdi], const char *end [rsi])
+; Parses a JSON number (optional sign, integer, optional fractional, optional exponent).
+; Pure SSE2 scalar (AVX1-safe).
+; -> xmm0 = float32 value, edx = 1 if >= 1 digit parsed else 0
+j_parse_f32:
+    xorpd   xmm0, xmm0                  ; acc = 0.0
+    xor     edx, edx                    ; valid = 0
+    xor     r8d, r8d                    ; neg = 0
+    cmp     rdi, rsi
+    jae     .done
+    movzx   eax, byte [rdi]
+    cmp     al, '-'
+    jne     .chk_plus
+    mov     r8d, 1
+    inc     rdi
+    jmp     .int_lp
+.chk_plus:
+    cmp     al, '+'
+    jne     .int_lp
+    inc     rdi
+.int_lp:
+    cmp     rdi, rsi
+    jae     .apply_sign
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .chk_dot
+    mov     edx, 1
+    mulsd   xmm0, [rel f64_10]
+    cvtsi2sd xmm1, ecx
+    addsd   xmm0, xmm1
+    inc     rdi
+    jmp     .int_lp
+.chk_dot:
+    cmp     byte [rdi], '.'
+    jne     .chk_exp
+    inc     rdi
+    movsd   xmm2, [rel f64_0_1]         ; scale = 0.1
+.frac_lp:
+    cmp     rdi, rsi
+    jae     .apply_sign
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .chk_exp
+    mov     edx, 1
+    cvtsi2sd xmm1, ecx
+    mulsd   xmm1, xmm2
+    addsd   xmm0, xmm1
+    mulsd   xmm2, [rel f64_0_1]
+    inc     rdi
+    jmp     .frac_lp
+.chk_exp:
+    test    edx, edx
+    jz      .done
+    cmp     rdi, rsi
+    jae     .apply_sign
+    movzx   eax, byte [rdi]
+    cmp     al, 'e'
+    je      .do_exp
+    cmp     al, 'E'
+    jne     .apply_sign
+.do_exp:
+    inc     rdi
+    xor     r9d, r9d                    ; exp_neg = 0
+    cmp     rdi, rsi
+    jae     .apply_sign
+    movzx   eax, byte [rdi]
+    cmp     al, '-'
+    jne     .exp_chk_plus
+    mov     r9d, 1
+    inc     rdi
+    jmp     .exp_digits
+.exp_chk_plus:
+    cmp     al, '+'
+    jne     .exp_digits
+    inc     rdi
+.exp_digits:
+    xor     r10d, r10d                  ; exp_val = 0
+.exp_lp:
+    cmp     rdi, rsi
+    jae     .exp_apply
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .exp_apply
+    cmp     r10d, 38
+    jae     .exp_adv
+    imul    r10d, r10d, 10
+    add     r10d, ecx
+.exp_adv:
+    inc     rdi
+    jmp     .exp_lp
+.exp_apply:
+    test    r10d, r10d
+    jz      .apply_sign
+    movsd   xmm2, [rel f64_10]
+    test    r9d, r9d
+    jz      .exp_mul_lp
+    movsd   xmm2, [rel f64_0_1]
+.exp_mul_lp:
+    mulsd   xmm0, xmm2
+    dec     r10d
+    jnz     .exp_mul_lp
+.apply_sign:
+    test    edx, edx
+    jz      .done
+    test    r8d, r8d
+    jz      .to_f32
+    xorpd   xmm0, [rel f64_sign_mask]
+.to_f32:
+    cvtsd2ss xmm0, xmm0
+.done:
+    ret
+
 ; void j_parse_common_opts(const char *body [rdi], const char *end [rsi],
 ;                          ServeParsedReq *req [rdx])
-; Parses stream, max_completion_tokens / max_tokens (clamp 1..4096), stop (str or array<=4).
+; Parses stream, max_completion_tokens / max_tokens (clamp 1..4096),
+; sampling params (temperature, top_p, top_k, repetition_penalty/repeat_penalty, seed),
+; and stop (str or array<=4).
 j_parse_common_opts:
     push    rbx
     push    rbp
@@ -705,6 +843,14 @@ j_parse_common_opts:
     mov     r12, rdi                    ; body
     mov     r13, rsi                    ; end
     mov     r14, rdx                    ; req
+
+    ; Initialize sampling defaults
+    mov     dword [r14 + SREQ_TEMPERATURE], 0x00000000  ; 0.0f
+    mov     dword [r14 + SREQ_TOP_P],       0x3F733333  ; 0.95f
+    mov     dword [r14 + SREQ_REP_PENALTY], 0x3F800000  ; 1.0f
+    mov     dword [r14 + SREQ_TOP_K],       0
+    mov     qword [r14 + SREQ_SEED],        0
+    mov     dword [r14 + SREQ_HAS_SEED],    0
 
     ; 1. "stream"
     mov     rdi, r12
@@ -730,13 +876,13 @@ j_parse_common_opts:
     lea     rdx, [rel k_max_tok]
     call    j_find_obj_key
     test    rax, rax
-    jz      .chk_stop
+    jz      .chk_temp
 .have_max_tok:
     mov     rdi, rax
     mov     rsi, r13
     call    j_parse_u64_span
     test    edx, edx
-    jz      .chk_stop
+    jz      .chk_temp
     cmp     rax, 1
     jae     .mt_min_ok
     mov     rax, 1
@@ -746,6 +892,95 @@ j_parse_common_opts:
     mov     rax, 4096
 .mt_max_ok:
     mov     [r14 + SREQ_MAX_TOKENS], eax
+
+.chk_temp:
+    ; 3. "temperature" (clamp 0.0 .. 5.0)
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_temperature]
+    call    j_find_obj_key
+    test    rax, rax
+    jz      .chk_top_p
+    mov     rdi, rax
+    mov     rsi, r13
+    call    j_parse_f32
+    test    edx, edx
+    jz      .chk_top_p
+    maxss   xmm0, [rel f32_0]
+    minss   xmm0, [rel f32_5]
+    movss   [r14 + SREQ_TEMPERATURE], xmm0
+
+.chk_top_p:
+    ; 4. "top_p" (clamp 0.01 .. 1.0)
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_top_p]
+    call    j_find_obj_key
+    test    rax, rax
+    jz      .chk_top_k
+    mov     rdi, rax
+    mov     rsi, r13
+    call    j_parse_f32
+    test    edx, edx
+    jz      .chk_top_k
+    maxss   xmm0, [rel f32_0_01]
+    minss   xmm0, [rel f32_1]
+    movss   [r14 + SREQ_TOP_P], xmm0
+
+.chk_top_k:
+    ; 5. "top_k" (uint32 >= 0)
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_top_k]
+    call    j_find_obj_key
+    test    rax, rax
+    jz      .chk_rep_pen
+    mov     rdi, rax
+    mov     rsi, r13
+    call    j_parse_u64_span
+    test    edx, edx
+    jz      .chk_rep_pen
+    mov     [r14 + SREQ_TOP_K], eax
+
+.chk_rep_pen:
+    ; 6. "repetition_penalty" (fallback alias "repeat_penalty", clamp 1.0 .. 2.0)
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_rep_penalty]
+    call    j_find_obj_key
+    test    rax, rax
+    jnz     .have_rep_pen
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_repeat_penalty]
+    call    j_find_obj_key
+    test    rax, rax
+    jz      .chk_seed
+.have_rep_pen:
+    mov     rdi, rax
+    mov     rsi, r13
+    call    j_parse_f32
+    test    edx, edx
+    jz      .chk_seed
+    maxss   xmm0, [rel f32_1]
+    minss   xmm0, [rel f32_2]
+    movss   [r14 + SREQ_REP_PENALTY], xmm0
+
+.chk_seed:
+    ; 7. "seed" (uint64 -> sets SREQ_HAS_SEED = 1)
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [rel k_seed]
+    call    j_find_obj_key
+    test    rax, rax
+    jz      .chk_stop
+    mov     rdi, rax
+    mov     rsi, r13
+    call    j_parse_u64_full
+    test    edx, edx
+    jz      .chk_stop
+    mov     [r14 + SREQ_SEED], rax
+    mov     dword [r14 + SREQ_HAS_SEED], 1
 
 .chk_stop:
     ; 3. "stop" (string or array of up to 4 strings)
@@ -1508,6 +1743,16 @@ serve_parse_chat_json:
     lea     r8, [rel str_assistant]
     mov     r9d, 9
     call    append_turn_open
+    cmp     ebp, CHAT_FMT_CHATML
+    jne     .save_prompt_len
+    cmp     dword [r14 + SREQ_ENABLE_THINK], 0
+    jne     .save_prompt_len
+    mov     rdi, [rsp + 32]
+    mov     rsi, rax
+    mov     rdx, [rsp + 40]
+    lea     rcx, [rel str_no_think_suffix]
+    call    buf_append_cstr
+.save_prompt_len:
     mov     [r14 + SREQ_PROMPT_LEN], rax
 
     xor     eax, eax
@@ -2206,7 +2451,24 @@ hex_digits:         db "0123456789abcdef"
 k_stream:           db "stream", 0
 k_max_cmpl_tok:     db "max_completion_tokens", 0
 k_max_tok:          db "max_tokens", 0
+k_temperature:      db "temperature", 0
+k_top_p:            db "top_p", 0
+k_top_k:            db "top_k", 0
+k_rep_penalty:      db "repetition_penalty", 0
+k_repeat_penalty:   db "repeat_penalty", 0
+k_seed:             db "seed", 0
 k_stop:             db "stop", 0
+
+align 16
+f64_sign_mask:      dq 0x8000000000000000, 0
+f64_10:             dq 0x4024000000000000   ; 10.0
+f64_0_1:            dq 0x3FB999999999999A   ; 0.1
+align 4
+f32_0:              dd 0x00000000           ; 0.0f
+f32_0_01:           dd 0x3C23D70A           ; 0.01f
+f32_1:              dd 0x3F800000           ; 1.0f
+f32_2:              dd 0x40000000           ; 2.0f
+f32_5:              dd 0x40A00000           ; 5.0f
 k_tools:            db "tools", 0
 k_tool_choice:      db "tool_choice", 0
 k_enable_think:     db "enable_thinking", 0
@@ -2227,6 +2489,7 @@ str_nl:             db 10, 0
 
 str_cm_open:        db "<|im_start|>", 0
 str_cm_close:       db "<|im_end|>", 10, 0
+str_no_think_suffix: db "<think>", 10, 10, "</think>", 10, 10, 0
 str_g4_open:        db "<|turn>", 0
 str_g4_close:       db "<turn|>", 10, 0
 str_ik2_open:       db "<|message_", 0

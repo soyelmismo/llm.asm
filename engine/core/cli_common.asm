@@ -810,7 +810,7 @@ eng_cli_run:
     je      .serve_conc_ok
     cmp     qword [opt_conc_set], 0
     jne     .serve_conc_ok
-    mov     qword [opt_conc], SERVE_MAX_SLOTS
+    mov     qword [opt_conc], 8
 .serve_conc_ok:
     mov     rbp, [g_ops]
 
@@ -1824,7 +1824,7 @@ eng_cli_run:
     call    write_cstr
 
     lea     rdi, [g_line_buf]
-    mov     esi, 4096
+    mov     esi, 65536
     call    sys_read_stdin_line
     test    rax, rax
     js      .cleanup                    ; EOF / Ctrl-D
@@ -2060,6 +2060,8 @@ eng_cli_run:
     mov     [r14 + SERVE_OPS_FN_IMPORT_KV], rax
     mov     rax, [rbp + EMO_FN_COPY_KV_SLOT]
     mov     [r14 + SERVE_OPS_FN_COPY_KV_SLOT], rax
+    mov     rax, [rbp + EMO_FN_GET_LOGITS]
+    mov     [r14 + SERVE_OPS_FN_GET_LOGITS], rax
 
     mov     rdi, r14
     mov     rsi, [opt_port]
@@ -2794,10 +2796,10 @@ cli_run_chat_turn:
     cmp     eax, 0xFFFFFFFF
     je      .save_pos
     test    dword [rbp + EMO_FLAGS], EMOF_SINGLE_FWD
-    jz      .save_pos
+    jz      .close_turn_batch
     mov     rcx, [rbp + EMO_FN_FORWARD_SINGLE]
     test    rcx, rcx
-    jz      .save_pos
+    jz      .close_turn_batch
     mov     edi, eax
     mov     rsi, r13
     xor     edx, edx
@@ -2805,6 +2807,42 @@ cli_run_chat_turn:
     call    qword [rbp + EMO_FN_FORWARD_SINGLE]
     cmp     eax, 0xFFFFFFFF
     je      .err
+    inc     r13
+    jmp     .save_pos
+
+.close_turn_batch:
+    ; Non-SINGLE_FWD models (e.g. Nanbeige4.3): inject model_eos_id into KV cache
+    mov     [batch_toks], eax
+    mov     rax, [rbp + ENG_OPS_FN_STEP_BATCH]
+    test    rax, rax
+    jz      .close_turn_prefill
+    mov     dword [batch_seqs], 0
+    mov     [batch_poss], r13d
+    lea     rdi, [batch_toks]
+    lea     rsi, [batch_seqs]
+    lea     rdx, [batch_poss]
+    mov     ecx, 1                      ; B = 1
+    xor     r8d, r8d                    ; need_logits = 0
+    xor     r9d, r9d                    ; out_toks = NULL
+    call    rax
+    test    rax, rax
+    jnz     .err
+    inc     r13
+    jmp     .save_pos
+
+.close_turn_prefill:
+    mov     rax, [rbp + EMO_FN_PREFILL_CHUNK]
+    test    rax, rax
+    jz      .save_pos
+    xor     edi, edi                    ; seq_id = 0
+    lea     rsi, [batch_toks]
+    mov     edx, r13d                   ; start_pos
+    mov     ecx, 1                      ; count = 1
+    xor     r8d, r8d                    ; need_last_logits = 0
+    xor     r9d, r9d                    ; out_tok = NULL
+    call    rax
+    test    rax, rax
+    jnz     .err
     inc     r13
 
 .save_pos:
@@ -3132,7 +3170,7 @@ str_usage:
     db "  -p <prompt>             Input prompt text", 10
     db "  -n, --gen, --max-tokens Max generated tokens", 10
     db "  -c, --ctx, --max-seq    Context / KV cache length", 10
-    db "  --conc <N>              Concurrent slots (1..8)", 10
+    db "  --conc <N>              Concurrent slots (1..32)", 10
     db "  --serve [PORT]          Start OpenAI-compatible HTTP/SSE server", 10
     db "  --port <PORT>           HTTP server port (default 18089)", 10
     db "  --chat                  Interactive multi-turn chat REPL", 10
@@ -3226,6 +3264,6 @@ batch_poss:             resd ENG_CLI_MAX_BATCH
 batch_out:              resd ENG_CLI_MAX_BATCH
 g_prompt_toks:          resd ENG_CLI_MAX_SEQ_CAP
 g_gen_toks:             resd ENG_CLI_MAX_GEN_LOG
-g_line_buf:             resb 4096
+g_line_buf:             resb 65536
 
 section .note.GNU-stack noalloc noexec nowrite progbits

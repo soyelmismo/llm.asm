@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""AI Horde Text Worker v2 for llm-asm --serve (pure Python 3 stdlib)."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import email.utils
+import json
+import logging
+import os
+import random
+import signal
+import socket
+import sys
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+CLIENT_AGENT = "llm-asm-horde-worker:1.0:https://github.com/soyelmismo/llm.asm"
+DEFAULT_BACKEND_URL = "http://127.0.0.1:8080"
+DEFAULT_HORDE_URL = "https://aihorde.net"
+DEFAULT_MAX_LENGTH = 512
+DEFAULT_POLL_INTERVAL = 1.5
+DEFAULT_REQUEST_TIMEOUT = 300.0
+MAX_BACKOFF_SECONDS = 30.0
+MAX_STOP_SEQUENCES = 4
+DEFAULT_SUBMIT_RETRIES = 5
+DEFAULT_FAULTED_SUBMIT_RETRIES = 2
+
+
+class FatalAuthError(RuntimeError):
+    """Raised when AI Horde rejects the API key (HTTP 401/403)."""
+
+
+class RetryableHttpError(RuntimeError):
+    """Raised on transient HTTP 429/5xx or network failures."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class BackendError(RuntimeError):
+    """Raised when the local llm-asm backend fails or returns invalid data."""
+
+
+@dataclass(frozen=True)
+class BackendHealth:
+    model: str
+    max_seq: int
+    max_slots: int
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    backend_url: str
+    horde_url: str
+    api_key: str
+    worker_name: str
+    horde_model: str
+    max_length: int
+    max_context_length: int
+    threads: int
+    nsfw: bool = False
+    priority_usernames: list[str] = field(default_factory=list)
+    poll_interval: float = DEFAULT_POLL_INTERVAL
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT
+    client_agent: str = CLIENT_AGENT
+    bridge_agent: str = CLIENT_AGENT
+    bridge_version: int = 1
+
+    def safe_summary(self) -> dict[str, Any]:
+        return {
+            "backend_url": self.backend_url,
+            "horde_url": self.horde_url,
+            "api_key": "***" if self.api_key else "<unset>",
+            "worker_name": self.worker_name,
+            "horde_model": self.horde_model,
+            "max_length": self.max_length,
+            "max_context_length": self.max_context_length,
+            "threads": self.threads,
+            "nsfw": self.nsfw,
+            "priority_usernames": list(self.priority_usernames),
+            "poll_interval": self.poll_interval,
+            "request_timeout": self.request_timeout,
+            "client_agent": self.client_agent,
+            "bridge_version": self.bridge_version,
+        }
+
+
+def mask_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "***")
+
+
+class ApiKeyMaskFilter(logging.Filter):
+    """Scrubs the AI Horde API key from log record fields (defense in depth)."""
+
+    def __init__(self, secret: str) -> None:
+        super().__init__()
+        self._secret = secret
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secret:
+            return True
+        if isinstance(record.msg, str):
+            record.msg = mask_secret(record.msg, self._secret)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: mask_secret(v, self._secret) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    mask_secret(a, self._secret) if isinstance(a, str) else a
+                    for a in record.args
+                )
+        if record.exc_text:
+            record.exc_text = mask_secret(record.exc_text, self._secret)
+        return True
+
+
+class ApiKeyMaskFormatter(logging.Formatter):
+    """Formatter that masks the AI Horde API key across formatted messages and tracebacks."""
+
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        secret: str = "",
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._secret = secret
+
+    def format(self, record: logging.LogRecord) -> str:
+        return mask_secret(super().format(record), self._secret)
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return None
+    try:
+        val = float(raw_str)
+        return max(0.0, val)
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw_str)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def http_json_request(
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    secret_to_mask: str = "",
+) -> tuple[int, dict[str, Any]]:
+    data: bytes | None = None
+    req_headers = dict(headers or {})
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req_headers.setdefault("Accept", "application/json")
+
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", resp.getcode()))
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            if not raw_body.strip():
+                return status, {}
+            return status, json.loads(raw_body)
+    except urllib.error.HTTPError as exc:
+        try:
+            status = int(exc.code)
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+            err_body = mask_secret(err_body, secret_to_mask)[:300]
+            retry_after = _parse_retry_after(exc.headers)
+        finally:
+            exc.close()
+        msg = f"HTTP {status} from {mask_secret(url, secret_to_mask)}: {err_body}"
+        if status in (401, 403):
+            raise FatalAuthError(msg) from None
+        if status == 429 or status >= 500:
+            raise RetryableHttpError(
+                msg, status_code=status, retry_after=retry_after
+            ) from None
+        raise RuntimeError(msg) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = mask_secret(str(exc), secret_to_mask)
+        raise RetryableHttpError(
+            f"Network error calling {mask_secret(url, secret_to_mask)}: {reason}"
+        ) from None
+    except json.JSONDecodeError as exc:
+        err_msg = mask_secret(str(exc), secret_to_mask)
+        raise RuntimeError(
+            f"Invalid JSON from {mask_secret(url, secret_to_mask)}: {err_msg}"
+        ) from None
+
+
+def fetch_backend_health(
+    backend_url: str, timeout: float = 15.0
+) -> BackendHealth:
+    base = backend_url.rstrip("/")
+    try:
+        _, body = http_json_request(f"{base}/health", method="GET", timeout=timeout)
+    except Exception as exc:
+        raise BackendError(f"Failed to query backend /health: {exc}") from exc
+
+    if not isinstance(body, dict):
+        raise BackendError("Backend /health returned non-object JSON")
+
+    model = str(body.get("model") or "llm-asm")
+    try:
+        max_seq = int(body.get("max_seq") or 4096)
+    except (TypeError, ValueError):
+        max_seq = 4096
+    try:
+        max_slots = int(body.get("max_slots") or 1)
+    except (TypeError, ValueError):
+        max_slots = 1
+
+    return BackendHealth(
+        model=model,
+        max_seq=max(64, max_seq),
+        max_slots=max(1, max_slots),
+        raw=body,
+    )
+
+
+def normalize_stop_sequences(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw) if isinstance(raw, (list, tuple)) else []
+    cleaned: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item != "":
+            cleaned.append(item)
+            if len(cleaned) >= MAX_STOP_SEQUENCES:
+                break
+    return cleaned
+
+
+def _parse_seed(raw_seed: Any) -> int:
+    if raw_seed is not None and raw_seed != "":
+        try:
+            val = int(raw_seed)
+            if val >= 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return random.randint(1, 2**31 - 1)
+
+
+def map_horde_job_to_completion(
+    job_payload: dict[str, Any], worker_max_length: int
+) -> tuple[dict[str, Any], int]:
+    prompt = str(job_payload.get("prompt") or "")
+
+    raw_max_len = job_payload.get("max_length", worker_max_length)
+    try:
+        max_tokens = int(raw_max_len)
+    except (TypeError, ValueError):
+        max_tokens = worker_max_length
+    max_tokens = max(1, min(max_tokens, max(1, worker_max_length)))
+
+    seed = _parse_seed(job_payload.get("seed"))
+
+    req: dict[str, Any] = {
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "seed": seed,
+        "stream": False,
+    }
+
+    if job_payload.get("temperature") is not None:
+        req["temperature"] = float(job_payload["temperature"])
+    if job_payload.get("top_p") is not None:
+        req["top_p"] = float(job_payload["top_p"])
+    if job_payload.get("top_k") is not None:
+        req["top_k"] = int(job_payload["top_k"])
+
+    rep_pen = job_payload.get("rep_pen")
+    if rep_pen is None:
+        rep_pen = job_payload.get("repetition_penalty")
+    if rep_pen is not None:
+        req["repetition_penalty"] = float(rep_pen)
+
+    stops = normalize_stop_sequences(
+        job_payload.get("stop_sequence")
+        if job_payload.get("stop_sequence") is not None
+        else job_payload.get("stop")
+    )
+    if stops:
+        req["stop"] = stops
+
+    return req, seed
+
+
+def build_pop_payload(cfg: WorkerConfig) -> dict[str, Any]:
+    return {
+        "name": cfg.worker_name,
+        "models": [cfg.horde_model],
+        "max_length": cfg.max_length,
+        "max_context_length": cfg.max_context_length,
+        "threads": cfg.threads,
+        "bridge_agent": cfg.bridge_agent,
+        "bridge_version": cfg.bridge_version,
+        "nsfw": cfg.nsfw,
+        "priority_usernames": list(cfg.priority_usernames),
+        "softprompts": [],
+    }
+
+
+def compute_backoff_seconds(
+    attempt: int,
+    base: float = 1.0,
+    cap: float = MAX_BACKOFF_SECONDS,
+    retry_after: float | None = None,
+) -> float:
+    exp_delay = min(cap, base * (2.0 ** min(max(0, attempt - 1), 10)))
+    jittered = random.uniform(0.5, 1.0) * exp_delay
+    if retry_after is not None:
+        return min(cap, max(jittered, retry_after))
+    return jittered
+
+
+class HordeWorker:
+    """Concurrent AI Horde Text Worker v2 backed by llm-asm --serve."""
+
+    def __init__(
+        self,
+        cfg: WorkerConfig,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.log = logger or logging.getLogger("horde_worker")
+        self._stop_event = threading.Event()
+        self._stop_signal: int | None = None
+        self._fatal_auth_error: FatalAuthError | None = None
+        self._slot_sem = threading.BoundedSemaphore(cfg.threads)
+        self._horde_headers = {
+            "apikey": cfg.api_key,
+            "Client-Agent": cfg.client_agent,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        self._stats_lock = threading.Lock()
+        self.completed_jobs = 0
+        self.faulted_jobs = 0
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def pop_job(self) -> dict[str, Any] | None:
+        url = f"{self.cfg.horde_url.rstrip('/')}/api/v2/generate/text/pop"
+        _, body = http_json_request(
+            url,
+            method="POST",
+            payload=build_pop_payload(self.cfg),
+            headers=self._horde_headers,
+            timeout=30.0,
+            secret_to_mask=self.cfg.api_key,
+        )
+        if not isinstance(body, dict) or not body.get("id"):
+            if isinstance(body, dict) and body.get("skipped"):
+                self.log.debug("AI Horde /pop skipped: %s", body.get("skipped"))
+            return None
+        return body
+
+    def generate_completion(self, completion_req: dict[str, Any]) -> str:
+        url = f"{self.cfg.backend_url.rstrip('/')}/v1/completions"
+        try:
+            _, body = http_json_request(
+                url,
+                method="POST",
+                payload=completion_req,
+                timeout=self.cfg.request_timeout,
+                secret_to_mask=self.cfg.api_key,
+            )
+        except Exception as exc:
+            raise BackendError(str(exc)) from exc
+
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise BackendError("Backend /v1/completions returned empty choices")
+        first = choices[0]
+        if not isinstance(first, dict) or "text" not in first:
+            raise BackendError("Backend /v1/completions choice missing 'text'")
+        return str(first["text"])
+
+    def submit_result(
+        self,
+        job_id: str,
+        generation: str,
+        seed: int | None = None,
+        state: str = "ok",
+    ) -> None:
+        url = f"{self.cfg.horde_url.rstrip('/')}/api/v2/generate/text/submit"
+        payload: dict[str, Any] = {
+            "id": job_id,
+            "generation": generation,
+            "state": state,
+        }
+        if state == "ok" and seed is not None:
+            payload["seed"] = str(seed)
+        http_json_request(
+            url,
+            method="POST",
+            payload=payload,
+            headers=self._horde_headers,
+            timeout=30.0,
+            secret_to_mask=self.cfg.api_key,
+        )
+
+    def _submit_with_retry(
+        self,
+        job_id: str,
+        generation: str,
+        seed: int | None = None,
+        state: str = "ok",
+        max_attempts: int = DEFAULT_SUBMIT_RETRIES,
+    ) -> bool:
+        for attempt in range(1, max(1, max_attempts) + 1):
+            try:
+                self.submit_result(job_id, generation, seed=seed, state=state)
+                return True
+            except FatalAuthError as exc:
+                with self._stats_lock:
+                    if self._fatal_auth_error is None:
+                        self._fatal_auth_error = exc
+                self.request_stop()
+                self.log.error(
+                    "Fatal AI Horde auth error on /submit for job %s: %s",
+                    job_id,
+                    exc,
+                )
+                return False
+            except RetryableHttpError as exc:
+                if attempt < max_attempts:
+                    delay = compute_backoff_seconds(
+                        attempt,
+                        base=0.5,
+                        cap=MAX_BACKOFF_SECONDS,
+                        retry_after=exc.retry_after,
+                    )
+                    self.log.warning(
+                        "Transient error on /submit (%s) for job %s "
+                        "(attempt %d/%d); retrying in %.2fs: %s",
+                        state,
+                        job_id,
+                        attempt,
+                        max_attempts,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+                    continue
+                self.log.error(
+                    "Failed to submit (%s) for job %s after %d attempts: %s",
+                    state,
+                    job_id,
+                    max_attempts,
+                    exc,
+                )
+                return False
+            except Exception as exc:
+                self.log.error(
+                    "Non-retryable error on /submit (%s) for job %s: %s",
+                    state,
+                    job_id,
+                    mask_secret(str(exc), self.cfg.api_key),
+                )
+                return False
+        return False
+
+    def _process_job(self, job: dict[str, Any]) -> None:
+        job_id = str(job["id"])
+        job_payload = job.get("payload")
+        if not isinstance(job_payload, dict):
+            job_payload = {}
+
+        t0 = time.monotonic()
+        try:
+            # Phase 1: local inference (on failure -> report faulted)
+            try:
+                comp_req, seed = map_horde_job_to_completion(
+                    job_payload, self.cfg.max_length
+                )
+                text = self.generate_completion(comp_req)
+            except Exception as exc:
+                self.log.error(
+                    "Job %s inference failed (%s); reporting faulted",
+                    job_id,
+                    mask_secret(str(exc), self.cfg.api_key),
+                )
+                with self._stats_lock:
+                    self.faulted_jobs += 1
+                self._submit_with_retry(
+                    job_id,
+                    "",
+                    state="faulted",
+                    max_attempts=DEFAULT_FAULTED_SUBMIT_RETRIES,
+                )
+                return
+
+            # Phase 2: submit successful generation (retry transient errors; never faulted)
+            if self._submit_with_retry(
+                job_id,
+                text,
+                seed=seed,
+                state="ok",
+                max_attempts=DEFAULT_SUBMIT_RETRIES,
+            ):
+                with self._stats_lock:
+                    self.completed_jobs += 1
+                self.log.info(
+                    "Submitted job %s (chars=%d, %.2fs)",
+                    job_id,
+                    len(text),
+                    time.monotonic() - t0,
+                )
+        finally:
+            self._slot_sem.release()
+
+    def run(self, once: bool = False) -> int:
+        prev_sigint = None
+        prev_sigterm = None
+        in_main = threading.current_thread() is threading.main_thread()
+        if in_main:
+            def _handle_sig(signum: int, _frame: Any) -> None:
+                self._stop_signal = signum
+                self.request_stop()
+
+            prev_sigint = signal.signal(signal.SIGINT, _handle_sig)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sig)
+
+        failures = 0
+        exit_code = 0
+        futures: set[Future[None]] = set()
+        executor = ThreadPoolExecutor(
+            max_workers=self.cfg.threads,
+            thread_name_prefix="horde-job",
+        )
+        try:
+            while not self._stop_event.is_set():
+                if not self._slot_sem.acquire(timeout=0.2):
+                    continue
+
+                try:
+                    job = self.pop_job()
+                except FatalAuthError as exc:
+                    self._slot_sem.release()
+                    self.log.error("Fatal AI Horde auth error: %s", exc)
+                    exit_code = 2
+                    break
+                except RetryableHttpError as exc:
+                    self._slot_sem.release()
+                    failures += 1
+                    delay = compute_backoff_seconds(
+                        failures,
+                        base=max(0.5, self.cfg.poll_interval),
+                        cap=MAX_BACKOFF_SECONDS,
+                        retry_after=exc.retry_after,
+                    )
+                    self.log.warning(
+                        "Transient error on /pop (%s); backing off %.2fs",
+                        exc,
+                        delay,
+                    )
+                    self._stop_event.wait(delay)
+                    continue
+                except Exception as exc:
+                    self._slot_sem.release()
+                    failures += 1
+                    delay = compute_backoff_seconds(
+                        failures,
+                        base=max(0.5, self.cfg.poll_interval),
+                        cap=MAX_BACKOFF_SECONDS,
+                    )
+                    self.log.warning(
+                        "Unexpected error on /pop (%s); backing off %.2fs",
+                        mask_secret(str(exc), self.cfg.api_key),
+                        delay,
+                    )
+                    self._stop_event.wait(delay)
+                    continue
+
+                failures = 0
+                if job is None:
+                    self._slot_sem.release()
+                    if once:
+                        break
+                    self._stop_event.wait(self.cfg.poll_interval)
+                    continue
+
+                fut = executor.submit(self._process_job, job)
+                futures.add(fut)
+                futures = {f for f in futures if not f.done()}
+
+                if once:
+                    break
+
+            if self._stop_signal is not None:
+                self.log.info(
+                    "Received signal %d; draining in-flight jobs...",
+                    self._stop_signal,
+                )
+        finally:
+            executor.shutdown(wait=True)
+            if in_main:
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+        if self._fatal_auth_error is not None:
+            exit_code = 2
+        return exit_code
+
+
+def _parse_priority_usernames(raw: list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    result: list[str] = []
+    for item in raw:
+        for part in item.split(","):
+            name = part.strip()
+            if name:
+                result.append(name)
+    return result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="AI Horde Text Worker v2 for llm-asm --serve"
+    )
+    parser.add_argument(
+        "--backend-url",
+        default=os.environ.get("LLM_ASM_BACKEND_URL", DEFAULT_BACKEND_URL),
+        help=f"llm-asm --serve base URL (default: {DEFAULT_BACKEND_URL})",
+    )
+    parser.add_argument(
+        "--horde-url",
+        default=os.environ.get("HORDE_URL", DEFAULT_HORDE_URL),
+        help=f"AI Horde API base URL (default: {DEFAULT_HORDE_URL})",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("HORDE_API_KEY", ""),
+        help="AI Horde API key (or set HORDE_API_KEY env var)",
+    )
+    parser.add_argument(
+        "--worker-name",
+        default=os.environ.get("HORDE_WORKER_NAME"),
+        help="Worker display name on AI Horde",
+    )
+    parser.add_argument(
+        "--horde-model",
+        default=os.environ.get("HORDE_MODEL"),
+        help="Model name advertised to AI Horde (default: auto from /health)",
+    )
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        default=DEFAULT_MAX_LENGTH,
+        help=f"Maximum generation tokens per job (default: {DEFAULT_MAX_LENGTH})",
+    )
+    parser.add_argument(
+        "--max-context-length",
+        type=int,
+        default=None,
+        help="Maximum context length advertised (default: auto from /health max_seq)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Concurrent job slots (default: auto from /health max_slots)",
+    )
+    parser.add_argument(
+        "--nsfw",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow NSFW prompts (default: --no-nsfw)",
+    )
+    parser.add_argument(
+        "--priority-usernames",
+        nargs="*",
+        default=None,
+        help="Priority AI Horde usernames (space or comma separated)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL,
+        help=f"Seconds between empty /pop polls (default: {DEFAULT_POLL_INTERVAL})",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help=f"Backend /v1/completions timeout in seconds (default: {DEFAULT_REQUEST_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate backend /health and print resolved config without polling AI Horde",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single /pop cycle and exit (useful for smoke tests)",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    return parser
+
+
+def resolve_config(
+    args: argparse.Namespace, health: BackendHealth
+) -> WorkerConfig:
+    horde_model = args.horde_model or health.model
+    max_context = (
+        int(args.max_context_length)
+        if args.max_context_length is not None
+        else health.max_seq
+    )
+    threads = (
+        int(args.threads) if args.threads is not None else health.max_slots
+    )
+    worker_name = args.worker_name or f"llm-asm-{socket.gethostname()}"
+
+    return WorkerConfig(
+        backend_url=args.backend_url.rstrip("/"),
+        horde_url=args.horde_url.rstrip("/"),
+        api_key=args.api_key or "",
+        worker_name=worker_name,
+        horde_model=horde_model,
+        max_length=max(1, int(args.max_length)),
+        max_context_length=max(64, max_context),
+        threads=max(1, threads),
+        nsfw=bool(args.nsfw),
+        priority_usernames=_parse_priority_usernames(args.priority_usernames),
+        poll_interval=max(0.05, float(args.poll_interval)),
+        request_timeout=max(1.0, float(args.request_timeout)),
+    )
+
+
+def configure_logging(secret: str, verbose: bool = False) -> logging.Logger:
+    logger = logging.getLogger("horde_worker")
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    fmt = ApiKeyMaskFormatter("%(asctime)s [%(levelname)s] %(message)s", secret=secret)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+    else:
+        for handler in logger.handlers:
+            handler.setFormatter(fmt)
+    for flt in list(logger.filters):
+        if isinstance(flt, ApiKeyMaskFilter):
+            logger.removeFilter(flt)
+    mask_filter = ApiKeyMaskFilter(secret)
+    logger.addFilter(mask_filter)
+    for handler in logger.handlers:
+        for flt in list(handler.filters):
+            if isinstance(flt, ApiKeyMaskFilter):
+                handler.removeFilter(flt)
+        handler.addFilter(mask_filter)
+    return logger
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    logger = configure_logging(args.api_key or "", verbose=args.verbose)
+
+    try:
+        health = fetch_backend_health(args.backend_url)
+    except BackendError as exc:
+        logger.error("%s", exc)
+        return 1
+
+    cfg = resolve_config(args, health)
+
+    if args.check:
+        print(json.dumps(cfg.safe_summary(), indent=2))
+        return 0
+
+    if not cfg.api_key:
+        logger.error("Missing AI Horde API key: pass --api-key or set HORDE_API_KEY")
+        return 2
+
+    logger.info(
+        "Starting AI Horde worker '%s' model='%s' ctx=%d max_len=%d threads=%d",
+        cfg.worker_name,
+        cfg.horde_model,
+        cfg.max_context_length,
+        cfg.max_length,
+        cfg.threads,
+    )
+    worker = HordeWorker(cfg, logger=logger)
+    return worker.run(once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

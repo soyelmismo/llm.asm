@@ -19,6 +19,7 @@
 ; Extended shared pipeline index (beyond model-specific 0..20, within all
 ; model pipeline arrays [22..24]; NULL slot falls back to ENG_PIPE_Q4_GEMM_B8):
 %define ENG_PIPE_Q4_GEMM_B32    21
+%define ENG_PIPE_Q4_GEMM_B64    22
 
 ; Flags in upper bits of B_and_flags for eng_vk_dispatch_q4_gemm:
 %define ENG_Q4_FLAG_ADD_RESIDUAL 0x80000000 ; bit 31: add_residual in y_stride

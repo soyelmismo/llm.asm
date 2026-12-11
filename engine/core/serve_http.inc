@@ -35,7 +35,8 @@ SERVE_OPS_FN_KV_PAGE_BYTES  equ 96      ; uint64 (*)(u32 n_toks)
 SERVE_OPS_FN_EXPORT_KV      equ 104     ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, void *dst_ram)
 SERVE_OPS_FN_IMPORT_KV      equ 112     ; int64 (*)(u32 seq_id, u32 pos_start, u32 n_toks, const void *src_ram)
 SERVE_OPS_FN_COPY_KV_SLOT   equ 120     ; int64 (*)(u32 dst_seq, u32 src_seq, u32 n_toks)
-SERVE_OPS_SIZE          equ 128
+SERVE_OPS_FN_GET_LOGITS     equ 128     ; float* (*)(void) [nullable]
+SERVE_OPS_SIZE              equ 144     ; 16B aligned (multiple of 8)
 
 ; --- ServeParsedReq (256 bytes) ---
 SREQ_STREAM             equ 0           ; uint32 (0/1)
@@ -47,14 +48,34 @@ SREQ_PROMPT_LEN         equ 24          ; uint64 (bytes written to prompt_buf)
 SREQ_N_STOPS            equ 32          ; uint32 (0..4)
 SREQ_STOP_LENS          equ 36          ; uint32[4] (offsets 36, 40, 44, 48)
 SREQ_STOP_BUFS          equ 64          ; char[4][32] (128 bytes: offsets 64, 96, 128, 160; max 31B + NUL)
+SREQ_TEMPERATURE        equ 192         ; float32 (default 0.0, clamped 0.0..5.0)
+SREQ_TOP_P              equ 196         ; float32 (default 0.95, clamped 0.01..1.0)
+SREQ_REP_PENALTY        equ 200         ; float32 (default 1.0, clamped 1.0..2.0)
+SREQ_TOP_K              equ 204         ; uint32  (default 0, >= 0)
+SREQ_SEED               equ 208         ; uint64  (default 0)
+SREQ_HAS_SEED           equ 216         ; uint32  (0/1)
 SREQ_SIZE               equ 256
+SREQ_STRUCT_SIZE        equ 256
+
+; --- ServeConn UTF-8 Carry Extension (offsets 400..411 inside 512B ServeConn) ---
+CONN_UTF8_BUF           equ 400         ; uint8[8] (carry buffer for split UTF-8 multibyte in SSE)
+CONN_UTF8_LEN           equ 408         ; uint32   (0..3 pending UTF-8 bytes)
+CONN_STRUCT_SIZE        equ 512         ; power-of-2 stride (shl 9)
+
+; --- ServeSlot Sampling & Repetition-Penalty Extension (512B power-of-2 stride) ---
+SLOT_RNG_STATE          equ 72          ; uint64     (xorshift64* state per slot)
+SLOT_RECENT_CNT         equ 80          ; uint32     (0..64 accumulated recent tokens)
+SLOT_RECENT_POS         equ 84          ; uint32     (0..63 circular write index)
+SLOT_RECENT_CAP         equ 64          ; uint32     (ring capacity for repetition_penalty)
+SLOT_RECENT_TOKS        equ 128         ; uint32[64] (256 bytes: offsets 128..383, 64B aligned)
+SLOT_STRUCT_SIZE        equ 512         ; power-of-2 stride (shl 9)
 
 ; --- Server Constants ---
-SERVE_MAX_SLOTS         equ 8
+SERVE_MAX_SLOTS         equ 32
 SERVE_MAX_CONNS         equ 32
 SERVE_DEFAULT_PORT      equ 18089
-SERVE_REQ_BUF_CAP       equ 1048576     ; 1 MiB per connection HTTP request
+SERVE_REQ_BUF_CAP       equ 2097152     ; 1 MiB per connection HTTP request
 SERVE_RESP_BUF_CAP      equ 262144      ; 256 KiB response buffer
-SERVE_PROMPT_BUF_CAP    equ 1048576     ; 1 MiB formatted prompt buffer
+SERVE_PROMPT_BUF_CAP    equ 2097152     ; 1 MiB formatted prompt buffer
 
 %endif ; SERVE_HTTP_INC

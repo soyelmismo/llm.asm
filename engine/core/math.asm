@@ -67,6 +67,7 @@ global silu_mul_avx2
 global vec_add_avx2
 global argmax_f32
 global sample_top_p
+global apply_rep_penalty_f32
 
 ; ----------------------------------------------------------------------------
 ; ymm0 = fast_expf_avx2(ymm0)
@@ -1292,6 +1293,62 @@ sample_top_p:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; ============================================================================
+; void apply_rep_penalty_f32(float *logits [rdi], uint64 vocab [rsi],
+;                            const uint32 *recent [rdx], uint64 n_recent [rcx],
+;                            float penalty [xmm0])
+; Applies HF/llama.cpp repetition penalty in-place to unique token IDs in
+; recent[0..n_recent-1]: if v > 0 then v / penalty else v * penalty.
+; Pure SSE2 scalar + x86-64 base (AVX1-safe, 0 non-AVX1 instructions).
+; ============================================================================
+apply_rep_penalty_f32:
+    test    rdi, rdi
+    jz      .ret
+    test    rsi, rsi
+    jz      .ret
+    test    rdx, rdx
+    jz      .ret
+    test    rcx, rcx
+    jz      .ret
+    movss   xmm1, [rel f_min_p]         ; 1.0f
+    ucomiss xmm0, xmm1
+    jbe     .ret                        ; penalty <= 1.0f or NaN -> no-op
+
+    xorps   xmm2, xmm2                  ; 0.0f
+    xor     r8d, r8d                    ; i = 0
+.outer_lp:
+    cmp     r8, rcx
+    jae     .ret
+    mov     r9d, [rdx + r8 * 4]         ; tid = recent[i] (zero-extended)
+    cmp     r9, rsi
+    jae     .next                       ; out-of-range tid >= vocab
+
+    ; Deduplicate: skip if tid already appeared in recent[0..i-1]
+    xor     r10d, r10d                  ; j = 0
+.dedup_lp:
+    cmp     r10, r8
+    jae     .apply
+    cmp     r9d, [rdx + r10 * 4]
+    je      .next
+    inc     r10
+    jmp     .dedup_lp
+
+.apply:
+    movss   xmm3, [rdi + r9 * 4]        ; v = logits[tid]
+    ucomiss xmm3, xmm2
+    jbe     .neg_or_zero
+    divss   xmm3, xmm0                  ; v > 0.0f -> v / penalty
+    jmp     .store
+.neg_or_zero:
+    mulss   xmm3, xmm0                  ; v <= 0.0f -> v * penalty
+.store:
+    movss   [rdi + r9 * 4], xmm3
+.next:
+    inc     r8
+    jmp     .outer_lp
+.ret:
     ret
 
 section .rodata

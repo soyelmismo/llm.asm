@@ -51,7 +51,7 @@ ENG_SHADER_OUT := $(ENG_VK_BUILD)/shaders
 
 MODELS_DIR     := models
 MODELS_BUILD   := $(BUILD)/models
-MODEL_DIRS     := gemma4-e4b minicpm5-15b inkling2-mini lfm3-1.7b qwen3-0.6b qwen4-35b-a3b
+MODEL_DIRS     := gemma4-e4b minicpm5-15b inkling2-mini lfm3-1.7b qwen3-0.6b qwen4-35b-a3b qwen35-4b nanbeige4.3
 MODEL_BUILD_DIRS := $(patsubst %,$(MODELS_BUILD)/%,$(MODEL_DIRS))
 
 ENG_AFLAGS     := -f elf64 -DAVX1=1 -DF16C=0 -I$(ENG_DIR)/core/ -I$(ENG_DIR)/cpu/ -I$(ENG_DIR)/vk/
@@ -67,6 +67,7 @@ ENG_SHARED_SPVS := \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b4.spv \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b8.spv \
 	$(ENG_SHADER_OUT)/vk_q4_gemm_b32.spv \
+	$(ENG_SHADER_OUT)/vk_q4_gemm_b64.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b1.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b4.spv \
 	$(ENG_SHADER_OUT)/vk_lmhead_argmax_b8.spv \
@@ -94,8 +95,12 @@ QWEN3_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 
 QW4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 	vk_gated_residual vk_deltanet vk_ple_gate vk_qsa_attn vk_moe_router_softmax qw4_moe_q2_0)
+Q35_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
+	vk_rmsnorm vk_q4_gemm_b1 vk_q4_gemm_b4 vk_q4_gemm_b8 vk_swiglu vk_vec_add vk_f32_gemv q35_gqa_attn q35_rope_kv q35_deltanet vk_embed_q4 vk_lmhead_argmax_b1 vk_lmhead_argmax_b4 vk_lmhead_argmax_b8 vk_argmax_pairs)
 
-ALL_SPVS := $(ENG_SHARED_SPVS) $(MC5_SPVS) $(IK2_SPVS) $(G4_SPVS) $(LFM3_SPVS) $(QWEN3_SPVS) $(QW4_SPVS)
+NB4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, nb4_rope_kv nb4_gqa_attn nb4_gqa_prefill nb4_ffn_swiglu_b1)
+
+ALL_SPVS := $(ENG_SHARED_SPVS) $(MC5_SPVS) $(IK2_SPVS) $(G4_SPVS) $(LFM3_SPVS) $(QWEN3_SPVS) $(QW4_SPVS) $(Q35_SPVS) $(NB4_SPVS)
 
 # --- Object Files ---
 ENG_CORE_OBJS := $(patsubst %,$(ENG_CORE_BUILD)/%.o, \
@@ -122,7 +127,11 @@ MODEL_OBJS := \
 	$(MODELS_BUILD)/qwen3-0.6b/qwen3_graph.o \
 	$(MODELS_BUILD)/qwen3-0.6b/qwen3_main.o \
 	$(MODELS_BUILD)/qwen4-35b-a3b/qw4_graph.o \
-	$(MODELS_BUILD)/qwen4-35b-a3b/qw4_main.o
+	$(MODELS_BUILD)/qwen4-35b-a3b/qw4_main.o \
+	$(MODELS_BUILD)/qwen35-4b/q35_graph.o \
+	$(MODELS_BUILD)/qwen35-4b/q35_main.o \
+	$(MODELS_BUILD)/nanbeige4.3/nb4_graph.o \
+	$(MODELS_BUILD)/nanbeige4.3/nb4_main.o
 
 CORE_INCS := $(ENG_DIR)/core/constants.inc $(ENG_DIR)/core/isa.inc \
              $(ENG_DIR)/core/cli_common.inc $(ENG_DIR)/core/serve_http.inc
@@ -200,6 +209,9 @@ $(ENG_SHADER_OUT)/qw4_moe_q2_0.spv: $(ENG_SHADER_SRC)/vk_moe_ffn.comp | $(ENG_SH
 $(ENG_SHADER_OUT)/vk_embed_q4.spv: $(ENG_SHADER_SRC)/vk_embed.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DEMBED_QUANT=4)
 
+$(ENG_SHADER_OUT)/q35_deltanet.spv: $(ENG_SHADER_SRC)/vk_deltanet.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DGATE_SILU=1)
+
 $(ENG_SHADER_OUT)/qwen3_dequant_embed.spv: $(ENG_SHADER_SRC)/vk_embed.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DEMBED_QUANT=8)
 
@@ -225,6 +237,24 @@ $(ENG_SHADER_OUT)/qwen3_qk_norm_rope_kv.spv: $(ENG_SHADER_SRC)/vk_rope_kv.comp |
 
 $(ENG_SHADER_OUT)/ik2_qkv_clip_kv.spv: $(ENG_SHADER_SRC)/vk_rope_kv.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DROPE_MODE=4)
+
+$(ENG_SHADER_OUT)/q35_gqa_attn.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DGQA_MODE=5)
+
+$(ENG_SHADER_OUT)/q35_rope_kv.spv: $(ENG_SHADER_SRC)/vk_rope_kv.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DROPE_MODE=5)
+
+$(ENG_SHADER_OUT)/nb4_rope_kv.spv: $(ENG_SHADER_SRC)/vk_rope_kv.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DROPE_MODE=6)
+
+$(ENG_SHADER_OUT)/nb4_gqa_attn.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DGQA_MODE=7)
+
+$(ENG_SHADER_OUT)/nb4_gqa_prefill.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DGQA_MODE=8)
+
+$(ENG_SHADER_OUT)/nb4_ffn_swiglu_b1.spv: $(ENG_SHADER_SRC)/vk_q4_gemm.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DBATCH=1 -DGEMM_EPILOGUE=4)
 
 # 8. GQA Attention & Split-K Reduce (vk_gqa_attn.comp, vk_gqa_reduce.comp)
 $(ENG_SHADER_OUT)/g4_gqa_attn_splitk_hd%.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
@@ -290,6 +320,8 @@ $(MODELS_BUILD)/gemma4-e4b/g4_graph.o:     $(G4_SPVS)
 $(MODELS_BUILD)/lfm3-1.7b/lfm3_graph.o:    $(LFM3_SPVS)
 $(MODELS_BUILD)/qwen3-0.6b/qwen3_graph.o:  $(QWEN3_SPVS)
 $(MODELS_BUILD)/qwen4-35b-a3b/qw4_graph.o: $(QW4_SPVS) $(ENG_SHADER_OUT)/ik2_f32_gemv.spv
+$(MODELS_BUILD)/qwen35-4b/q35_graph.o: $(Q35_SPVS) $(ENG_SHADER_OUT)/ik2_f32_gemv.spv
+$(MODELS_BUILD)/nanbeige4.3/nb4_graph.o: $(NB4_SPVS)
 
 # --- Unified Single Binary (`build/llm-asm`) ---
 $(TARGET): $(ENG_CORE_OBJS) $(ENG_CPU_OBJS) $(ENG_VK_OBJS) $(MODEL_OBJS)

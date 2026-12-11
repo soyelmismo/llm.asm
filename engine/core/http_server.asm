@@ -22,6 +22,7 @@ extern sys_read_nb
 extern sys_write_nb
 extern sys_close
 extern sys_mmap_anon
+extern sys_munmap
 extern sys_time_sec
 extern str_len
 extern write_cstr
@@ -41,6 +42,10 @@ extern json_escape_append
 extern serve_parse_chat_json
 extern serve_parse_cmpl_json
 extern serve_build_assistant_msg_json
+
+; --- External math.asm ---
+extern apply_rep_penalty_f32
+extern sample_top_p
 
 global eng_http_serve
 
@@ -62,7 +67,7 @@ ROUTE_CHAT              equ 0
 ROUTE_CMPL              equ 1
 
 SERVE_RAW_GEN_CAP       equ 65536       ; 64 KiB raw generated text per conn
-SERVE_BODY_SCR_CAP      equ 1048576     ; 1 MiB scratch buffer for JSON body
+SERVE_BODY_SCR_CAP      equ 2097152     ; 1 MiB scratch buffer for JSON body
 
 ; Conn struct (512 bytes, power-of-2 stride)
 CONN_FD                 equ 0           ; int32 (-1 if free)
@@ -87,7 +92,7 @@ CONN_RAW_GEN_BUF        equ 120         ; char* (64 KiB)
 CONN_PROMPT_TOKS        equ 128         ; uint32* (max_seq * 4)
 CONN_HAS_CLEN           equ 136         ; uint32 (0/1)
 CONN_PARSED             equ 144         ; ServeParsedReq (256 B: 144..399)
-CONN_SIZE               equ 512
+CONN_SIZE               equ CONN_STRUCT_SIZE
 
 ; KvSlot struct (128 bytes, power-of-2 stride)
 SLOT_BUSY               equ 0           ; uint32 (0/1)
@@ -101,7 +106,7 @@ SLOT_CACHED_TOKENS      equ 48          ; uint64
 SLOT_NEXT_TOK           equ 56          ; uint32
 SLOT_FINISH_REASON      equ 60          ; uint32 (FIN_*)
 SLOT_SAVED_TOKS         equ 64          ; uint64 (tokens already exported to RAM pool, mult of 64)
-SLOT_SIZE               equ 128
+SLOT_SIZE               equ SLOT_STRUCT_SIZE
 
 ; KVHawk 64-Token Paged RAM Prefix-Cache Pool constants
 KV_PAGE_TOKS            equ 64
@@ -110,7 +115,7 @@ KV_HT_BUCKETS           equ 8192        ; power of 2
 KV_HT_MASK              equ 8191
 KV_HT_EMPTY             equ -1
 KV_MAX_PAGES_CAP        equ 4096        ; <= 50% load factor in 8192-bucket HT
-KV_MAX_WALK_BLOCKS      equ 1024        ; up to 65536 tokens prefix walk
+KV_MAX_WALK_BLOCKS      equ 4096        ; up to 65536 tokens prefix walk
 
 ; KVPageMeta struct (320 bytes, 64B aligned)
 KVP_HASH                equ 0           ; uint64 (chained FNV-1a 64-bit hash)
@@ -259,6 +264,24 @@ eng_http_serve:
     mov     dword [rel g_srv_pf_rr_cursor], 0
     mov     dword [rel g_srv_phase], 0
     mov     dword [rel g_kv_pool_enabled], 0
+    mov     qword [rel g_srv_probs_buf], 0
+    mov     qword [rel g_srv_probs_bytes], 0
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_GET_LOGITS], 0
+    je      .no_probs_buf
+    mov     rdi, [rax + SERVE_OPS_VOCAB_SIZE]
+    shl     rdi, 2                      ; vocab_size * 4 bytes
+    add     rdi, 4095
+    and     rdi, -4096
+    mov     [rel g_srv_probs_bytes], rdi
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .probs_alloc_fail
+    mov     [rel g_srv_probs_buf], rax
+    jmp     .no_probs_buf
+.probs_alloc_fail:
+    mov     qword [rel g_srv_probs_bytes], 0
+.no_probs_buf:
     call    srv_init_special_tokens
     call    srv_kv_pool_init
 
@@ -445,6 +468,13 @@ eng_http_serve:
     jmp     .main_loop
 
 .err_close_listen:
+    mov     rdi, [rel g_srv_probs_buf]
+    test    rdi, rdi
+    jz      .err_no_probs
+    mov     rsi, [rel g_srv_probs_bytes]
+    call    sys_munmap
+    mov     qword [rel g_srv_probs_buf], 0
+.err_no_probs:
     mov     edi, [rel g_srv_listen_fd]
     call    sys_close
 .err_ret:
@@ -488,6 +518,7 @@ srv_alloc_conn:
     mov     qword [rax + CONN_RAW_GEN_LEN], 0
     mov     qword [rax + CONN_PROMPT_TOK_LEN], 0
     mov     dword [rax + CONN_SLOT_ID], -1
+    mov     dword [rax + CONN_UTF8_LEN], 0
     ret
 .full:
     jmp     sys_close
@@ -502,7 +533,7 @@ srv_close_conn:
     mov     eax, [rbx + CONN_SLOT_ID]
     test    eax, eax
     js      .no_slot
-    shl     rax, 7                      ; * SLOT_SIZE (128)
+    shl     rax, 9                      ; * SLOT_SIZE (512)
     add     rax, [rel g_srv_slots]
     mov     dword [rax + SLOT_BUSY], 0
     mov     dword [rax + SLOT_CONN_IDX], -1
@@ -517,6 +548,7 @@ srv_close_conn:
     mov     dword [rbx + CONN_STATE], CONN_FREE
     mov     qword [rbx + CONN_RESP_LEN], 0
     mov     qword [rbx + CONN_RESP_SENT], 0
+    mov     dword [rbx + CONN_UTF8_LEN], 0
     pop     rbx
     ret
 
@@ -1199,8 +1231,8 @@ srv_read_conn:
     call    rax
     jmp     .tok_done
 .tok_default:
-    cmp     dword [rbx + CONN_ROUTE], ROUTE_CHAT
-    jne     .tok_plain
+    ; Both ROUTE_CHAT (/v1/chat/completions) and ROUTE_CMPL (/v1/completions)
+    ; honor registered special tokens when present in the active vocabulary.
     cmp     qword [rel g_srv_spec_count], 0
     je      .tok_plain
     call    srv_encode_with_specials
@@ -1470,7 +1502,7 @@ srv_schedule_queued:
     cmp     rcx, [rel g_srv_max_slots]
     jae     .slot_scan_done
     mov     rbp, rcx
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
 
     cmp     dword [rbp + SLOT_BUSY], 0
@@ -1568,7 +1600,7 @@ srv_schedule_queued:
     ; Tier 1: reuse idle VRAM slot directly (0 ms)
     mov     eax, [rsp + 0]              ; best_idle_slot
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     ; Clamp SLOT_SAVED_TOKS <= (best_idle_lcp & ~63)
     mov     rdx, r13
@@ -1606,11 +1638,11 @@ srv_schedule_queued:
 
     ; Copy kv_toks[0..r13-1] from best_busy_slot to lru_slot
     mov     eax, [rsp + 24]
-    shl     rax, 7
+    shl     rax, 9
     add     rax, [rel g_srv_slots]
     mov     rsi, [rax + SLOT_KV_TOKS]
     mov     eax, [rsp + 28]
-    shl     rax, 7
+    shl     rax, 9
     add     rax, [rel g_srv_slots]
     mov     rdi, [rax + SLOT_KV_TOKS]
     mov     qword [rax + SLOT_SAVED_TOKS], 0
@@ -1676,7 +1708,7 @@ srv_schedule_queued:
     shl     r13, 6                      ; actual_lcp = imported_blocks * 64
     mov     eax, [rsp + 28]
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     mov     [rbp + SLOT_SAVED_TOKS], r13
     test    r13, r13
@@ -1706,7 +1738,7 @@ srv_schedule_queued:
 .after_reset:
     mov     eax, [rsp + 28]
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     mov     qword [rbp + SLOT_SAVED_TOKS], 0
     xor     r13d, r13d                  ; lcp = 0
@@ -1720,7 +1752,7 @@ srv_schedule_queued:
     mov     dword [rbx + CONN_CLOSE_AFTER_WR], 0
 
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     mov     dword [rbp + SLOT_BUSY], 1
     mov     [rbp + SLOT_CONN_IDX], r12d
@@ -1732,6 +1764,29 @@ srv_schedule_queued:
     mov     [rbp + SLOT_CACHED_TOKENS], r13
     mov     qword [rbp + SLOT_GEN_COUNT], 0
     mov     dword [rbp + SLOT_FINISH_REASON], FIN_NONE
+    mov     dword [rbx + CONN_UTF8_LEN], 0
+    mov     dword [rbp + SLOT_RECENT_CNT], 0
+    mov     dword [rbp + SLOT_RECENT_POS], 0
+
+    ; Initialize per-slot xorshift64* RNG state (seed if provided, else rdtsc ^ slot_id)
+    cmp     dword [rbx + CONN_PARSED + SREQ_HAS_SEED], 0
+    je      .rng_rdtsc
+    mov     rax, [rbx + CONN_PARSED + SREQ_SEED]
+    test    rax, rax
+    jnz     .rng_store
+    mov     rax, 0x9E3779B97F4A7C15
+    jmp     .rng_store
+.rng_rdtsc:
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     ecx, [rbx + CONN_SLOT_ID]
+    mov     rdx, 0x9E3779B97F4A7C15
+    imul    rcx, rdx
+    xor     rax, rcx
+    or      rax, 1
+.rng_store:
+    mov     [rbp + SLOT_RNG_STATE], rax
 
     ; If stream == 1, emit SSE HTTP headers (+ initial assistant role chunk for chat)
     cmp     dword [rbx + CONN_PARSED + SREQ_STREAM], 0
@@ -1972,9 +2027,76 @@ srv_emit_sse_raw_delta:
     ret
 
 ; ============================================================================
+; Internal: uint64 utf8_trim_incomplete_tail(const char *buf [rdi], uint64 len [rsi]) -> rax
+; Returns clean_len <= len with any trailing incomplete/invalid UTF-8 sequence trimmed.
+; ============================================================================
+utf8_trim_incomplete_tail:
+    test    rsi, rsi
+    jz      .ret_zero
+    lea     rcx, [rsi - 1]              ; i = len - 1
+    xor     edx, edx                    ; cont_cnt = 0
+.walk_back:
+    movzx   eax, byte [rdi + rcx]
+    mov     r8d, eax
+    and     r8d, 0xC0
+    cmp     r8d, 0x80
+    jne     .check_lead
+    test    rcx, rcx
+    jz      .ret_zero                   ; orphan continuation at index 0
+    inc     edx
+    dec     rcx
+    cmp     edx, 3
+    jb      .walk_back
+    movzx   eax, byte [rdi + rcx]       ; byte before 3 continuation bytes
+.check_lead:
+    ; eax = candidate leader byte at rcx, r8 = avail = len - rcx
+    mov     r8, rsi
+    sub     r8, rcx
+    cmp     eax, 0x80
+    jb      .is_ascii
+    cmp     eax, 0xC2
+    jb      .ret_i                      ; invalid leader or orphan continuation (0x80..0xC1)
+    cmp     eax, 0xDF
+    jbe     .need_2
+    cmp     eax, 0xEF
+    jbe     .need_3
+    cmp     eax, 0xF4
+    jbe     .need_4
+    jmp     .ret_i                      ; invalid leader (>= 0xF5)
+.is_ascii:
+    test    edx, edx
+    jz      .ret_len                    ; trailing byte is complete ASCII
+    lea     rax, [rcx + 1]              ; ASCII followed by orphan continuation bytes
+    ret
+.need_2:
+    mov     r9d, 2
+    jmp     .cmp_need
+.need_3:
+    mov     r9d, 3
+    jmp     .cmp_need
+.need_4:
+    mov     r9d, 4
+.cmp_need:
+    cmp     r8, r9
+    jb      .ret_i                      ; incomplete multibyte sequence
+    je      .ret_len                    ; complete multibyte sequence
+    lea     rax, [rcx + r9]             ; complete sequence + trailing orphan cont bytes
+    ret
+.ret_i:
+    mov     rax, rcx
+    ret
+.ret_len:
+    mov     rax, rsi
+    ret
+.ret_zero:
+    xor     eax, eax
+    ret
+
+; ============================================================================
 ; Internal: void srv_emit_sse_text_token(Conn *c [rdi], const char *txt [rsi],
 ;                                        uint64 len [rdx])
-; Appends an SSE delta chunk for a streamed token (chat content or cmpl text).
+; Prepends pending CONN_UTF8_BUF carry bytes, trims trailing incomplete UTF-8
+; into CONN_UTF8_BUF/CONN_UTF8_LEN, and emits an SSE delta chunk if clean_len > 0.
 ; ============================================================================
 srv_emit_sse_text_token:
     push    rbx
@@ -1982,9 +2104,72 @@ srv_emit_sse_text_token:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 512                    ; 5 pushes(40) + 512 + ret(8) = 560 -> 16B aligned
+
     mov     rbx, rdi
     mov     r12, rsi
     mov     r13, rdx
+
+    ; Copy pending UTF-8 carry bytes [0..carry_len) into stack buffer [rsp]
+    mov     ecx, [rbx + CONN_UTF8_LEN]
+    cmp     ecx, 3
+    jbe     .carry_ok
+    xor     ecx, ecx
+.carry_ok:
+    xor     eax, eax
+.cp_carry:
+    cmp     eax, ecx
+    jae     .cp_carry_done
+    movzx   edx, byte [rbx + CONN_UTF8_BUF + rax]
+    mov     [rsp + rax], dl
+    inc     eax
+    jmp     .cp_carry
+.cp_carry_done:
+    ; Append incoming token bytes clamped to 512 - carry_len
+    mov     r15d, 512
+    sub     r15d, ecx                   ; max_copy = 512 - carry_len
+    cmp     r13, r15
+    jbe     .len_clamped
+    mov     r13, r15
+.len_clamped:
+    xor     eax, eax
+.cp_tok:
+    cmp     rax, r13
+    jae     .cp_tok_done
+    movzx   edx, byte [r12 + rax]
+    mov     [rsp + rcx], dl
+    inc     rcx
+    inc     rax
+    jmp     .cp_tok
+.cp_tok_done:
+    mov     r15, rcx                    ; r15 = total_len
+
+    ; Trim incomplete UTF-8 tail and save remainder (0..3 bytes) into CONN_UTF8_BUF
+    mov     rdi, rsp
+    mov     rsi, r15
+    call    utf8_trim_incomplete_tail   ; rax = clean_len
+    mov     r13, rax                    ; r13 = clean_len
+    mov     rcx, r15
+    sub     rcx, r13                    ; rcx = rem_len
+    cmp     rcx, 3
+    jbe     .save_carry
+    xor     ecx, ecx                    ; discard invalid >3B tail defensively
+.save_carry:
+    mov     [rbx + CONN_UTF8_LEN], ecx
+    lea     rsi, [rsp + r13]
+    xor     eax, eax
+.cp_rem:
+    cmp     eax, ecx
+    jae     .cp_rem_done
+    movzx   edx, byte [rsi + rax]
+    mov     [rbx + CONN_UTF8_BUF + rax], dl
+    inc     eax
+    jmp     .cp_rem
+.cp_rem_done:
+    test    r13, r13
+    jz      .ret_sse                    ; wait for remaining UTF-8 bytes
+
+    mov     r12, rsp                    ; r12 = clean UTF-8 buffer
     mov     r14, [rbx + CONN_RESP_BUF]
     mov     rsi, [rbx + CONN_RESP_LEN]
 
@@ -2032,7 +2217,8 @@ srv_emit_sse_text_token:
     mov     [rbx + CONN_RESP_LEN], rax
     mov     rdi, rbx
     call    srv_flush_conn
-
+.ret_sse:
+    add     rsp, 512
     pop     r15
     pop     r14
     pop     r13
@@ -2081,10 +2267,15 @@ srv_finish_slot:
     je      .fin_after_export
     mov     rax, rbp
     sub     rax, [rel g_srv_slots]
-    shr     rax, 7                      ; slot_id
+    shr     rax, 9                      ; slot_id
     mov     edi, eax
     call    srv_kv_pool_export_slot
 .fin_after_export:
+    mov     dword [rbx + CONN_UTF8_LEN], 0
+    mov     rdi, [rbx + CONN_RAW_GEN_BUF]
+    mov     rsi, [rbx + CONN_RAW_GEN_LEN]
+    call    utf8_trim_incomplete_tail
+    mov     [rbx + CONN_RAW_GEN_LEN], rax
 
     cmp     dword [rbx + CONN_PARSED + SREQ_STREAM], 0
     je      .non_stream
@@ -2425,7 +2616,7 @@ srv_step_active_batch:
 .cp_sid_ok:
     ; eax = slot_id s
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     cmp     dword [rbp + SLOT_BUSY], 0
     je      .cp_scan_next
@@ -2517,7 +2708,7 @@ srv_step_active_batch:
     mov     [rel g_srv_pf_rr_cursor], edx
 
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
     mov     edx, [rbp + SLOT_CONN_IDX]
     shl     rdx, 9
@@ -2599,7 +2790,7 @@ srv_step_active_batch:
     cmp     rcx, [rel g_srv_max_slots]
     jae     .gather_done
     mov     rbp, rcx
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     cmp     dword [rbp + SLOT_BUSY], 0
     je      .gather_next
@@ -2658,7 +2849,7 @@ srv_step_active_batch:
     lea     rax, [rel g_srv_batch_sids]
     mov     r11d, [rax]                 ; sid (= seq_id)
     mov     rbp, r11
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
     mov     eax, [rbp + SLOT_CONN_IDX]
     shl     rax, 9
@@ -2701,7 +2892,37 @@ srv_step_active_batch:
     mov     r13d, 1
 
 .call_step_batch:
-    ; 2. Call ops->FN_STEP_BATCH(toks, seqs, poss, B, need_logits, out_toks)
+    ; 2. Check whether any active slot requests sampling (temp > 0 or rep_penalty > 1)
+    test    r13d, r13d
+    jz      .fast_step_batch
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_GET_LOGITS], 0
+    je      .fast_step_batch
+    cmp     qword [rel g_srv_probs_buf], 0
+    je      .fast_step_batch
+
+    xor     ecx, ecx
+.chk_samp_lp:
+    cmp     ecx, r12d
+    jae     .fast_step_batch
+    lea     rdx, [rel g_srv_batch_sids]
+    mov     eax, [rdx + rcx * 4]
+    shl     rax, 9
+    add     rax, [rel g_srv_slots]
+    mov     edx, [rax + SLOT_CONN_IDX]
+    shl     rdx, 9
+    add     rdx, [rel g_srv_conns]
+    movss   xmm0, [rdx + CONN_PARSED + SREQ_TEMPERATURE]
+    ucomiss xmm0, [rel f32_srv_zero]
+    ja      .do_sampling_batch
+    movss   xmm0, [rdx + CONN_PARSED + SREQ_REP_PENALTY]
+    ucomiss xmm0, [rel f32_srv_one]
+    ja      .do_sampling_batch
+    inc     ecx
+    jmp     .chk_samp_lp
+
+.fast_step_batch:
+    ; Greedy fast-path: single batched FN_STEP_BATCH call (0 overhead)
     mov     rax, [rel g_srv_ops]
     lea     rdi, [rel g_srv_batch_toks]
     lea     rsi, [rel g_srv_batch_seqs]
@@ -2712,6 +2933,96 @@ srv_step_active_batch:
     call    qword [rax + SERVE_OPS_FN_STEP_BATCH]
     test    rax, rax
     js      .step_err
+    jmp     .after_step_batch
+
+.do_sampling_batch:
+    ; Per-slot B=1 execution so sampling slots get full logits via need_logits=2
+    xor     r14d, r14d
+.samp_lp:
+    cmp     r14d, r12d
+    jae     .after_step_batch
+
+    lea     rax, [rel g_srv_batch_sids]
+    mov     eax, [rax + r14 * 4]
+    mov     rbp, rax
+    shl     rbp, 9
+    add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
+    mov     eax, [rbp + SLOT_CONN_IDX]
+    shl     rax, 9
+    add     rax, [rel g_srv_conns]
+    mov     rbx, rax                    ; rbx = Conn*
+
+    ; Check if this entry produces a decode token (pos + 1 >= prompt_tok_len)
+    lea     rax, [rel g_srv_batch_poss]
+    mov     eax, [rax + r14 * 4]
+    inc     rax
+    xor     r8d, r8d                    ; default need_logits = 0 (mid-prefill)
+    cmp     rax, [rbx + CONN_PROMPT_TOK_LEN]
+    jb      .samp_run_step
+    mov     r8d, 1                      ; greedy decode
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
+    ucomiss xmm0, [rel f32_srv_zero]
+    ja      .samp_need_full
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
+    ucomiss xmm0, [rel f32_srv_one]
+    jbe     .samp_run_step
+.samp_need_full:
+    mov     r8d, 2                      ; full logits for CPU sampling
+.samp_run_step:
+    mov     [rsp + 28], r8d             ; save need_logits for this entry
+    lea     rdi, [rel g_srv_batch_toks]
+    lea     rdi, [rdi + r14 * 4]
+    lea     rsi, [rel g_srv_batch_seqs]
+    lea     rsi, [rsi + r14 * 4]
+    lea     rdx, [rel g_srv_batch_poss]
+    lea     rdx, [rdx + r14 * 4]
+    mov     ecx, 1                      ; B = 1
+    lea     r9,  [rel g_srv_batch_out]
+    lea     r9,  [r9 + r14 * 4]
+    mov     rax, [rel g_srv_ops]
+    call    qword [rax + SERVE_OPS_FN_STEP_BATCH]
+    test    rax, rax
+    js      .step_err
+
+    cmp     dword [rsp + 28], 2
+    jne     .samp_next
+
+    mov     rax, [rel g_srv_ops]
+    call    qword [rax + SERVE_OPS_FN_GET_LOGITS]
+    test    rax, rax
+    jz      .samp_next
+    mov     r15, rax                    ; r15 = float *logits
+
+    ; Apply repetition_penalty if rep_pen > 1.0f and SLOT_RECENT_CNT > 0
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
+    ucomiss xmm0, [rel f32_srv_one]
+    jbe     .samp_top_p
+    mov     ecx, [rbp + SLOT_RECENT_CNT]
+    test    ecx, ecx
+    jz      .samp_top_p
+    mov     rdi, r15
+    mov     rax, [rel g_srv_ops]
+    mov     rsi, [rax + SERVE_OPS_VOCAB_SIZE]
+    lea     rdx, [rbp + SLOT_RECENT_TOKS]
+    call    apply_rep_penalty_f32
+
+.samp_top_p:
+    mov     rdi, r15                    ; logits
+    mov     rsi, [rel g_srv_probs_buf]  ; probs scratch
+    mov     rax, [rel g_srv_ops]
+    mov     rdx, [rax + SERVE_OPS_VOCAB_SIZE]
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
+    movss   xmm1, [rbx + CONN_PARSED + SREQ_TOP_P]
+    lea     rcx, [rbp + SLOT_RNG_STATE]
+    call    sample_top_p
+    lea     rdx, [rel g_srv_batch_out]
+    mov     [rdx + r14 * 4], eax
+
+.samp_next:
+    inc     r14d
+    jmp     .samp_lp
+
+.after_step_batch:
 
     ; 3. Process each stepped slot b = 0..B-1
     xor     r14d, r14d
@@ -2722,7 +3033,7 @@ srv_step_active_batch:
     lea     rax, [rel g_srv_batch_sids]
     mov     eax, [rax + r14 * 4]        ; slot_id
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]      ; rbp = KvSlot*
 
     mov     eax, [rbp + SLOT_CONN_IDX]
@@ -2765,6 +3076,17 @@ srv_step_active_batch:
 .not_eos:
     mov     [rbp + SLOT_NEXT_TOK], r15d
     inc     qword [rbp + SLOT_GEN_COUNT]
+    mov     ecx, [rbp + SLOT_RECENT_POS]
+    mov     [rbp + SLOT_RECENT_TOKS + rcx * 4], r15d
+    inc     ecx
+    and     ecx, SLOT_RECENT_CAP - 1
+    mov     [rbp + SLOT_RECENT_POS], ecx
+    mov     eax, [rbp + SLOT_RECENT_CNT]
+    cmp     eax, SLOT_RECENT_CAP
+    jae     .rec_cnt_ok
+    inc     eax
+    mov     [rbp + SLOT_RECENT_CNT], eax
+.rec_cnt_ok:
 
     ; Lookup token UTF-8 bytes
     mov     edi, r15d
@@ -2842,7 +3164,7 @@ srv_step_active_batch:
     lea     rax, [rel g_srv_batch_sids]
     mov     eax, [rax + r14 * 4]
     mov     rbp, rax
-    shl     rbp, 7
+    shl     rbp, 9
     add     rbp, [rel g_srv_slots]
     mov     qword [rbp + SLOT_KV_LEN], 0
     mov     qword [rbp + SLOT_SAVED_TOKS], 0
@@ -3155,7 +3477,7 @@ srv_kv_pool_export_slot:
     je      .done
     mov     [rsp + 0], edi
     mov     eax, edi
-    shl     rax, 7
+    shl     rax, 9
     add     rax, [rel g_srv_slots]
     mov     rbp, rax                    ; rbp = KvSlot*
 
@@ -3367,7 +3689,7 @@ SPEC_ENT_STR        equ 0               ; const char * (8B)
 SPEC_ENT_LEN        equ 8               ; uint64       (8B)
 SPEC_ENT_ID         equ 16              ; uint32       (4B + 4B pad)
 SPEC_ENT_SIZE       equ 24
-SPEC_MAX_ENTS       equ 6
+SPEC_MAX_ENTS       equ 16
 
 ; Internal: void srv_try_add_spec(const char *str [rdi], uint64 len [rsi])
 srv_try_add_spec:
@@ -3414,6 +3736,21 @@ srv_init_special_tokens:
     call    srv_try_add_spec
     lea     rdi, [rel s_spec_im_end]
     mov     esi, 10
+    call    srv_try_add_spec
+    lea     rdi, [rel s_spec_endoftext]
+    mov     esi, 13
+    call    srv_try_add_spec
+    lea     rdi, [rel s_spec_think_open]
+    mov     esi, 7
+    call    srv_try_add_spec
+    lea     rdi, [rel s_spec_think_close]
+    mov     esi, 8
+    call    srv_try_add_spec
+    lea     rdi, [rel s_spec_tc_open]
+    mov     esi, 11
+    call    srv_try_add_spec
+    lea     rdi, [rel s_spec_tc_close]
+    mov     esi, 12
     call    srv_try_add_spec
     jmp     .done
 
@@ -3695,6 +4032,11 @@ s_rbrace:           db "}", 0
 
 s_spec_im_start:        db "<|im_start|>", 0
 s_spec_im_end:          db "<|im_end|>", 0
+s_spec_endoftext:       db "<|endoftext|>", 0
+s_spec_think_open:      db "<think>", 0
+s_spec_think_close:     db "</think>", 0
+s_spec_tc_open:         db "<tool_call>", 0
+s_spec_tc_close:        db "</tool_call>", 0
 s_spec_g4_turn_open:    db "<|turn>", 0
 s_spec_g4_turn_close:   db "<turn|>", 0
 s_spec_g4_thought_open: db "<|thought>", 0
@@ -3707,9 +4049,15 @@ s_spec_ik2_end:         db "<|end_message|>", 0
 ; ============================================================================
 ; Server State (.bss)
 ; ============================================================================
+align 4
+f32_srv_zero:       dd 0x00000000           ; 0.0f
+f32_srv_one:        dd 0x3F800000           ; 1.0f
+
 section .bss
 alignb 8
 g_srv_ops:          resq 1
+g_srv_probs_buf:    resq 1
+g_srv_probs_bytes:  resq 1
 g_srv_max_slots:    resq 1
 g_srv_max_seq:      resq 1
 g_srv_conns:        resq 1

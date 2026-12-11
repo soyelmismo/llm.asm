@@ -334,8 +334,20 @@ eng_vk_dispatch_q4_gemm:
     cmp     eax, 16
     jbe     .use_b8
 
-    ; B >= 17: use tiled B=32 pipeline if registered (non-NULL), else fallback to B8
+    ; B >= 33: use high-intensity 8x8 tiled B=64 (BM=64, BN=128) if registered
     mov     r11, [rel g_disp_pipes]
+    cmp     eax, 33
+    jb      .try_b32
+    cmp     qword [r11 + ENG_PIPE_Q4_GEMM_B64 * 8], 0
+    je      .try_b32
+    mov     esi, ENG_PIPE_Q4_GEMM_B64
+    lea     r8d, [r8d + 127]
+    shr     r8d, 7                      ; gx = (N + 127) >> 7
+    lea     r10d, [eax + 63]
+    shr     r10d, 6                     ; gz = (B + 63) >> 6
+    jmp     .go
+.try_b32:
+    ; B >= 17: use tiled B=32 pipeline if registered (non-NULL), else fallback to B8
     cmp     qword [r11 + ENG_PIPE_Q4_GEMM_B32 * 8], 0
     je      .use_b8
     mov     esi, ENG_PIPE_Q4_GEMM_B32
@@ -462,11 +474,23 @@ eng_vk_dispatch_lmhead_argmax:
     lea     eax, [r8d * 2]
     mov     [rsp + 28], eax             ; y_stride = n_pairs * 2
 
+    mov     eax, r13d
+    cmp     eax, 4
+    jbe     .lm_gz1
+    add     eax, 7
+    shr     eax, 3                      ; gz = ceil(B / 8) for B=5..32
+    jmp     .lm_gz_ok
+.lm_gz1:
+    mov     eax, 1
+.lm_gz_ok:
     mov     rdi, rbx
     mov     rdx, rsp
     mov     ecx, 32
     mov     r9d, 1
-    call    eng_vk_dispatch
+    sub     rsp, 16
+    mov     [rsp], eax
+    call    eng_vk_dispatch_3d
+    add     rsp, 16
 
     ; Final Batched Pair Argmax -> readback_buf[0..B-1]
     mov     [rsp + 0], r12d             ; pairs_off

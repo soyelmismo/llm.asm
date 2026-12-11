@@ -152,6 +152,40 @@ def _dequant_q4_k(raw: bytes, n_elems: int) -> np.ndarray:
     return out.reshape(-1)
 
 
+def _dequant_q5_k(raw: bytes, n_elems: int) -> np.ndarray:
+    """GGML Q5_K: 256 elements per 176-byte superblock."""
+    nb = n_elems // 256
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(nb, 176)
+    d = arr[:, 0:2].copy().view("<f2").astype(np.float32)
+    dmin = arr[:, 2:4].copy().view("<f2").astype(np.float32)
+    sc = arr[:, 4:16]
+    qh = arr[:, 16:48]
+    qs = arr[:, 48:176]
+
+    scales = np.empty((nb, 8), dtype=np.float32)
+    mins = np.empty((nb, 8), dtype=np.float32)
+    for j in range(4):
+        scales[:, j] = (sc[:, j] & 63).astype(np.float32)
+        mins[:, j] = (sc[:, j + 4] & 63).astype(np.float32)
+    for j in range(4, 8):
+        scales[:, j] = ((sc[:, j + 4] & 0xF) | ((sc[:, j - 4] >> 6) << 4)).astype(np.float32)
+        mins[:, j] = ((sc[:, j + 4] >> 4) | ((sc[:, j] >> 6) << 4)).astype(np.float32)
+
+    ds = d * scales
+    dm = dmin * mins
+
+    out = np.empty((nb, 256), dtype=np.float32)
+    for g in range(4):
+        q = qs[:, g * 32 : (g + 1) * 32]
+        h_lo = ((qh >> (2 * g)) & 1) << 4
+        h_hi = ((qh >> (2 * g + 1)) & 1) << 4
+        lo = ((q & 0xF) | h_lo).astype(np.float32)
+        hi = ((q >> 4) | h_hi).astype(np.float32)
+        out[:, g * 64 : g * 64 + 32] = ds[:, 2 * g : 2 * g + 1] * lo - dm[:, 2 * g : 2 * g + 1]
+        out[:, g * 64 + 32 : g * 64 + 64] = ds[:, 2 * g + 1 : 2 * g + 2] * hi - dm[:, 2 * g + 1 : 2 * g + 2]
+    return out.reshape(-1)
+
+
 def _dequant_q6_k(raw: bytes, n_elems: int) -> np.ndarray:
     """GGML Q6_K: 256 elements per 210-byte superblock."""
     nb = n_elems // 256
@@ -187,6 +221,7 @@ _NUMPY_GGML_TRAITS = {
     2: ("Q4_0", 32, 18, True, _dequant_q4_0),
     8: ("Q8_0", 32, 34, True, _dequant_q8_0),
     12: ("Q4_K", 256, 144, True, _dequant_q4_k),
+    13: ("Q5_K", 256, 176, True, _dequant_q5_k),
     14: ("Q6_K", 256, 210, True, _dequant_q6_k),
     30: ("BF16", 1, 2, False, _dequant_bf16),
 }

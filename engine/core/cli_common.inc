@@ -84,9 +84,9 @@ ENG_OPS_SEQ_IS_TOTAL    equ 168 ; uint32 (0=opt_max_seq per-slot, 1=total/conc)
 %define EMO_STRUCT_SIZE         320
 ENG_OPS_SIZE            equ 320     ; 16B aligned
 
-%define ENG_CLI_MAX_SEQ_CAP     65536
+%define ENG_CLI_MAX_SEQ_CAP     262144
 %define ENG_CLI_MAX_GEN_LOG     8192
-%define ENG_CLI_MAX_BATCH       8
+%define ENG_CLI_MAX_BATCH       32
 %define ENG_TOK_HEADER_BYTES    64
 
 %endif ; ENG_CLI_COMMON_INC

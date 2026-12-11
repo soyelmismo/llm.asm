@@ -39,7 +39,7 @@ TOK = {
 }
 
 MSG_MAGIC_READ = "[llm-asm] error: failed to read 4-byte model magic header\n"
-MSG_MAGIC_UNKNOWN = "[llm-asm] error: unknown model format (expected GEM4/MC5B/IK2B/LFM3/ASML)\n"
+MSG_MAGIC_UNKNOWN = "[llm-asm] error: unknown model format (expected GEM4/MC5B/IK2B/LFM3/ASML/QW4B/Q35P/NB43)\n"
 MSG_SHORT = "error: model file is shorter than the 128-byte .asmbin header\n"
 MSG_TRUNC = "error: model file is shorter than its header says (truncated or incomplete copy)\n"
 MSG_UNTIED = "error: model stores an untied lm_head (header off_lm_head), which is not supported\n"

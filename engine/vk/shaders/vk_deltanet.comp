@@ -224,7 +224,12 @@ void main() {
         float o_ss    = wg_sum128(o_j * o_j);
         float inv_rms = inversesqrt(o_ss * (1.0 / 128.0) + eff_eps);
         float z_val   = a[z_off + tok * 4096u + h * 128u + tid];
-        float out_j   = (o_j * inv_rms * norm_w) * sigmoid_clamped(z_val);
+#ifdef GATE_SILU
+        float z_gate  = z_val / (1.0 + exp(-clamp(z_val, -88.0, 88.0))); // SiLU (Qwen3.5 ssm_norm gate)
+#else
+        float z_gate  = sigmoid_clamped(z_val);
+#endif
+        float out_j   = (o_j * inv_rms * norm_w) * z_gate;
 
         a[out_off + tok * 4096u + h * 128u + tid] = out_j;
         barrier();

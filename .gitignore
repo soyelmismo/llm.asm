@@ -21,3 +21,8 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+*.nb4bin
+*.qw4bin
+*.q35bin
+models/*/hf/
+.skills/

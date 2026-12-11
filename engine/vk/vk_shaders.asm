@@ -27,6 +27,7 @@ ENG_SPV_BLOB vk_q4_gemm_b1
 ENG_SPV_BLOB vk_q4_gemm_b4
 ENG_SPV_BLOB vk_q4_gemm_b8
 ENG_SPV_BLOB vk_q4_gemm_b32
+ENG_SPV_BLOB vk_q4_gemm_b64
 ENG_SPV_BLOB vk_lmhead_argmax_b1
 ENG_SPV_BLOB vk_lmhead_argmax_b4
 ENG_SPV_BLOB vk_lmhead_argmax_b8

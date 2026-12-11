@@ -46,8 +46,9 @@ DEFAULT_BINARY = REPO_ROOT / "build" / "llm-asm"
 DEFAULT_MODELS_DIR = REPO_ROOT / "models"
 DEFAULT_MAX_TOKENS = 1024
 
-MODEL_EXTENSIONS = (".g4bin", ".mc5bin", ".ik2bin", ".lfm3bin", ".asmbin")
+MODEL_EXTENSIONS = (".g4bin", ".mc5bin", ".ik2bin", ".lfm3bin", ".asmbin", ".qw4bin", ".q35bin", ".nb4bin")
 MODEL_ORDER = (
+    "nanbeige",
     "gemma4",
     "lfm3",
     "qwen3",

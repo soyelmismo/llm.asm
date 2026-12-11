@@ -2,8 +2,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 // Shared Polaris 10 (GCN 4 Wave64) Q4_0 GEMV/GEMM Kernel
-//   - BATCH=1: (64,4,1), 4 rows/Wave64 (16 rows/WG), K+=512, b = gl_WorkGroupID.z
-//              (GEMM_EPILOGUE=1: 2 (gate,up) pairs/Wave64 = 8 pairs/WG)
+//   - BATCH=1: (64,4,1), 4 rows/Wave64 (16 rows/WG), K+=1024, b = gl_WorkGroupID.z
+//              (GEMM_EPILOGUE=1|4: 2 (gate,up) pairs/Wave64 = 8 pairs/WG)
 //   - BATCH=4: (32,8,1), 4 rows/thread (32 rows/WG), K+=256, 16 accs, 8KB double-buf LDS, b0 = gl_WorkGroupID.z * 4
 //   - BATCH=8: (32,8,1), 4 rows/thread (32 rows/WG), K+=256, 32 accs, 8KB transposed LDS, b0 = gl_WorkGroupID.z * 8
 //   - BATCH=32: (8,16,1), 4x4 tiled (BM=32, BN=64, BK=32), 16 accs, 12.5KB LDS (s_x[32][33]+s_w[32][65]), b0 = gl_WorkGroupID.z * 32
@@ -12,6 +12,7 @@
 //       1 = FFN GeGLU (BATCH==1, contiguous W_GATE[N,K] + W_UP[N,K], gelu_tanh(gate) * up)
 //       2 = PLE Gate GeGLU (BATCH==1, adds up_off/up_stride in PC, gelu_tanh(acc) * a[up])
 //       3 = Tied LM-Head + workgroup argmax reduction (BATCH==1|4|8, writes (max_val_bits, max_idx))
+//       4 = FFN SwiGLU (BATCH==1, contiguous W_GATE[N,K] + W_UP[N,K], silu(gate) * up)
 #ifndef BATCH
 #define BATCH 1
 #endif
@@ -19,10 +20,10 @@
 #define GEMM_EPILOGUE 0
 #endif
 
-#if GEMM_EPILOGUE == 1 && BATCH != 1
-#error "GEMM_EPILOGUE == 1 (FFN GeGLU) only supports BATCH == 1"
+#if (GEMM_EPILOGUE == 1 || GEMM_EPILOGUE == 4) && BATCH != 1
+#error "GEMM_EPILOGUE == 1/4 (FFN GeGLU/SwiGLU) only supports BATCH == 1"
 #endif
-#if BATCH == 32 && GEMM_EPILOGUE != 0
+#if (BATCH == 32 || BATCH == 64) && GEMM_EPILOGUE != 0
 #error "BATCH == 32 only supports GEMM_EPILOGUE == 0"
 #endif
 
@@ -30,6 +31,8 @@
 layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
 #elif BATCH == 32
 layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;
+#elif BATCH == 64
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
 #else
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 #endif
@@ -38,7 +41,7 @@ layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer ArenaR { vec4 a4[]; };
 #if GEMM_EPILOGUE == 3
 layout(set = 0, binding = 1) writeonly buffer ArenaU { uint au[]; };
-#elif GEMM_EPILOGUE == 1
+#elif GEMM_EPILOGUE == 1 || GEMM_EPILOGUE == 4
 layout(set = 0, binding = 1) writeonly buffer ArenaW { float a[]; };
 #else
 layout(set = 0, binding = 1) buffer ArenaW { float a[]; };
@@ -74,6 +77,9 @@ shared uint  s_mi[4][8];
 #elif BATCH == 32
 shared float s_x[32][33];
 shared float s_w[32][65];
+#elif BATCH == 64
+shared vec4 s_x4[32][16];
+shared vec4 s_w4[32][32];
 #else
 shared float s_x[8][8][32];
 #if GEMM_EPILOGUE == 3
@@ -88,8 +94,13 @@ float gelu_tanh(float x) {
     return 0.5 * x * (1.0 + tanh(inner));
 }
 #endif
+#if GEMM_EPILOGUE == 4
+float silu(float x) {
+    return x / (1.0 + exp(-clamp(x, -88.0, 88.0)));
+}
+#endif
 
-#if BATCH > 1 && BATCH != 32
+#if BATCH > 1 && BATCH != 32 && BATCH != 64
 float reduce32(float v) {
     v += subgroupShuffleXor(v, 16u);
     v += subgroupShuffleXor(v, 8u);
@@ -144,7 +155,7 @@ void main() {
     if (b >= batch) return;
     uint lane = gl_LocalInvocationID.x;
     uint wy   = gl_LocalInvocationID.y;
-#if GEMM_EPILOGUE == 1
+#if GEMM_EPILOGUE == 1 || GEMM_EPILOGUE == 4
     uint row0 = wg_idx * 8u + wy * 2u;
     if (row0 >= N) return;
     uint up_off_w = N * row_stride_w;
@@ -161,7 +172,7 @@ void main() {
     uint u_base  = up_off + b * up_stride;
 #endif
 
-#if GEMM_EPILOGUE == 1
+#if GEMM_EPILOGUE == 1 || GEMM_EPILOGUE == 4
     uint rb0 = w_off + row0 * row_stride_w;                // gate0
     uint sb0 = rb0 + q_words_per_row;
     uint rb1 = rb0 + up_off_w, sb1 = sb0 + up_off_w;       // up0
@@ -181,42 +192,54 @@ void main() {
     uint sc_shift = ((lane >> 2u) & 1u) * 16u;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    for (uint k = 0u; k < K; k += 512u) {
-        uint kk = k + lane * 8u;
-        if (kk < K) {
-            uint k4 = x_base4 + (kk >> 2);
-            vec4 xv0 = a4[k4], xv1 = a4[k4 + 1u];
-            vec4 xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z);
-            vec4 xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w);
-            float zp = -8.0 * (xv0.x+xv0.y+xv0.z+xv0.w + xv1.x+xv1.y+xv1.z+xv1.w);
-            uint qw_idx = kk >> 3, sc_idx = kk >> 6;
-            uint qw; float sc; uint lo, hi; vec4 we, wo;
-
-            qw = w[rb0+qw_idx]; sc = unpackHalf2x16((w[sb0+sc_idx]>>sc_shift)&0xFFFFu).x;
-            lo = qw & 0x0F0F0F0Fu; hi = (qw >> 4u) & 0x0F0F0F0Fu;
-            we = vec4(float(lo&0xFFu),float((lo>>8u)&0xFFu),float((lo>>16u)&0xFFu),float(lo>>24u));
-            wo = vec4(float(hi&0xFFu),float((hi>>8u)&0xFFu),float((hi>>16u)&0xFFu),float(hi>>24u));
-            acc0 += (dot(we, xe) + dot(wo, xo) + zp) * sc;
-
-            qw = w[rb1+qw_idx]; sc = unpackHalf2x16((w[sb1+sc_idx]>>sc_shift)&0xFFFFu).x;
-            lo = qw & 0x0F0F0F0Fu; hi = (qw >> 4u) & 0x0F0F0F0Fu;
-            we = vec4(float(lo&0xFFu),float((lo>>8u)&0xFFu),float((lo>>16u)&0xFFu),float(lo>>24u));
-            wo = vec4(float(hi&0xFFu),float((hi>>8u)&0xFFu),float((hi>>16u)&0xFFu),float(hi>>24u));
-            acc1 += (dot(we, xe) + dot(wo, xo) + zp) * sc;
-
-            qw = w[rb2+qw_idx]; sc = unpackHalf2x16((w[sb2+sc_idx]>>sc_shift)&0xFFFFu).x;
-            lo = qw & 0x0F0F0F0Fu; hi = (qw >> 4u) & 0x0F0F0F0Fu;
-            we = vec4(float(lo&0xFFu),float((lo>>8u)&0xFFu),float((lo>>16u)&0xFFu),float(lo>>24u));
-            wo = vec4(float(hi&0xFFu),float((hi>>8u)&0xFFu),float((hi>>16u)&0xFFu),float(hi>>24u));
-            acc2 += (dot(we, xe) + dot(wo, xo) + zp) * sc;
-
-            qw = w[rb3+qw_idx]; sc = unpackHalf2x16((w[sb3+sc_idx]>>sc_shift)&0xFFFFu).x;
-            lo = qw & 0x0F0F0F0Fu; hi = (qw >> 4u) & 0x0F0F0F0Fu;
-            we = vec4(float(lo&0xFFu),float((lo>>8u)&0xFFu),float((lo>>16u)&0xFFu),float(lo>>24u));
-            wo = vec4(float(hi&0xFFu),float((hi>>8u)&0xFFu),float((hi>>16u)&0xFFu),float(hi>>24u));
-            acc3 += (dot(we, xe) + dot(wo, xo) + zp) * sc;
+    #define B1_ACCUM_STEP(KK) { \
+        uint k4 = x_base4 + ((KK) >> 2u); \
+        vec4 xv0 = a4[k4], xv1 = a4[k4 + 1u]; \
+        uint qw_idx = (KK) >> 3u, sc_idx = (KK) >> 6u; \
+        uint qw0 = w[rb0 + qw_idx]; \
+        uint sw0 = w[sb0 + sc_idx]; \
+        uint qw1 = w[rb1 + qw_idx]; \
+        uint sw1 = w[sb1 + sc_idx]; \
+        uint qw2 = w[rb2 + qw_idx]; \
+        uint sw2 = w[sb2 + sc_idx]; \
+        uint qw3 = w[rb3 + qw_idx]; \
+        uint sw3 = w[sb3 + sc_idx]; \
+        vec4 xe = vec4(xv0.x, xv0.z, xv1.x, xv1.z); \
+        vec4 xo = vec4(xv0.y, xv0.w, xv1.y, xv1.w); \
+        float zp = -8.0 * (xv0.x + xv0.y + xv0.z + xv0.w + xv1.x + xv1.y + xv1.z + xv1.w); \
+        float sc0 = unpackHalf2x16((sw0 >> sc_shift) & 0xFFFFu).x; \
+        float sc1 = unpackHalf2x16((sw1 >> sc_shift) & 0xFFFFu).x; \
+        float sc2 = unpackHalf2x16((sw2 >> sc_shift) & 0xFFFFu).x; \
+        float sc3 = unpackHalf2x16((sw3 >> sc_shift) & 0xFFFFu).x; \
+        uint lo, hi; vec4 we, wo; \
+        lo = qw0 & 0x0F0F0F0Fu; hi = (qw0 >> 4u) & 0x0F0F0F0Fu; \
+        we = vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu), float(lo >> 24u)); \
+        wo = vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu), float((hi >> 16u) & 0xFFu), float(hi >> 24u)); \
+        acc0 += (dot(we, xe) + dot(wo, xo) + zp) * sc0; \
+        lo = qw1 & 0x0F0F0F0Fu; hi = (qw1 >> 4u) & 0x0F0F0F0Fu; \
+        we = vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu), float(lo >> 24u)); \
+        wo = vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu), float((hi >> 16u) & 0xFFu), float(hi >> 24u)); \
+        acc1 += (dot(we, xe) + dot(wo, xo) + zp) * sc1; \
+        lo = qw2 & 0x0F0F0F0Fu; hi = (qw2 >> 4u) & 0x0F0F0F0Fu; \
+        we = vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu), float(lo >> 24u)); \
+        wo = vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu), float((hi >> 16u) & 0xFFu), float(hi >> 24u)); \
+        acc2 += (dot(we, xe) + dot(wo, xo) + zp) * sc2; \
+        lo = qw3 & 0x0F0F0F0Fu; hi = (qw3 >> 4u) & 0x0F0F0F0Fu; \
+        we = vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu), float(lo >> 24u)); \
+        wo = vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu), float((hi >> 16u) & 0xFFu), float(hi >> 24u)); \
+        acc3 += (dot(we, xe) + dot(wo, xo) + zp) * sc3; \
+    }
+    for (uint k = 0u; k < K; k += 1024u) {
+        uint kk0 = k + lane * 8u;
+        if (kk0 < K) {
+            B1_ACCUM_STEP(kk0);
+        }
+        uint kk1 = kk0 + 512u;
+        if (kk1 < K) {
+            B1_ACCUM_STEP(kk1);
         }
     }
+    #undef B1_ACCUM_STEP
     acc0 = subgroupAdd(acc0); acc1 = subgroupAdd(acc1);
     acc2 = subgroupAdd(acc2); acc3 = subgroupAdd(acc3);
 
@@ -238,6 +261,11 @@ void main() {
     if (lane == 0u) {
         a[y_base + row0] = gelu_tanh(acc0) * acc1;
         if (row0 + 1u < N) a[y_base + row0 + 1u] = gelu_tanh(acc2) * acc3;
+    }
+#elif GEMM_EPILOGUE == 4
+    if (lane == 0u) {
+        a[y_base + row0] = silu(acc0) * acc1;
+        if (row0 + 1u < N) a[y_base + row0 + 1u] = silu(acc2) * acc3;
     }
 #elif GEMM_EPILOGUE == 2
     if (lane == 0u) {
@@ -594,6 +622,157 @@ void main() {
         }
     }
 
+#elif BATCH == 64
+    // Polaris 10 ds_read_b128/ds_write_b64 2D-Tiled Q4_0 GEMM: BM=64, BN=128, BK=32
+    // local_size = (8, 32, 1) = 256 threads (4 Wave64/WG), 24 KiB LDS (2 WGs/CU = 8 waves/CU):
+    //   - High arithmetic intensity: 50.0 FLOP/B (halves X DRAM traffic vs BN=64)
+    //   - 3 ds_read_b128 (vec4) per 32 FMAs -> eliminates LDS bandwidth bottleneck
+    //   - 4 rows x 8 tokens = 32 accumulators (8 vec4s)
+    uint b0 = gl_WorkGroupID.z * 64u;
+    if (b0 >= batch) return;
+    uint row_base = wg_idx * 128u;
+    if (row_base >= N) return;
+
+    uint tx  = gl_LocalInvocationID.x;  // 0..7 -> token quads tx and tx+8
+    uint ty  = gl_LocalInvocationID.y;  // 0..31 -> row quad ty (rows ty*4..ty*4+3, 128 rows total)
+    uint tid = ty * 8u + tx;            // 0..255
+
+    // Cooperative X loader: 256 threads x 2 vec4 = 512 vec4 = 64 tokens x 32 K
+    // x_half is wave-uniform (0 for waves 0..1, 1 for waves 2..3) -> 4x ds_write_b64, 0 divergence
+    uint x_k4   = tid & 7u;             // 0..7 -> kk = x_k4*4 .. +3
+    uint x_b4   = (tid >> 3u) & 15u;    // 0..15 -> token quad b0 + x_b4*4 + {0..3}
+    uint x_half = tid >> 7u;            // 0 -> tokens {0,1} (.xy), 1 -> tokens {2,3} (.zw)
+    uint x_kk0  = x_k4 << 2u;
+    uint gb0    = b0 + x_b4 * 4u + x_half * 2u;
+    bool xb0_ok = (gb0 + 0u < batch);
+    bool xb1_ok = (gb0 + 1u < batch);
+    uint x_ptr0 = x_off4 + min(gb0 + 0u, batch - 1u) * x_str4 + x_k4;
+    uint x_ptr1 = x_off4 + min(gb0 + 1u, batch - 1u) * x_str4 + x_k4;
+
+    // Cooperative W loader: 256 threads x 2 uint32 = 512 words = 128 rows x 32 weights
+    // Each thread loads 2 distinct uint32 words of the same row and shares its fp16 scale
+    uint w_half  = tid & 1u;            // 0 or 1
+    uint w_row   = tid >> 1u;           // 0..127
+    uint w_n4    = w_row >> 2u;         // 0..31 (vec4 column in s_w4)
+    uint w_sub   = w_row & 3u;          // 0..3  (component within vec4)
+    uint w_qsub0 = w_half;              // 0 or 1 (coalesced across adjacent lanes)
+    uint w_qsub1 = w_half + 2u;         // 2 or 3 (coalesced across adjacent lanes)
+    uint w_kk0   = w_qsub0 << 3u;       // 0 or 8
+    uint w_kk1   = w_qsub1 << 3u;       // 16 or 24
+    uint w_gn    = row_base + w_row;
+    bool w_ok    = (w_gn < N);
+    uint w_rb    = w_off + min(w_gn, N - 1u) * row_stride_w;
+
+    vec4 c00 = vec4(0.0), c01 = vec4(0.0);
+    vec4 c10 = vec4(0.0), c11 = vec4(0.0);
+    vec4 c20 = vec4(0.0), c21 = vec4(0.0);
+    vec4 c30 = vec4(0.0), c31 = vec4(0.0);
+
+    for (uint k = 0u; k < K; k += 32u) {
+        uint k4 = k >> 2u;
+        bool in_xk = (k + x_kk0) < K;
+
+        vec4 t0 = (xb0_ok && in_xk) ? a4[x_ptr0 + k4] : vec4(0.0);
+        vec4 t1 = (xb1_ok && in_xk) ? a4[x_ptr1 + k4] : vec4(0.0);
+        if (x_half == 0u) {
+            s_x4[x_kk0 + 0u][x_b4].xy = vec2(t0.x, t1.x);
+            s_x4[x_kk0 + 1u][x_b4].xy = vec2(t0.y, t1.y);
+            s_x4[x_kk0 + 2u][x_b4].xy = vec2(t0.z, t1.z);
+            s_x4[x_kk0 + 3u][x_b4].xy = vec2(t0.w, t1.w);
+        } else {
+            s_x4[x_kk0 + 0u][x_b4].zw = vec2(t0.x, t1.x);
+            s_x4[x_kk0 + 1u][x_b4].zw = vec2(t0.y, t1.y);
+            s_x4[x_kk0 + 2u][x_b4].zw = vec2(t0.z, t1.z);
+            s_x4[x_kk0 + 3u][x_b4].zw = vec2(t0.w, t1.w);
+        }
+
+        uint qw_base  = k >> 3u;
+        uint sc_idx   = k >> 6u;
+        uint sc_shift = ((k >> 5u) & 1u) * 16u;
+        bool in_wk0   = (k + w_kk0) < K;
+        bool in_wk1   = (k + w_kk1) < K;
+
+        if (w_ok && (in_wk0 || in_wk1)) {
+            uint qw0 = in_wk0 ? w[w_rb + qw_base + w_qsub0] : 0u;
+            uint qw1 = in_wk1 ? w[w_rb + qw_base + w_qsub1] : 0u;
+            uint sw  = w[w_rb + q_words_per_row + sc_idx];
+            float sc = unpackHalf2x16((sw >> sc_shift) & 0xFFFFu).x;
+            float zp = -8.0 * sc;
+
+            if (in_wk0) {
+                uint lo = qw0 & 0x0F0F0F0Fu;
+                uint hi = (qw0 >> 4u) & 0x0F0F0F0Fu;
+                s_w4[w_kk0 + 0u][w_n4][w_sub] = fma(float(lo & 0xFFu),          sc, zp);
+                s_w4[w_kk0 + 1u][w_n4][w_sub] = fma(float(hi & 0xFFu),          sc, zp);
+                s_w4[w_kk0 + 2u][w_n4][w_sub] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+                s_w4[w_kk0 + 3u][w_n4][w_sub] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+                s_w4[w_kk0 + 4u][w_n4][w_sub] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+                s_w4[w_kk0 + 5u][w_n4][w_sub] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+                s_w4[w_kk0 + 6u][w_n4][w_sub] = fma(float(lo >> 24u),           sc, zp);
+                s_w4[w_kk0 + 7u][w_n4][w_sub] = fma(float(hi >> 24u),           sc, zp);
+            } else {
+                for (uint i = 0u; i < 8u; ++i) s_w4[w_kk0 + i][w_n4][w_sub] = 0.0;
+            }
+
+            if (in_wk1) {
+                uint lo = qw1 & 0x0F0F0F0Fu;
+                uint hi = (qw1 >> 4u) & 0x0F0F0F0Fu;
+                s_w4[w_kk1 + 0u][w_n4][w_sub] = fma(float(lo & 0xFFu),          sc, zp);
+                s_w4[w_kk1 + 1u][w_n4][w_sub] = fma(float(hi & 0xFFu),          sc, zp);
+                s_w4[w_kk1 + 2u][w_n4][w_sub] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+                s_w4[w_kk1 + 3u][w_n4][w_sub] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+                s_w4[w_kk1 + 4u][w_n4][w_sub] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+                s_w4[w_kk1 + 5u][w_n4][w_sub] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+                s_w4[w_kk1 + 6u][w_n4][w_sub] = fma(float(lo >> 24u),           sc, zp);
+                s_w4[w_kk1 + 7u][w_n4][w_sub] = fma(float(hi >> 24u),           sc, zp);
+            } else {
+                for (uint i = 0u; i < 8u; ++i) s_w4[w_kk1 + i][w_n4][w_sub] = 0.0;
+            }
+        } else {
+            for (uint i = 0u; i < 8u; ++i) {
+                s_w4[w_kk0 + i][w_n4][w_sub] = 0.0;
+                s_w4[w_kk1 + i][w_n4][w_sub] = 0.0;
+            }
+        }
+
+        barrier();
+
+        #pragma unroll 4
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            vec4 xv0 = s_x4[kk][tx];
+            vec4 xv1 = s_x4[kk][tx + 8u];
+            vec4 wv  = s_w4[kk][ty];
+
+            c00 = fma(vec4(wv.x), xv0, c00); c01 = fma(vec4(wv.x), xv1, c01);
+            c10 = fma(vec4(wv.y), xv0, c10); c11 = fma(vec4(wv.y), xv1, c11);
+            c20 = fma(vec4(wv.z), xv0, c20); c21 = fma(vec4(wv.z), xv1, c21);
+            c30 = fma(vec4(wv.w), xv0, c30); c31 = fma(vec4(wv.w), xv1, c31);
+        }
+
+        barrier();
+    }
+
+    uint r_base = row_base + ty * 4u;
+    uint b_base0 = b0 + tx * 4u;
+    uint b_base1 = b_base0 + 32u;
+    vec4 rows0[4] = vec4[4](c00, c10, c20, c30);
+    vec4 rows1[4] = vec4[4](c01, c11, c21, c31);
+    for (uint j = 0u; j < 4u; ++j) {
+        if (b_base0 + j < batch) {
+            uint dst = y_off + (b_base0 + j) * y_str + r_base;
+            if (r_base + 0u < N) { if (add_res) a[dst + 0u] += rows0[0][j]; else a[dst + 0u] = rows0[0][j]; }
+            if (r_base + 1u < N) { if (add_res) a[dst + 1u] += rows0[1][j]; else a[dst + 1u] = rows0[1][j]; }
+            if (r_base + 2u < N) { if (add_res) a[dst + 2u] += rows0[2][j]; else a[dst + 2u] = rows0[2][j]; }
+            if (r_base + 3u < N) { if (add_res) a[dst + 3u] += rows0[3][j]; else a[dst + 3u] = rows0[3][j]; }
+        }
+        if (b_base1 + j < batch) {
+            uint dst = y_off + (b_base1 + j) * y_str + r_base;
+            if (r_base + 0u < N) { if (add_res) a[dst + 0u] += rows1[0][j]; else a[dst + 0u] = rows1[0][j]; }
+            if (r_base + 1u < N) { if (add_res) a[dst + 1u] += rows1[1][j]; else a[dst + 1u] = rows1[1][j]; }
+            if (r_base + 2u < N) { if (add_res) a[dst + 2u] += rows1[2][j]; else a[dst + 2u] = rows1[2][j]; }
+            if (r_base + 3u < N) { if (add_res) a[dst + 3u] += rows1[3][j]; else a[dst + 3u] = rows1[3][j]; }
+        }
+    }
 #else
     // Exp 3C: BATCH == 8: (32,8,1), 4 rows/thread = 32 rows/WG (gx=(N+31)>>5),
     // transposed 8KB LDS s_x[8][8][32] (0 bank conflicts on read, 0 shuffle on write) + outer-product rank-1.

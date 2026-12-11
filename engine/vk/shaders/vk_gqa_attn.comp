@@ -16,7 +16,7 @@
 #define GQA_MODE 0
 #endif
 
-#if GQA_MODE == 1
+#if GQA_MODE == 1 || GQA_MODE == 7 || GQA_MODE == 8
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #else
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -37,6 +37,27 @@ vec4 unpack_i8x4(uint u) {
         float(bitfieldExtract(int(u), 16, 8)),
         float(bitfieldExtract(int(u), 24, 8))
     );
+}
+
+void online_softmax_exp_4(float score, float v0, float v1, float v2, float v3,
+                          inout float m, inout float l,
+                          inout float a0, inout float a1, inout float a2, inout float a3) {
+    if (score > m) {
+        float alpha = exp(m - score);
+        l  = fma(l, alpha, 1.0);
+        a0 = fma(a0, alpha, v0);
+        a1 = fma(a1, alpha, v1);
+        a2 = fma(a2, alpha, v2);
+        a3 = fma(a3, alpha, v3);
+        m  = score;
+    } else {
+        float w_p = exp(score - m);
+        l  += w_p;
+        a0 = fma(w_p, v0, a0);
+        a1 = fma(w_p, v1, a1);
+        a2 = fma(w_p, v2, a2);
+        a3 = fma(w_p, v3, a3);
+    }
 }
 
 void online_softmax_exp_2(float score, float v0, float v1,
@@ -1047,6 +1068,7 @@ layout(push_constant) uniform PC {
     uint  pos;         // 24
     uint  gqa_ratio;   // 28
     float scale;       // 32
+    uint  gate_off;    // 36
 };
 
 void main() {
@@ -1056,10 +1078,14 @@ void main() {
 
     uint kvh     = h / gqa_ratio;
     uint half_hd = head_dim >> 1u;
-    uint q_head  = q_off + h * head_dim;
+    // QG is interleaved per head: [q_h(head_dim) | gate_h(head_dim)]
+    uint q_head  = q_off + h * (head_dim << 1u);
 
-    float q0 = (tid < half_hd) ? a[q_head + tid]           : 0.0;
-    float q1 = (tid < half_hd) ? a[q_head + tid + half_hd] : 0.0;
+    // head_dim (256) > 64 lanes: each lane holds 4 elements at tid, tid+64, tid+128, tid+192
+    float q0 = a[q_head + tid];
+    float q1 = a[q_head + tid + 64u];
+    float q2 = a[q_head + tid + 128u];
+    float q3 = a[q_head + tid + 192u];
 
     uint k_head_base = k_cache_off + kvh * max_seq * head_dim;
     uint v_head_base = v_cache_off + kvh * max_seq * head_dim;
@@ -1069,29 +1095,43 @@ void main() {
     float l    = 0.0;
     float acc0 = 0.0;
     float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
 
     for (uint it = 0u; it < n_iters; ++it) {
         uint t     = (it << 2u) + wy;
         bool valid = (t <= pos);
         float dot_p = 0.0;
-        if (valid && tid < half_hd) {
+        if (valid) {
             uint k_base = k_head_base + t * head_dim;
-            dot_p = fma(q0, a[k_base + tid], q1 * a[k_base + tid + half_hd]);
+            dot_p = q0 * a[k_base + tid]
+                  + q1 * a[k_base + tid + 64u]
+                  + q2 * a[k_base + tid + 128u]
+                  + q3 * a[k_base + tid + 192u];
         }
         float sum = gqa_reduce_sum_64(dot_p, tid, wy);
         if (valid) {
-            float v0 = 0.0;
-            float v1 = 0.0;
-            if (tid < half_hd) {
-                uint v_base = v_head_base + t * head_dim;
-                v0 = a[v_base + tid];
-                v1 = a[v_base + tid + half_hd];
-            }
-            online_softmax_exp_2(sum * scale, v0, v1, m, l, acc0, acc1);
+            uint v_base = v_head_base + t * head_dim;
+            online_softmax_exp_4(sum * scale,
+                                 a[v_base + tid], a[v_base + tid + 64u],
+                                 a[v_base + tid + 128u], a[v_base + tid + 192u],
+                                 m, l, acc0, acc1, acc2, acc3);
         }
     }
 
-    merge_wy4_and_store(tid, wy, half_hd, out_off + h * head_dim, 1.0, m, l, acc0, acc1);
+    merge_wy4_and_store(tid, wy, half_hd, out_off + h * head_dim, 1.0, m, l, acc0, acc2);
+    barrier();  // keep s_acc intact for the second call's readers
+    merge_wy4_and_store(tid, wy, half_hd, out_off + h * head_dim + 64u, 1.0, m, l, acc1, acc3);
+    barrier();
+    memoryBarrier();
+    // elementwise sigmoid gate from the interleaved gate half of QG
+    if (wy == 0u) {
+        for (uint e = 0u; e < head_dim; e += 64u) {
+            uint dd = tid + e;
+            float gv = a[gate_off + h * (head_dim << 1u) + head_dim + dd];
+            a[out_off + h * head_dim + dd] *= 1.0 / (1.0 + exp(-gv));
+        }
+    }
 }
 #endif
 
@@ -1182,6 +1222,837 @@ void main() {
     }
 }
 #endif
+#elif GQA_MODE == 7
+// ============================================================================
+// GQA_MODE == 7: Nanbeige4.3-3B DECODE ONLY (48 Q, 8 KV, GQA 6:1, hd=128)
+//   64-Token Page-Head-Major KV layout: [page64][h_kv][in_page64]
+//   mode == 0 : Split-K partial  (gx=16, gy=n_splits, gz=B)  [3 Q heads/WG]
+//   mode == 1 : Split-K merge    (gx=48, gy=B, gz=1)
+//   mode == 2 : 1-pass fused     (gx=16, gy=1, gz=B)         [3 Q heads/WG]
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1)          buffer ArenaF    { float a[];  };
+layout(set = 0, binding = 2) readonly buffer ReadbackU { uint  rb[]; };
+layout(set = 0, binding = 3) readonly buffer KVCache0  { uint  kv0[]; };
+layout(set = 0, binding = 4) readonly buffer KVCache1  { uint  kv1[]; };
+
+layout(push_constant) uniform PC {
+    uint qkv_off;      // pc[0]:  float offset of [B, 8192] QKV in arena_buf
+    uint out_off;      // pc[1]:  float offset of [B, 6144] att_out in arena_buf
+    uint splitk_off;   // pc[2]:  float offset of [B, 48, n_splits, 132] partials
+    uint pos_off;      // pc[3]:  u32 offset in rb[], OR bit31=1 -> start_pos + b
+    uint seq_off;      // pc[4]:  u32 offset in rb[], OR bit31=1 -> constant seq_id
+    uint kv_layer_off; // pc[5]:  u32 word offset of layer l (0..21) in kv0/kv1
+    uint seq_stride_w; // pc[6]:  u32 words per sequence slot in kv0/kv1
+    uint kv_mode;      // pc[7]:  0 = Q4_0 (36 w/tok/h), 1 = SealKV RHT Q2_0 (18 w/tok/h)
+    uint n_splits;     // pc[8]:  Split-K partition count
+    uint mode;         // pc[9]:  0=partial, 1=merge, 2=fused
+    uint batch;        // pc[10]: B (1..256)
+    uint loop_idx;     // pc[11]: 0 -> kv0, 1 -> kv1
+};
+
+const float NB4_KQ_SCALE_LOG2E = 0.12751748802274627; // LOG2E * (1 / sqrt(128))
+const uint  NB4_SPLIT_STRIDE   = 132u;
+
+shared vec4  s_q[3][32];     // 3 Q heads x 32 vec4 in mode 0/2
+shared vec4  s_acc[8][32];
+shared float s_m[8];
+shared float s_l[8];
+
+uint nb4_kv_load(uint idx) {
+    return (loop_idx == 0u) ? kv0[idx] : kv1[idx];
+}
+
+float nb4_pick_half(uint w, uint hi) {
+    vec2 h = unpackHalf2x16(w);
+    return (hi != 0u) ? h.y : h.x;
+}
+
+vec4 nb4_unpack_q4_lo(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w,  0, 4)) - 8),
+        float(int(bitfieldExtract(w,  4, 4)) - 8),
+        float(int(bitfieldExtract(w,  8, 4)) - 8),
+        float(int(bitfieldExtract(w, 12, 4)) - 8));
+}
+
+vec4 nb4_unpack_q4_hi(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w, 16, 4)) - 8),
+        float(int(bitfieldExtract(w, 20, 4)) - 8),
+        float(int(bitfieldExtract(w, 24, 4)) - 8),
+        float(int(bitfieldExtract(w, 28, 4)) - 8));
+}
+
+void nb4_unpack_q4_16(uint w0, uint w1, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+    v0 = nb4_unpack_q4_lo(w0);
+    v1 = nb4_unpack_q4_hi(w0);
+    v2 = nb4_unpack_q4_lo(w1);
+    v3 = nb4_unpack_q4_hi(w1);
+}
+
+// LUT-free Gray (sign, mag) Q2_0 decode:
+//   00 -> +0.4528 (0x3EE7D567), 01 -> +1.5104 (0x3FC154CA)
+//   10 -> -0.4528 (0xBEE7D567), 11 -> -1.5104 (0xBFC154CA)
+float nb4_decode_q2(uint bits) {
+    uint mag_bits = ((bits & 1u) != 0u) ? 0x3FC154CAu : 0x3EE7D567u;
+    return uintBitsToFloat(mag_bits | ((bits & 2u) << 30u));
+}
+
+vec4 nb4_unpack_q2_q(uint w, int base_bit) {
+    return vec4(
+        nb4_decode_q2(bitfieldExtract(w, base_bit,      2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 2,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 4,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 6,  2)));
+}
+
+void nb4_unpack_q2_16(uint w, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+    v0 = nb4_unpack_q2_q(w,  0);
+    v1 = nb4_unpack_q2_q(w,  8);
+    v2 = nb4_unpack_q2_q(w, 16);
+    v3 = nb4_unpack_q2_q(w, 24);
+}
+
+float nb4_rht_sign(uint idx) {
+    uint h = (idx * 0x9e3779b9u) ^ 0x55555555u;
+    h ^= h >> 16u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void nb4_wht_stage(inout float a, inout float b, uint lane, uint mask) {
+    float pa = subgroupShuffleXor(a, mask);
+    float pb = subgroupShuffleXor(b, mask);
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (pa - a) : (a + pa);
+    b = hi ? (pb - b) : (b + pb);
+}
+
+void nb4_wht128_rht_inv(inout float a, inout float b, uint lane) {
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+    nb4_wht_stage(a, b, lane,  1u);
+    nb4_wht_stage(a, b, lane,  2u);
+    nb4_wht_stage(a, b, lane,  4u);
+    nb4_wht_stage(a, b, lane,  8u);
+    nb4_wht_stage(a, b, lane, 16u);
+    nb4_wht_stage(a, b, lane, 32u);
+    a *= 0.08838834764831845 * nb4_rht_sign(lane * 2u);
+    b *= 0.08838834764831845 * nb4_rht_sign(lane * 2u + 1u);
+}
+
+float nb4_reduce8(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void nb4_v_accum(float d, float sc_v, vec4 v0, vec4 v1, vec4 v2, vec4 v3,
+                 inout float m, inout float l,
+                 inout vec4 a0, inout vec4 a1, inout vec4 a2, inout vec4 a3) {
+    if (l == 0.0) {
+        m  = d;
+        l  = 1.0;
+        a0 = v0 * sc_v;
+        a1 = v1 * sc_v;
+        a2 = v2 * sc_v;
+        a3 = v3 * sc_v;
+    } else if (d > m) {
+        float al = exp2(m - d);
+        l  = fma(l, al, 1.0);
+        a0 = fma(vec4(sc_v), v0, a0 * al);
+        a1 = fma(vec4(sc_v), v1, a1 * al);
+        a2 = fma(vec4(sc_v), v2, a2 * al);
+        a3 = fma(vec4(sc_v), v3, a3 * al);
+        m  = d;
+    } else {
+        float bt = exp2(d - m);
+        float ws = bt * sc_v;
+        l += bt;
+        a0 = fma(vec4(ws), v0, a0);
+        a1 = fma(vec4(ws), v1, a1);
+        a2 = fma(vec4(ws), v2, a2);
+        a3 = fma(vec4(ws), v3, a3);
+    }
+}
+
+void nb4_reduce_and_emit_head(uint b_idx, uint h_idx, uint split_id,
+                              float m_loc, float l_loc,
+                              vec4 a0, vec4 a1, vec4 a2, vec4 a3,
+                              uint lane, uint tok_lane, uint d_lane, bool write_final) {
+    uint qv = d_lane * 4u;
+    s_acc[tok_lane][qv + 0u] = a0;
+    s_acc[tok_lane][qv + 1u] = a1;
+    s_acc[tok_lane][qv + 2u] = a2;
+    s_acc[tok_lane][qv + 3u] = a3;
+    if (d_lane == 0u) {
+        s_m[tok_lane] = m_loc;
+        s_l[tok_lane] = l_loc;
+    }
+    barrier();
+
+    float m_tot = -3.402823466e+38;
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        if (s_l[ti] > 0.0) m_tot = max(m_tot, s_m[ti]);
+    }
+
+    float l_tot = 0.0;
+    float o0 = 0.0, o1 = 0.0;
+    uint vec_i = lane >> 1u;
+    bool is_hi2 = (lane & 1u) != 0u;
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        float li = s_l[ti];
+        if (li > 0.0) {
+            float alpha = exp2(s_m[ti] - m_tot);
+            l_tot += li * alpha;
+            vec4 av = s_acc[ti][vec_i];
+            o0 = fma(is_hi2 ? av.z : av.x, alpha, o0);
+            o1 = fma(is_hi2 ? av.w : av.y, alpha, o1);
+        }
+    }
+
+    if (write_final) {
+        float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+        o0 *= inv_l;
+        o1 *= inv_l;
+        if (kv_mode != 0u) {
+            nb4_wht128_rht_inv(o0, o1, lane);
+        }
+        uint dst = out_off + b_idx * 6144u + h_idx * 128u + lane * 2u;
+        a[dst]      = o0;
+        a[dst + 1u] = o1;
+    } else {
+        uint slot = splitk_off + ((b_idx * 48u + h_idx) * n_splits + split_id) * NB4_SPLIT_STRIDE;
+        if (lane == 0u) {
+            a[slot]      = m_tot;
+            a[slot + 1u] = l_tot;
+        }
+        a[slot + 4u + lane * 2u]      = o0;
+        a[slot + 4u + lane * 2u + 1u] = o1;
+    }
+    barrier();
+}
+
+void main() {
+    uint wg_x = gl_WorkGroupID.x;
+    uint wg_y = gl_WorkGroupID.y;
+    uint wg_z = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+
+    // ------------------------------------------------------------------------
+    // Mode 1: Split-K Merge (gx=48, gy=B, gz=1)
+    // ------------------------------------------------------------------------
+    if (mode == 1u) {
+        uint h = wg_x;
+        uint b = wg_y;
+        if (h >= 48u || b >= batch) return;
+
+        uint base_slot = splitk_off + (b * 48u + h) * n_splits * NB4_SPLIT_STRIDE;
+        float m_tot = -3.402823466e+38;
+        for (uint si = 0u; si < n_splits; ++si) {
+            uint sl = base_slot + si * NB4_SPLIT_STRIDE;
+            if (a[sl + 1u] > 0.0) m_tot = max(m_tot, a[sl]);
+        }
+
+        float l_tot = 0.0;
+        float o0 = 0.0, o1 = 0.0;
+        for (uint si = 0u; si < n_splits; ++si) {
+            uint sl = base_slot + si * NB4_SPLIT_STRIDE;
+            float li = a[sl + 1u];
+            if (li > 0.0) {
+                float alpha = exp2(a[sl] - m_tot);
+                l_tot += li * alpha;
+                o0 = fma(a[sl + 4u + lane * 2u],      alpha, o0);
+                o1 = fma(a[sl + 4u + lane * 2u + 1u], alpha, o1);
+            }
+        }
+        float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+        o0 *= inv_l;
+        o1 *= inv_l;
+        if (kv_mode != 0u) {
+            nb4_wht128_rht_inv(o0, o1, lane);
+        }
+        uint dst = out_off + b * 6144u + h * 128u + lane * 2u;
+        a[dst]      = o0;
+        a[dst + 1u] = o1;
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 0 (Split-K Partial) & Mode 2 (1-Pass Fused): gx=16, gy=n_splits, gz=B
+    //   Each WG processes 3 Q heads sharing 1 KV head (2 WGs per KV head)
+    //   64-Token Page-Head-Major layout: [page64][h_kv][in_page64]
+    // ------------------------------------------------------------------------
+    uint g3 = wg_x;
+    uint s  = wg_y;
+    uint b  = wg_z;
+    if (g3 >= 16u || s >= n_splits || b >= batch) return;
+
+    uint h_kv   = g3 >> 1u;
+    uint h_base = g3 * 3u;
+
+    uint tok_lane = lane >> 3u;
+    uint d_lane   = lane &  7u;
+    uint qv       = d_lane * 4u;
+
+    uint q_head  = lane >> 5u;
+    uint q_vec   = lane & 31u;
+    uint q_off   = qkv_off + b * 8192u + (h_base + q_head) * 128u + q_vec * 4u;
+    s_q[q_head][q_vec] = vec4(a[q_off], a[q_off + 1u], a[q_off + 2u], a[q_off + 3u]) * NB4_KQ_SCALE_LOG2E;
+    if (lane < 32u) {
+        uint q_off2 = qkv_off + b * 8192u + (h_base + 2u) * 128u + lane * 4u;
+        s_q[2u][lane] = vec4(a[q_off2], a[q_off2 + 1u], a[q_off2 + 2u], a[q_off2 + 3u]) * NB4_KQ_SCALE_LOG2E;
+    }
+    barrier();
+
+    uint pos = ((pos_off & 0x80000000u) != 0u) ? ((pos_off & 0x7FFFFFFFu) + b) : rb[pos_off + b];
+    uint seq = ((seq_off & 0x80000000u) != 0u) ? (seq_off & 0x7FFFFFFFu) : rb[seq_off + b];
+
+    uint n_tok   = pos + 1u;
+    uint chunk   = (n_tok + n_splits - 1u) / n_splits;
+    uint t_start = s * chunk;
+    uint t_end   = min(n_tok, t_start + chunk);
+
+    float m0 = -3.402823466e+38, m1 = -3.402823466e+38, m2 = -3.402823466e+38;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0;
+    vec4 a0_0 = vec4(0.0), a0_1 = vec4(0.0), a0_2 = vec4(0.0), a0_3 = vec4(0.0);
+    vec4 a1_0 = vec4(0.0), a1_1 = vec4(0.0), a1_2 = vec4(0.0), a1_3 = vec4(0.0);
+    vec4 a2_0 = vec4(0.0), a2_1 = vec4(0.0), a2_2 = vec4(0.0), a2_3 = vec4(0.0);
+
+    uint seq_base = kv_layer_off + seq * seq_stride_w;
+
+    if (kv_mode == 0u) {
+        uint seq_head = seq_base + h_kv * 2304u;
+        uint w_off    = d_lane * 2u;
+        uint sc_rel   = 16u + (d_lane >> 2u);
+        uint sc_hi    = (d_lane >> 1u) & 1u;
+        uint tb = t_start;
+        for (; tb + 7u < t_end; tb += 8u) {
+            uint t      = tb + tok_lane;
+            uint k_base = seq_head + (t >> 6u) * 18432u + (t & 63u) * 36u;
+            uint w0     = nb4_kv_load(k_base + w_off);
+            uint w1     = nb4_kv_load(k_base + w_off + 1u);
+            float sc_k  = nb4_pick_half(nb4_kv_load(k_base + sc_rel), sc_hi);
+            vec4 k0, k1, k2, k3;
+            nb4_unpack_q4_16(w0, w1, k0, k1, k2, k3);
+
+            float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+            float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+            float d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+
+            // Load & unpack V after d0..d2 so k0..k3 are dead (low VGPR pressure)
+            uint v_base = k_base + 18u;
+            uint vw0    = nb4_kv_load(v_base + w_off);
+            uint vw1    = nb4_kv_load(v_base + w_off + 1u);
+            float sc_v  = nb4_pick_half(nb4_kv_load(v_base + sc_rel), sc_hi);
+            vec4 v0, v1, v2, v3;
+            nb4_unpack_q4_16(vw0, vw1, v0, v1, v2, v3);
+
+            nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+            nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+            nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+        }
+        if (tb < t_end) {
+            uint t = tb + tok_lane;
+            if (t < t_end) {
+                uint k_base = seq_head + (t >> 6u) * 18432u + (t & 63u) * 36u;
+                uint w0     = nb4_kv_load(k_base + w_off);
+                uint w1     = nb4_kv_load(k_base + w_off + 1u);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + sc_rel), sc_hi);
+                vec4 k0, k1, k2, k3;
+                nb4_unpack_q4_16(w0, w1, k0, k1, k2, k3);
+
+                float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+                float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+                float d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+
+                uint v_base = k_base + 18u;
+                uint vw0    = nb4_kv_load(v_base + w_off);
+                uint vw1    = nb4_kv_load(v_base + w_off + 1u);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + sc_rel), sc_hi);
+                vec4 v0, v1, v2, v3;
+                nb4_unpack_q4_16(vw0, vw1, v0, v1, v2, v3);
+
+                nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+                nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+                nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+            }
+        }
+    } else {
+        uint seq_head = seq_base + h_kv * 1152u;
+        uint blk_hi   = d_lane >> 2u;
+        uint tb = t_start;
+        for (; tb + 7u < t_end; tb += 8u) {
+            uint t      = tb + tok_lane;
+            uint k_base = seq_head + (t >> 6u) * 9216u + (t & 63u) * 18u;
+            uint kw     = nb4_kv_load(k_base + d_lane);
+            float sc_k  = nb4_pick_half(nb4_kv_load(k_base + 8u), blk_hi);
+            vec4 k0, k1, k2, k3;
+            nb4_unpack_q2_16(kw, k0, k1, k2, k3);
+
+            float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+            float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+            float d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+
+            // Load & unpack V after d0..d2 so k0..k3 are dead (low VGPR pressure)
+            uint v_base = k_base + 9u;
+            uint vw     = nb4_kv_load(v_base + d_lane);
+            float sc_v  = nb4_pick_half(nb4_kv_load(v_base + 8u), blk_hi);
+            vec4 v0, v1, v2, v3;
+            nb4_unpack_q2_16(vw, v0, v1, v2, v3);
+
+            nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+            nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+            nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+        }
+        if (tb < t_end) {
+            uint t = tb + tok_lane;
+            if (t < t_end) {
+                uint k_base = seq_head + (t >> 6u) * 9216u + (t & 63u) * 18u;
+                uint kw     = nb4_kv_load(k_base + d_lane);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + 8u), blk_hi);
+                vec4 k0, k1, k2, k3;
+                nb4_unpack_q2_16(kw, k0, k1, k2, k3);
+
+                float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+                float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+                float d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+
+                uint v_base = k_base + 9u;
+                uint vw     = nb4_kv_load(v_base + d_lane);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + 8u), blk_hi);
+                vec4 v0, v1, v2, v3;
+                nb4_unpack_q2_16(vw, v0, v1, v2, v3);
+
+                nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+                nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+                nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+            }
+        }
+    }
+
+    bool write_final = (mode == 2u);
+    nb4_reduce_and_emit_head(b, h_base,      s, m0, l0, a0_0, a0_1, a0_2, a0_3, lane, tok_lane, d_lane, write_final);
+    nb4_reduce_and_emit_head(b, h_base + 1u, s, m1, l1, a1_0, a1_1, a1_2, a1_3, lane, tok_lane, d_lane, write_final);
+    nb4_reduce_and_emit_head(b, h_base + 2u, s, m2, l2, a2_0, a2_1, a2_2, a2_3, lane, tok_lane, d_lane, write_final);
+}
+#elif GQA_MODE == 8
+// ============================================================================
+// GQA_MODE == 8: Nanbeige4.3-3B 1-Wave Barrier-Free Page-Head-Major Prefill
+//   64-Token Page-Head-Major KV layout: [page64][h_kv][in_page64]
+//   Local size : (64, 1, 1) = 1 Wave64/WG -> up to 8 independent WGs/CU
+//   Grid       : gx=24 (2 Q-heads/WG), gy=ceil(batch/2) (2 query tokens/WG)
+//   LDS        : 2 KiB exact (s_q[4][32] only; 1 barrier after Q load, 0 in KV loop, 0 at reduce)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1)          buffer ArenaF    { float a[];  };
+layout(set = 0, binding = 2) readonly buffer ReadbackU { uint  rb[]; };
+layout(set = 0, binding = 3) readonly buffer KVCache0  { uint  kv0[]; };
+layout(set = 0, binding = 4) readonly buffer KVCache1  { uint  kv1[]; };
+
+layout(push_constant) uniform PC {
+    uint qkv_off;      // pc[0]:  float offset of [B, 8192] QKV in arena_buf
+    uint out_off;      // pc[1]:  float offset of [B, 6144] att_out in arena_buf
+    uint splitk_off;   // pc[2]:  unused in prefill
+    uint pos_off;      // pc[3]:  u32 offset in rb[], OR bit31=1 -> start_pos + b
+    uint seq_off;      // pc[4]:  u32 offset in rb[], OR bit31=1 -> constant seq_id
+    uint kv_layer_off; // pc[5]:  u32 word offset of layer l (0..21) in kv0/kv1
+    uint seq_stride_w; // pc[6]:  u32 words per sequence slot in kv0/kv1
+    uint kv_mode;      // pc[7]:  0 = Q4_0 (36 w/tok/h), 1 = SealKV RHT Q2_0 (18 w/tok/h)
+    uint n_splits;     // pc[8]:  unused in prefill
+    uint mode;         // pc[9]:  unused in prefill
+    uint batch;        // pc[10]: B (1..256)
+    uint loop_idx;     // pc[11]: 0 -> kv0, 1 -> kv1
+};
+
+const float NB4_KQ_SCALE_LOG2E = 0.12751748802274627; // LOG2E * (1 / sqrt(128))
+
+// 2 KiB LDS only (no s_k, no s_v, no s_acc)
+shared vec4 s_q[4][32];      // {b0/h0, b0/h1, b1/h0, b1/h1} x 32 vec4
+
+uint nb4_kv_load(uint idx) {
+    return (loop_idx == 0u) ? kv0[idx] : kv1[idx];
+}
+
+float nb4_pick_half(uint w, uint hi) {
+    vec2 h = unpackHalf2x16(w);
+    return (hi != 0u) ? h.y : h.x;
+}
+
+vec4 nb4_unpack_q4_lo(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w,  0, 4)) - 8),
+        float(int(bitfieldExtract(w,  4, 4)) - 8),
+        float(int(bitfieldExtract(w,  8, 4)) - 8),
+        float(int(bitfieldExtract(w, 12, 4)) - 8));
+}
+
+vec4 nb4_unpack_q4_hi(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w, 16, 4)) - 8),
+        float(int(bitfieldExtract(w, 20, 4)) - 8),
+        float(int(bitfieldExtract(w, 24, 4)) - 8),
+        float(int(bitfieldExtract(w, 28, 4)) - 8));
+}
+
+void nb4_unpack_q4_16(uint w0, uint w1, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+    v0 = nb4_unpack_q4_lo(w0);
+    v1 = nb4_unpack_q4_hi(w0);
+    v2 = nb4_unpack_q4_lo(w1);
+    v3 = nb4_unpack_q4_hi(w1);
+}
+
+// LUT-free Gray (sign, mag) Q2_0 decode:
+//   00 -> +0.4528 (0x3EE7D567), 01 -> +1.5104 (0x3FC154CA)
+//   10 -> -0.4528 (0xBEE7D567), 11 -> -1.5104 (0xBFC154CA)
+float nb4_decode_q2(uint bits) {
+    uint mag_bits = ((bits & 1u) != 0u) ? 0x3FC154CAu : 0x3EE7D567u;
+    return uintBitsToFloat(mag_bits | ((bits & 2u) << 30u));
+}
+
+vec4 nb4_unpack_q2_q(uint w, int base_bit) {
+    return vec4(
+        nb4_decode_q2(bitfieldExtract(w, base_bit,      2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 2,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 4,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 6,  2)));
+}
+
+void nb4_unpack_q2_16(uint w, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+    v0 = nb4_unpack_q2_q(w,  0);
+    v1 = nb4_unpack_q2_q(w,  8);
+    v2 = nb4_unpack_q2_q(w, 16);
+    v3 = nb4_unpack_q2_q(w, 24);
+}
+
+float nb4_rht_sign(uint idx) {
+    uint h = (idx * 0x9e3779b9u) ^ 0x55555555u;
+    h ^= h >> 16u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void nb4_wht_stage(inout float a, inout float b, uint lane, uint mask) {
+    float pa = subgroupShuffleXor(a, mask);
+    float pb = subgroupShuffleXor(b, mask);
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (pa - a) : (a + pa);
+    b = hi ? (pb - b) : (b + pb);
+}
+
+void nb4_wht128_rht_inv(inout float a, inout float b, uint lane) {
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+    nb4_wht_stage(a, b, lane,  1u);
+    nb4_wht_stage(a, b, lane,  2u);
+    nb4_wht_stage(a, b, lane,  4u);
+    nb4_wht_stage(a, b, lane,  8u);
+    nb4_wht_stage(a, b, lane, 16u);
+    nb4_wht_stage(a, b, lane, 32u);
+    a *= 0.08838834764831845 * nb4_rht_sign(lane * 2u);
+    b *= 0.08838834764831845 * nb4_rht_sign(lane * 2u + 1u);
+}
+
+float nb4_reduce8(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void nb4_v_accum(float d, float sc_v, vec4 v0, vec4 v1, vec4 v2, vec4 v3,
+                 inout float m, inout float l,
+                 inout vec4 a0, inout vec4 a1, inout vec4 a2, inout vec4 a3) {
+    if (l == 0.0) {
+        m  = d;
+        l  = 1.0;
+        a0 = v0 * sc_v;
+        a1 = v1 * sc_v;
+        a2 = v2 * sc_v;
+        a3 = v3 * sc_v;
+    } else if (d > m) {
+        float al = exp2(m - d);
+        l  = fma(l, al, 1.0);
+        a0 = fma(vec4(sc_v), v0, a0 * al);
+        a1 = fma(vec4(sc_v), v1, a1 * al);
+        a2 = fma(vec4(sc_v), v2, a2 * al);
+        a3 = fma(vec4(sc_v), v3, a3 * al);
+        m  = d;
+    } else {
+        float bt = exp2(d - m);
+        float ws = bt * sc_v;
+        l += bt;
+        a0 = fma(vec4(ws), v0, a0);
+        a1 = fma(vec4(ws), v1, a1);
+        a2 = fma(vec4(ws), v2, a2);
+        a3 = fma(vec4(ws), v3, a3);
+    }
+}
+
+// Wave-local (0 LDS, 0 barriers) online-softmax reduction + 8x8 transpose + emit
+void nb4_p8_reduce_and_emit_head(uint b_idx, uint h_idx,
+                                 float m_loc, float l_loc,
+                                 vec4 a0, vec4 a1, vec4 a2, vec4 a3,
+                                 uint lane, uint tok_lane, uint d_lane) {
+    float m_tot = (l_loc > 0.0) ? m_loc : -3.402823466e+38;
+    m_tot = max(m_tot, subgroupShuffleXor(m_tot,  8u));
+    m_tot = max(m_tot, subgroupShuffleXor(m_tot, 16u));
+    m_tot = max(m_tot, subgroupShuffleXor(m_tot, 32u));
+
+    float alpha = (l_loc > 0.0) ? exp2(m_loc - m_tot) : 0.0;
+    float l_tot = l_loc * alpha;
+    l_tot += subgroupShuffleXor(l_tot,  8u);
+    l_tot += subgroupShuffleXor(l_tot, 16u);
+    l_tot += subgroupShuffleXor(l_tot, 32u);
+
+    a0 *= alpha;
+    a1 *= alpha;
+    a2 *= alpha;
+    a3 *= alpha;
+    a0 += subgroupShuffleXor(a0,  8u); a0 += subgroupShuffleXor(a0, 16u); a0 += subgroupShuffleXor(a0, 32u);
+    a1 += subgroupShuffleXor(a1,  8u); a1 += subgroupShuffleXor(a1, 16u); a1 += subgroupShuffleXor(a1, 32u);
+    a2 += subgroupShuffleXor(a2,  8u); a2 += subgroupShuffleXor(a2, 16u); a2 += subgroupShuffleXor(a2, 32u);
+    a3 += subgroupShuffleXor(a3,  8u); a3 += subgroupShuffleXor(a3, 16u); a3 += subgroupShuffleXor(a3, 32u);
+
+    vec2 p;
+    if      (tok_lane == 0u) p = a0.xy;
+    else if (tok_lane == 1u) p = a0.zw;
+    else if (tok_lane == 2u) p = a1.xy;
+    else if (tok_lane == 3u) p = a1.zw;
+    else if (tok_lane == 4u) p = a2.xy;
+    else if (tok_lane == 5u) p = a2.zw;
+    else if (tok_lane == 6u) p = a3.xy;
+    else                     p = a3.zw;
+
+    uint src_lane = d_lane * 8u + tok_lane;
+    float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+    float o0 = subgroupShuffle(p.x, src_lane) * inv_l;
+    float o1 = subgroupShuffle(p.y, src_lane) * inv_l;
+
+    if (kv_mode != 0u) {
+        nb4_wht128_rht_inv(o0, o1, lane);
+    }
+    uint dst = out_off + b_idx * 6144u + h_idx * 128u + lane * 2u;
+    a[dst]      = o0;
+    a[dst + 1u] = o1;
+}
+
+void main() {
+    uint g2   = gl_WorkGroupID.x;
+    uint wg_y = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint b0 = wg_y * 2u;
+    if (g2 >= 24u || b0 >= batch) return;
+    uint b1     = b0 + 1u;
+    bool has_b1 = (b1 < batch);
+
+    uint h_kv   = g2 / 3u;
+    uint h_base = g2 * 2u;
+
+    uint tok_lane = lane >> 3u;
+    uint d_lane   = lane &  7u;
+    uint qv       = d_lane * 4u;
+
+    uint q_head = lane >> 5u;
+    uint q_vec  = lane & 31u;
+    uint q_off0 = qkv_off + b0 * 8192u + (h_base + q_head) * 128u + q_vec * 4u;
+    s_q[q_head][q_vec] = vec4(a[q_off0], a[q_off0 + 1u], a[q_off0 + 2u], a[q_off0 + 3u]) * NB4_KQ_SCALE_LOG2E;
+    if (has_b1) {
+        uint q_off1 = qkv_off + b1 * 8192u + (h_base + q_head) * 128u + q_vec * 4u;
+        s_q[2u + q_head][q_vec] = vec4(a[q_off1], a[q_off1 + 1u], a[q_off1 + 2u], a[q_off1 + 3u]) * NB4_KQ_SCALE_LOG2E;
+    }
+    barrier();
+
+    bool pos_imm   = (pos_off & 0x80000000u) != 0u;
+    uint start_pos = pos_off & 0x7FFFFFFFu;
+    uint pos0 = pos_imm ? (start_pos + b0) : rb[pos_off + b0];
+    uint pos1 = has_b1 ? (pos_imm ? (start_pos + b1) : rb[pos_off + b1]) : pos0;
+    uint seq  = ((seq_off & 0x80000000u) != 0u) ? (seq_off & 0x7FFFFFFFu) : rb[seq_off + b0];
+
+    uint pos_min = min(pos0, pos1);
+    uint pos_max = max(pos0, pos1);
+
+    float m0 = -3.402823466e+38, m1 = -3.402823466e+38;
+    float m2 = -3.402823466e+38, m3 = -3.402823466e+38;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    vec4 a0_0 = vec4(0.0), a0_1 = vec4(0.0), a0_2 = vec4(0.0), a0_3 = vec4(0.0);
+    vec4 a1_0 = vec4(0.0), a1_1 = vec4(0.0), a1_2 = vec4(0.0), a1_3 = vec4(0.0);
+    vec4 a2_0 = vec4(0.0), a2_1 = vec4(0.0), a2_2 = vec4(0.0), a2_3 = vec4(0.0);
+    vec4 a3_0 = vec4(0.0), a3_1 = vec4(0.0), a3_2 = vec4(0.0), a3_3 = vec4(0.0);
+
+    uint seq_base = kv_layer_off + seq * seq_stride_w;
+
+    if (kv_mode == 0u) {
+        uint seq_head = seq_base + h_kv * 2304u;
+        uint w_off    = d_lane * 2u;
+        uint sc_rel   = 16u + (d_lane >> 2u);
+        uint sc_hi    = (d_lane >> 1u) & 1u;
+        uint tb = 0u;
+        // Loop 1: fast path with no causal branches (all 8 tokens satisfy t <= pos_min)
+        for (; tb + 7u <= pos_min; tb += 8u) {
+            uint t      = tb + tok_lane;
+            uint k_base = seq_head + (t >> 6u) * 18432u + (t & 63u) * 36u;
+            uint w0     = nb4_kv_load(k_base + w_off);
+            uint w1     = nb4_kv_load(k_base + w_off + 1u);
+            float sc_k  = nb4_pick_half(nb4_kv_load(k_base + sc_rel), sc_hi);
+            vec4 k0, k1, k2, k3;
+            nb4_unpack_q4_16(w0, w1, k0, k1, k2, k3);
+
+            float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+            float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+            float d2 = 0.0, d3 = 0.0;
+            if (has_b1) {
+                d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+                d3 = nb4_reduce8((dot(s_q[3][qv], k0) + dot(s_q[3][qv+1u], k1) + dot(s_q[3][qv+2u], k2) + dot(s_q[3][qv+3u], k3)) * sc_k);
+            }
+
+            // Deferred V load & unpack after d0..d3 so k0..k3 are dead (-16 peak VGPRs)
+            uint v_base = k_base + 18u;
+            uint vw0    = nb4_kv_load(v_base + w_off);
+            uint vw1    = nb4_kv_load(v_base + w_off + 1u);
+            float sc_v  = nb4_pick_half(nb4_kv_load(v_base + sc_rel), sc_hi);
+            vec4 v0, v1, v2, v3;
+            nb4_unpack_q4_16(vw0, vw1, v0, v1, v2, v3);
+
+            nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+            nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+            if (has_b1) {
+                nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+                nb4_v_accum(d3, sc_v, v0, v1, v2, v3, m3, l3, a3_0, a3_1, a3_2, a3_3);
+            }
+        }
+        // Loop 2: causal tail block(s)
+        for (; tb <= pos_max; tb += 8u) {
+            uint t = tb + tok_lane;
+            bool valid0 = (t <= pos0);
+            bool valid1 = has_b1 && (t <= pos1);
+            if (valid0 || valid1) {
+                uint k_base = seq_head + (t >> 6u) * 18432u + (t & 63u) * 36u;
+                uint w0     = nb4_kv_load(k_base + w_off);
+                uint w1     = nb4_kv_load(k_base + w_off + 1u);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + sc_rel), sc_hi);
+                vec4 k0, k1, k2, k3;
+                nb4_unpack_q4_16(w0, w1, k0, k1, k2, k3);
+
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                if (valid0) {
+                    d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+                    d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+                }
+                if (valid1) {
+                    d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+                    d3 = nb4_reduce8((dot(s_q[3][qv], k0) + dot(s_q[3][qv+1u], k1) + dot(s_q[3][qv+2u], k2) + dot(s_q[3][qv+3u], k3)) * sc_k);
+                }
+
+                uint v_base = k_base + 18u;
+                uint vw0    = nb4_kv_load(v_base + w_off);
+                uint vw1    = nb4_kv_load(v_base + w_off + 1u);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + sc_rel), sc_hi);
+                vec4 v0, v1, v2, v3;
+                nb4_unpack_q4_16(vw0, vw1, v0, v1, v2, v3);
+
+                if (valid0) {
+                    nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+                    nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+                }
+                if (valid1) {
+                    nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+                    nb4_v_accum(d3, sc_v, v0, v1, v2, v3, m3, l3, a3_0, a3_1, a3_2, a3_3);
+                }
+            }
+        }
+    } else {
+        uint seq_head = seq_base + h_kv * 1152u;
+        uint blk_hi   = d_lane >> 2u;
+        uint tb = 0u;
+        // Loop 1: fast path with no causal branches (all 8 tokens satisfy t <= pos_min)
+        for (; tb + 7u <= pos_min; tb += 8u) {
+            uint t      = tb + tok_lane;
+            uint k_base = seq_head + (t >> 6u) * 9216u + (t & 63u) * 18u;
+            uint kw     = nb4_kv_load(k_base + d_lane);
+            float sc_k  = nb4_pick_half(nb4_kv_load(k_base + 8u), blk_hi);
+            vec4 k0, k1, k2, k3;
+            nb4_unpack_q2_16(kw, k0, k1, k2, k3);
+
+            float d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+            float d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+            float d2 = 0.0, d3 = 0.0;
+            if (has_b1) {
+                d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+                d3 = nb4_reduce8((dot(s_q[3][qv], k0) + dot(s_q[3][qv+1u], k1) + dot(s_q[3][qv+2u], k2) + dot(s_q[3][qv+3u], k3)) * sc_k);
+            }
+
+            // Deferred V load & unpack after d0..d3 so k0..k3 are dead (-16 peak VGPRs)
+            uint v_base = k_base + 9u;
+            uint vw     = nb4_kv_load(v_base + d_lane);
+            float sc_v  = nb4_pick_half(nb4_kv_load(v_base + 8u), blk_hi);
+            vec4 v0, v1, v2, v3;
+            nb4_unpack_q2_16(vw, v0, v1, v2, v3);
+
+            nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+            nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+            if (has_b1) {
+                nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+                nb4_v_accum(d3, sc_v, v0, v1, v2, v3, m3, l3, a3_0, a3_1, a3_2, a3_3);
+            }
+        }
+        // Loop 2: causal tail block(s)
+        for (; tb <= pos_max; tb += 8u) {
+            uint t = tb + tok_lane;
+            bool valid0 = (t <= pos0);
+            bool valid1 = has_b1 && (t <= pos1);
+            if (valid0 || valid1) {
+                uint k_base = seq_head + (t >> 6u) * 9216u + (t & 63u) * 18u;
+                uint kw     = nb4_kv_load(k_base + d_lane);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + 8u), blk_hi);
+                vec4 k0, k1, k2, k3;
+                nb4_unpack_q2_16(kw, k0, k1, k2, k3);
+
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                if (valid0) {
+                    d0 = nb4_reduce8((dot(s_q[0][qv], k0) + dot(s_q[0][qv+1u], k1) + dot(s_q[0][qv+2u], k2) + dot(s_q[0][qv+3u], k3)) * sc_k);
+                    d1 = nb4_reduce8((dot(s_q[1][qv], k0) + dot(s_q[1][qv+1u], k1) + dot(s_q[1][qv+2u], k2) + dot(s_q[1][qv+3u], k3)) * sc_k);
+                }
+                if (valid1) {
+                    d2 = nb4_reduce8((dot(s_q[2][qv], k0) + dot(s_q[2][qv+1u], k1) + dot(s_q[2][qv+2u], k2) + dot(s_q[2][qv+3u], k3)) * sc_k);
+                    d3 = nb4_reduce8((dot(s_q[3][qv], k0) + dot(s_q[3][qv+1u], k1) + dot(s_q[3][qv+2u], k2) + dot(s_q[3][qv+3u], k3)) * sc_k);
+                }
+
+                uint v_base = k_base + 9u;
+                uint vw     = nb4_kv_load(v_base + d_lane);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + 8u), blk_hi);
+                vec4 v0, v1, v2, v3;
+                nb4_unpack_q2_16(vw, v0, v1, v2, v3);
+
+                if (valid0) {
+                    nb4_v_accum(d0, sc_v, v0, v1, v2, v3, m0, l0, a0_0, a0_1, a0_2, a0_3);
+                    nb4_v_accum(d1, sc_v, v0, v1, v2, v3, m1, l1, a1_0, a1_1, a1_2, a1_3);
+                }
+                if (valid1) {
+                    nb4_v_accum(d2, sc_v, v0, v1, v2, v3, m2, l2, a2_0, a2_1, a2_2, a2_3);
+                    nb4_v_accum(d3, sc_v, v0, v1, v2, v3, m3, l3, a3_0, a3_1, a3_2, a3_3);
+                }
+            }
+        }
+    }
+
+    // Subgroup-only reduction & emit (0 LDS, 0 barriers)
+    nb4_p8_reduce_and_emit_head(b0, h_base,      m0, l0, a0_0, a0_1, a0_2, a0_3, lane, tok_lane, d_lane);
+    nb4_p8_reduce_and_emit_head(b0, h_base + 1u, m1, l1, a1_0, a1_1, a1_2, a1_3, lane, tok_lane, d_lane);
+    if (has_b1) {
+        nb4_p8_reduce_and_emit_head(b1, h_base,      m2, l2, a2_0, a2_1, a2_2, a2_3, lane, tok_lane, d_lane);
+        nb4_p8_reduce_and_emit_head(b1, h_base + 1u, m3, l3, a3_0, a3_1, a3_2, a3_3, lane, tok_lane, d_lane);
+    }
+}
 #else
 #error "Invalid GQA_MODE"
 #endif

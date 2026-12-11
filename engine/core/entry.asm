@@ -28,6 +28,8 @@ extern ik2_main
 extern lfm3_main
 extern qwen3_main
 extern qw4_main
+extern q35_main
+extern nb4_main
 
 global _start
 global g_ctx
@@ -38,6 +40,8 @@ MAGIC_IK2B              equ 0x42324B49  ; "IK2B"
 MAGIC_LFM3              equ 0x334D464C  ; "LFM3"
 MAGIC_ASML              equ 0x4C4D5341  ; "ASML"
 MAGIC_QW4B              equ 0x42345751  ; "QW4B"
+MAGIC_Q35P              equ 0x50353351  ; "Q35P"
+MAGIC_NB43              equ 0x3334424E  ; "NB43"
 
 section .text
 
@@ -148,6 +152,10 @@ _start:
     je      .run_qwen3
     cmp     eax, MAGIC_QW4B
     je      .run_qw4
+    cmp     eax, MAGIC_Q35P
+    je      .run_q35
+    cmp     eax, MAGIC_NB43
+    je      .run_nb4
     jmp     .err_magic
 
 .run_g4:
@@ -167,6 +175,12 @@ _start:
     jmp     .exit_code
 .run_qw4:
     call    qw4_main
+    jmp     .exit_code
+.run_q35:
+    call    q35_main
+    jmp     .exit_code
+.run_nb4:
+    call    nb4_main
 .exit_code:
     mov     edi, eax
     call    sys_exit_group
@@ -226,14 +240,14 @@ s_flag_m:       db "-m", 0
 s_flag_model:   db "--model", 0
 s_nl:           db 10, 0
 
-s_usage:        db "Usage: llm-asm -m <model.{g4bin,mc5bin,ik2bin,lfm3bin,asmbin,qw4bin}> [options]", 10
-                db "  Supported architectures (auto-detected): Gemma 4, MiniCPM5, Inkling-2, LFM3, Qwen3, Qwen4-35B-A3B", 10
+s_usage:        db "Usage: llm-asm -m <model.{g4bin,mc5bin,ik2bin,lfm3bin,asmbin,qw4bin,q35bin,nb4bin}> [options]", 10
+                db "  Supported architectures (auto-detected): Gemma 4, MiniCPM5, Inkling-2, LFM3, Qwen3, Qwen4-35B-A3B, Qwen3.5-4B, Nanbeige4.3-3B", 10
                 db "  Common options: --serve [PORT], --port PORT, --conc N, -p PROMPT, -n MAX_TOKENS, --bench, --chat, --spec, --serve-stdio", 10, 0
 
 s_err_isa:      db "[llm-asm] error: CPU lacks required AVX1/SSE4.1/OSXSAVE support", 10, 0
 s_err_open:     db "[llm-asm] error: cannot open model: ", 0
 s_err_read:     db "[llm-asm] error: failed to read 4-byte model magic header", 10, 0
-s_err_magic:    db "[llm-asm] error: unknown model format (expected GEM4/MC5B/IK2B/LFM3/ASML/QW4B)", 10, 0
+s_err_magic:    db "[llm-asm] error: unknown model format (expected GEM4/MC5B/IK2B/LFM3/ASML/QW4B/Q35P/NB43)", 10, 0
 
 section .bss
 alignb 64
