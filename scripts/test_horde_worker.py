@@ -122,6 +122,14 @@ class TestHordeWorker(unittest.TestCase):
         self.assertTrue(cfg_ov.nsfw)
         self.assertEqual(cfg_ov.priority_usernames, ["alice", "bob", "carol"])
 
+        args_alias = parser.parse_args([
+            "--backend-url", backend_url,
+            "--api-key", "k123",
+            "--model-name", "Nanbeige/Nanbeige4.3-3B",
+        ])
+        cfg_alias = hw.resolve_config(args_alias, health)
+        self.assertEqual(cfg_alias.horde_model, "Nanbeige/Nanbeige4.3-3B")
+
     def test_full_cycle_pop_completion_submit(self) -> None:
         state: dict[str, Any] = {
             "pop_headers": {},
@@ -213,6 +221,12 @@ class TestHordeWorker(unittest.TestCase):
         self.assertEqual(state["pop_headers"].get("client-agent"), hw.CLIENT_AGENT)
         self.assertEqual(state["submit_headers"].get("apikey"), secret)
         self.assertEqual(state["submit_headers"].get("client-agent"), hw.CLIENT_AGENT)
+        pop_ua = state["pop_headers"].get("user-agent", "")
+        sub_ua = state["submit_headers"].get("user-agent", "")
+        self.assertEqual(pop_ua, hw.CLIENT_AGENT)
+        self.assertEqual(sub_ua, hw.CLIENT_AGENT)
+        self.assertNotIn("Python-urllib", pop_ua)
+        self.assertNotIn("Python-urllib", sub_ua)
 
         # Verify /pop payload
         self.assertEqual(state["pop_body"]["name"], "test-worker")

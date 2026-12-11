@@ -190,6 +190,7 @@ def http_json_request(
         data = json.dumps(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
     req_headers.setdefault("Accept", "application/json")
+    req_headers.setdefault("User-Agent", CLIENT_AGENT)
 
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
@@ -374,6 +375,7 @@ class HordeWorker:
         self._horde_headers = {
             "apikey": cfg.api_key,
             "Client-Agent": cfg.client_agent,
+            "User-Agent": cfg.client_agent,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
@@ -689,8 +691,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--horde-model",
+        "--model-name",
+        dest="horde_model",
         default=os.environ.get("HORDE_MODEL"),
-        help="Model name advertised to AI Horde (default: auto from /health)",
+        help="Model name advertised to AI Horde (alias: --model-name; default: auto from /health)",
     )
     parser.add_argument(
         "--max-length",
