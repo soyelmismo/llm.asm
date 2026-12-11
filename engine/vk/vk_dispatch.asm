@@ -334,8 +334,20 @@ eng_vk_dispatch_q4_gemm:
     cmp     eax, 16
     jbe     .use_b8
 
-    ; B >= 33: use tiled B=64 (BM=64, BN=64, BK=32) if registered
+    ; B >= 65: use tiled B=128 (BM=128, BN=128, BK=32) if registered
     mov     r11, [rel g_disp_pipes]
+    cmp     eax, 65
+    jb      .try_b64
+    cmp     qword [r11 + ENG_PIPE_Q4_GEMM_B128 * 8], 0
+    je      .try_b64
+    mov     esi, ENG_PIPE_Q4_GEMM_B128
+    lea     r8d, [r8d + 127]
+    shr     r8d, 7                      ; gx = (N + 127) >> 7
+    lea     r10d, [eax + 127]
+    shr     r10d, 7                     ; gz = (B + 127) >> 7
+    jmp     .go
+.try_b64:
+    ; B >= 33: use tiled B=64 (BM=64, BN=64, BK=32) if registered
     cmp     eax, 33
     jb      .try_b32
     cmp     qword [r11 + ENG_PIPE_Q4_GEMM_B64 * 8], 0

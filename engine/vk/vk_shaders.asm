@@ -28,12 +28,14 @@ ENG_SPV_BLOB vk_q4_gemm_b4
 ENG_SPV_BLOB vk_q4_gemm_b8
 ENG_SPV_BLOB vk_q4_gemm_b32
 ENG_SPV_BLOB vk_q4_gemm_b64
+ENG_SPV_BLOB vk_q4_gemm_b128
 ENG_SPV_BLOB vk_lmhead_argmax_b1
 ENG_SPV_BLOB vk_lmhead_argmax_b4
 ENG_SPV_BLOB vk_lmhead_argmax_b8
 ENG_SPV_BLOB vk_argmax_pairs
 ENG_SPV_BLOB vk_argmax_raw
 ENG_SPV_BLOB nb4_ffn_swiglu_b64
+ENG_SPV_BLOB nb4_ffn_swiglu_b128
 ENG_SPV_BLOB nb4_gqa_prefill_fa2
 
 section .note.GNU-stack noalloc noexec nowrite progbits

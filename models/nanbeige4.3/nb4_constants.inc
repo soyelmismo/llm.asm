@@ -82,7 +82,7 @@
 %define NB4_KV_Q4_TOK_WORDS             288
 %define NB4_KV_Q4_TOK_BYTES             1152
 
-; --- Pipeline Indices (shared 0..7 + model 8..15 + extended 21..22) ---
+; --- Pipeline Indices (shared 0..7 + model 8..16 + extended 21..23) ---
 %define NB4_PIPE_RMSNORM                0           ; ENG_PIPE_RMSNORM
 %define NB4_PIPE_Q4_GEMM_B1             1           ; ENG_PIPE_Q4_GEMM_B1
 %define NB4_PIPE_Q4_GEMM_B4             2           ; ENG_PIPE_Q4_GEMM_B4
@@ -99,9 +99,11 @@
 %define NB4_PIPE_GQA_PREFILL            13
 %define NB4_PIPE_FFN_SWIGLU_B64         14
 %define NB4_PIPE_GQA_PREFILL_FA2        15
+%define NB4_PIPE_FFN_SWIGLU_B128        16
 %define NB4_PIPE_Q4_GEMM_B32            21          ; ENG_PIPE_Q4_GEMM_B32
 %define NB4_PIPE_Q4_GEMM_B64            22          ; ENG_PIPE_Q4_GEMM_B64
-%define NB4_N_PIPES                     23
+%define NB4_PIPE_Q4_GEMM_B128           23          ; ENG_PIPE_Q4_GEMM_B128
+%define NB4_N_PIPES                     24
 
 ; --- Arena Layout (in float32 elements, total 16M floats = 64 MiB, 0 B extra VRAM) ---
 ; Sized for B_max = 256 tokens (all offsets multiples of 256 floats / 1 KiB):

@@ -67,6 +67,7 @@ extern eng_spv_vk_q4_gemm_b4,        eng_spv_vk_q4_gemm_b4_size
 extern eng_spv_vk_q4_gemm_b8,        eng_spv_vk_q4_gemm_b8_size
 extern eng_spv_vk_q4_gemm_b32,       eng_spv_vk_q4_gemm_b32_size
 extern eng_spv_vk_q4_gemm_b64,       eng_spv_vk_q4_gemm_b64_size
+extern eng_spv_vk_q4_gemm_b128,      eng_spv_vk_q4_gemm_b128_size
 extern eng_spv_vk_lmhead_argmax_b1,  eng_spv_vk_lmhead_argmax_b1_size
 extern eng_spv_vk_lmhead_argmax_b4,  eng_spv_vk_lmhead_argmax_b4_size
 extern eng_spv_vk_lmhead_argmax_b8,  eng_spv_vk_lmhead_argmax_b8_size
@@ -74,6 +75,7 @@ extern eng_spv_vk_argmax_pairs,      eng_spv_vk_argmax_pairs_size
 extern eng_spv_vk_embed_q4,          eng_spv_vk_embed_q4_size
 extern eng_spv_vk_swiglu_packed,     eng_spv_vk_swiglu_packed_size
 extern eng_spv_nb4_ffn_swiglu_b64,   eng_spv_nb4_ffn_swiglu_b64_size
+extern eng_spv_nb4_ffn_swiglu_b128,  eng_spv_nb4_ffn_swiglu_b128_size
 extern eng_spv_nb4_gqa_prefill_fa2,  eng_spv_nb4_gqa_prefill_fa2_size
 
 ; ============================================================================
@@ -131,7 +133,7 @@ extern eng_spv_nb4_gqa_prefill_fa2,  eng_spv_nb4_gqa_prefill_fa2_size
 %define NB4S_LOGITS_PTR         (VKCTX_SIZE + 496)  ; float* (CPU mapped)
 %define NB4S_STRUCT_SIZE        (VKCTX_SIZE + 512)
 
-%define NB4_INIT_N_PIPES        18                  ; 0..15 + 16(->21) + 17(->22)
+%define NB4_INIT_N_PIPES        20                  ; 0..16 + 17(->21) + 18(->22) + 19(->23)
 
 section .rodata
 
@@ -177,8 +179,10 @@ nb4_spv_table:
     dq nb4_spv_gqa_prefill,         nb4_spv_gqa_prefill_size         ; 13: NB4_GQA_PREFILL
     dq eng_spv_nb4_ffn_swiglu_b64,  eng_spv_nb4_ffn_swiglu_b64_size  ; 14: NB4_FFN_SWIGLU_B64
     dq eng_spv_nb4_gqa_prefill_fa2, eng_spv_nb4_gqa_prefill_fa2_size ; 15: NB4_GQA_PREFILL_FA2
-    dq eng_spv_vk_q4_gemm_b32,      eng_spv_vk_q4_gemm_b32_size      ; 16 -> moved to 21
-    dq eng_spv_vk_q4_gemm_b64,      eng_spv_vk_q4_gemm_b64_size      ; 17 -> moved to 22
+    dq eng_spv_nb4_ffn_swiglu_b128, eng_spv_nb4_ffn_swiglu_b128_size ; 16: NB4_FFN_SWIGLU_B128
+    dq eng_spv_vk_q4_gemm_b32,      eng_spv_vk_q4_gemm_b32_size      ; 17 -> moved to 21
+    dq eng_spv_vk_q4_gemm_b64,      eng_spv_vk_q4_gemm_b64_size      ; 18 -> moved to 22
+    dq eng_spv_vk_q4_gemm_b128,     eng_spv_vk_q4_gemm_b128_size     ; 19 -> moved to 23
 
 nb4_f_one:      dd 1.0
 s_err_kv_size:  db "[nanbeige4.3-vk] error: per-loop KV buffer exceeds 4 GiB Vulkan maxBufferSize (use --kv q2 or reduce --ctx/--conc)", 10, 0
@@ -536,14 +540,17 @@ nb4_vk_init:
     test    rax, rax
     jnz     .err_free
 
-    ; Move pipeline 16 (vk_q4_gemm_b32) -> slot 21 and 17 (vk_q4_gemm_b64) -> slot 22
-    ; (slots 12..15 stay FFN_SWIGLU_B1, GQA_PREFILL, FFN_SWIGLU_B64, GQA_PREFILL_FA2)
-    mov     rax, [rbx + NB4S_PIPELINES + 16 * 8]
-    mov     [rbx + NB4S_PIPELINES + ENG_PIPE_Q4_GEMM_B32 * 8], rax
-    mov     qword [rbx + NB4S_PIPELINES + 16 * 8], 0
+    ; Move pipelines 17..19 (vk_q4_gemm_b32/b64/b128) -> slots 21..23
+    ; (slots 12..16 stay FFN_SWIGLU_B1, GQA_PREFILL, FFN_SWIGLU_B64, GQA_PREFILL_FA2, FFN_SWIGLU_B128)
     mov     rax, [rbx + NB4S_PIPELINES + 17 * 8]
-    mov     [rbx + NB4S_PIPELINES + ENG_PIPE_Q4_GEMM_B64 * 8], rax
+    mov     [rbx + NB4S_PIPELINES + ENG_PIPE_Q4_GEMM_B32 * 8], rax
     mov     qword [rbx + NB4S_PIPELINES + 17 * 8], 0
+    mov     rax, [rbx + NB4S_PIPELINES + 18 * 8]
+    mov     [rbx + NB4S_PIPELINES + ENG_PIPE_Q4_GEMM_B64 * 8], rax
+    mov     qword [rbx + NB4S_PIPELINES + 18 * 8], 0
+    mov     rax, [rbx + NB4S_PIPELINES + 19 * 8]
+    mov     [rbx + NB4S_PIPELINES + ENG_PIPE_Q4_GEMM_B128 * 8], rax
+    mov     qword [rbx + NB4S_PIPELINES + 19 * 8], 0
 
     ; Bind dispatch state
     mov     rdi, rbx
@@ -580,7 +587,7 @@ nb4_vk_free:
     push    rbx
     lea     rbx, [rel g_nb4]
 
-    ; Destroy all pipelines (0..21) + playout + dpool + dsl
+    ; Destroy all pipelines (0..23) + playout + dpool + dsl
     mov     rdi, rbx
     lea     rsi, [rbx + NB4S_PIPELINES]
     mov     edx, NB4_N_PIPES
@@ -915,7 +922,7 @@ nb4_record_layers:
     cmp     eax, 33
     jb      .ffn_batched
 
-    ; B >= 33: Fused Gate+Up+SwiGLU B64: norm[B, 3072] -> ffn_act[B, 10752] (skips FFN_GU & swiglu_packed)
+    ; B >= 33: Fused Gate+Up+SwiGLU (B128 for B >= 65, B64 for 33 <= B <= 64)
     mov     ecx, [r13 + NB4_LD_W_GATE_UP]
     mov     [rsp + 0], ecx              ; w_off
     mov     dword [rsp + 4], NB4_ARENA_NORM    ; x_off
@@ -925,16 +932,25 @@ nb4_record_layers:
     mov     [rsp + 20], eax             ; batch = B
     mov     dword [rsp + 24], NB4_DIM   ; x_stride = 3072
     mov     dword [rsp + 28], NB4_FFN   ; y_stride = 10752
+    cmp     eax, 65
+    jb      .ffn_b64_disp
+    add     eax, 127
+    shr     eax, 7                      ; gz = (B + 127) >> 7
+    mov     esi, NB4_PIPE_FFN_SWIGLU_B128
+    mov     r8d, (NB4_FFN + 63) >> 6    ; gx = 168
+    jmp     .ffn_fused_go
+.ffn_b64_disp:
     add     eax, 63
     shr     eax, 6                      ; gz = (B + 63) >> 6
-    mov     rdi, r12
     mov     esi, NB4_PIPE_FFN_SWIGLU_B64
+    mov     r8d, (NB4_FFN + 31) >> 5    ; gx = 336
+.ffn_fused_go:
+    mov     rdi, r12
     mov     rdx, rsp
     mov     ecx, 32
-    mov     r8d, (NB4_FFN + 31) >> 5    ; gx = 336
     mov     r9d, 1                      ; gy = 1
     sub     rsp, 16
-    mov     [rsp], eax                  ; gz = (B + 63) >> 6
+    mov     [rsp], eax                  ; gz
     call    eng_vk_dispatch_3d
     add     rsp, 16
     jmp     .ffn_act_done
