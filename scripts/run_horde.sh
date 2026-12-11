@@ -4,16 +4,25 @@ set -euo pipefail
 # ============================================================================
 # AI Horde all-in-one launcher for llm-asm --serve
 # Edit defaults below or override via environment variables.
-# Extra CLI flags (e.g. --check, --once, --nsfw) are forwarded to horde_worker.py.
+# Extra CLI flags (e.g. --check, --once, --nsfw, --thinking) are forwarded to horde_worker.py.
+#
+# Recommended VRAM profiles (RX 470 4 GiB, Nanbeige4.3-3B Q4_0):
+#   Default (Q4 3x8K = 1,188 MiB, 100% VRAM, max quality):
+#     KV_MODE=q4 CTX=8192 CONC=3 ./scripts/run_horde.sh
+#   High concurrency Q4 (6x4K):
+#     CTX=4096 CONC=6 ./scripts/run_horde.sh
+#   High concurrency + long context Q2 (6x8K):
+#     KV_MODE=q2 CTX=8192 CONC=6 ./scripts/run_horde.sh
 # ============================================================================
 MODEL_PATH="${MODEL_PATH:-models/nanbeige4.3/nanbeige4.3-3b-q4_0.nb4bin}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-8192}"
-CONC="${CONC:-6}"
-KV_MODE="${KV_MODE:-q2}"
+CONC="${CONC:-3}"
+KV_MODE="${KV_MODE:-q4}"
 WORKER_NAME="${WORKER_NAME:-lilseeker}"
 HORDE_MODEL="${HORDE_MODEL:-Nanbeige/Nanbeige4.3-3B}"
 MAX_LENGTH="${MAX_LENGTH:-512}"
+PROMPT_FORMAT="${PROMPT_FORMAT:-auto-chatml}"
 ENV_FILE="${ENV_FILE:-$HOME/.config/llm-asm/horde.env}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,9 +36,21 @@ if [[ -f "$ENV_FILE" ]]; then
     set +a
 fi
 
-if [[ -z "${HORDE_API_KEY:-}" ]]; then
+IS_CHECK=0
+for arg in "$@"; do
+    if [[ "$arg" == "--check" ]]; then
+        IS_CHECK=1
+        break
+    fi
+done
+
+if [[ "$IS_CHECK" -eq 0 && -z "${HORDE_API_KEY:-}" ]]; then
     echo "Error: HORDE_API_KEY is not set. Define it in $ENV_FILE or export HORDE_API_KEY." >&2
     exit 2
+fi
+
+if [[ -n "${HORDE_API_KEY:-}" ]]; then
+    export HORDE_API_KEY
 fi
 
 HEALTH_URL="http://127.0.0.1:${PORT}/health"
@@ -105,10 +126,10 @@ fi
 
 python3 scripts/horde_worker.py \
     --backend-url "http://127.0.0.1:${PORT}" \
-    --api-key "$HORDE_API_KEY" \
     --worker-name "$WORKER_NAME" \
     --horde-model "$HORDE_MODEL" \
     --threads "$CONC" \
     --max-context-length "$CTX" \
     --max-length "$MAX_LENGTH" \
+    --prompt-format "$PROMPT_FORMAT" \
     "$@"

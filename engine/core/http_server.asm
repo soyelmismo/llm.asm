@@ -2725,12 +2725,25 @@ srv_step_active_batch:
     mov     [rsp + 0], rsi              ; save start_pos
     mov     [rsp + 8], rcx              ; save C
 
-    ; need_last_logits = (start_pos + C == prompt_tok_len) ? 1 : 0
+    ; need_last_logits: 0 mid-prefill, 1 greedy final chunk, 2 sampling final chunk
     xor     r8d, r8d
     lea     rdx, [rsi + rcx]
     cmp     rdx, [rbx + CONN_PROMPT_TOK_LEN]
     jne     .cp_call_fn
     mov     r8d, 1
+    mov     rax, [rel g_srv_ops]
+    cmp     qword [rax + SERVE_OPS_FN_GET_LOGITS], 0
+    je      .cp_call_fn
+    cmp     qword [rel g_srv_probs_buf], 0
+    je      .cp_call_fn
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
+    ucomiss xmm0, [rel f32_srv_zero]
+    ja      .cp_need_full
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
+    ucomiss xmm0, [rel f32_srv_one]
+    jbe     .cp_call_fn
+.cp_need_full:
+    mov     r8d, 2
 .cp_call_fn:
     mov     [rsp + 24], r8d             ; save need_last_logits
     mov     edi, [rsp + 20]             ; seq_id = pf_slot
@@ -2769,6 +2782,44 @@ srv_step_active_batch:
     cmp     dword [rsp + 24], 0         ; was this the final prefill chunk?
     je      .done
 
+    cmp     dword [rsp + 24], 2
+    jne     .cp_tok0_ready
+
+    ; Sample token #0 on CPU from FP32 logits
+    mov     rax, [rel g_srv_ops]
+    call    qword [rax + SERVE_OPS_FN_GET_LOGITS]
+    test    rax, rax
+    jz      .cp_tok0_null
+    mov     r15, rax                    ; r15 = float *logits
+
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
+    ucomiss xmm0, [rel f32_srv_one]
+    jbe     .cp_tok0_sample
+    mov     ecx, [rbp + SLOT_RECENT_CNT]
+    test    ecx, ecx
+    jz      .cp_tok0_sample
+    mov     rdi, r15
+    mov     rax, [rel g_srv_ops]
+    mov     rsi, [rax + SERVE_OPS_VOCAB_SIZE]
+    lea     rdx, [rbp + SLOT_RECENT_TOKS]
+    call    apply_rep_penalty_f32
+
+.cp_tok0_sample:
+    mov     rdi, r15                    ; logits
+    mov     rsi, [rel g_srv_probs_buf]  ; probs scratch
+    mov     rax, [rel g_srv_ops]
+    mov     rdx, [rax + SERVE_OPS_VOCAB_SIZE]
+    movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
+    movss   xmm1, [rbx + CONN_PARSED + SREQ_TOP_P]
+    lea     rcx, [rbp + SLOT_RNG_STATE]
+    call    sample_top_p                ; calls argmax_f32 internally if temp <= 0.0f
+    mov     [rel g_srv_batch_out], eax
+    jmp     .cp_tok0_ready
+
+.cp_tok0_null:
+    mov     dword [rel g_srv_batch_out], 0
+
+.cp_tok0_ready:
     ; Final chunk produced first decode token in g_srv_batch_out[0]
     xor     r14d, r14d
     mov     r12d, 1
@@ -2990,7 +3041,11 @@ srv_step_active_batch:
     mov     rax, [rel g_srv_ops]
     call    qword [rax + SERVE_OPS_FN_GET_LOGITS]
     test    rax, rax
-    jz      .samp_next
+    jnz     .samp_got_logits
+    lea     rdx, [rel g_srv_batch_out]
+    mov     dword [rdx + r14 * 4], 0
+    jmp     .samp_next
+.samp_got_logits:
     mov     r15, rax                    ; r15 = float *logits
 
     ; Apply repetition_penalty if rep_pen > 1.0f and SLOT_RECENT_CNT > 0

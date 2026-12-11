@@ -1363,7 +1363,10 @@ nb4_vk_prefill_chunk:
     mov     r9d, 1
     call    nb4_record_layers
 
-    ; Optional LM head + Argmax on ONLY the last token (B=1)!
+    ; Optional LM head on ONLY the last token (B=1):
+    ;   r13d == 0: none
+    ;   r13d == 1: fast-path greedy GPU lmhead_argmax
+    ;   r13d == 2: FP32 logits via Q4 GEMM -> NB4_ARENA_QKV -> NB4S_LOGITS_BUF
     test    r13d, r13d
     jz      .submit
 
@@ -1371,6 +1374,9 @@ nb4_vk_prefill_chunk:
     dec     eax
     imul    eax, NB4_DIM
     add     eax, NB4_ARENA_HIDDEN       ; x_off = hidden + (count - 1) * 3072
+    cmp     r13d, 2
+    je      .pf_lmhead_fp32
+
     mov     rdi, [rbx + NB4S_CMD_MAIN]
     mov     esi, [rbx + NB4S_W_LM_HEAD]
     mov     edx, eax
@@ -1381,6 +1387,35 @@ nb4_vk_prefill_chunk:
     mov     dword [rsp], 1              ; B = 1 (last token only)
     call    eng_vk_dispatch_lmhead_argmax
     add     rsp, 16
+    jmp     .submit
+
+.pf_lmhead_fp32:
+    mov     rdi, [rbx + NB4S_CMD_MAIN]
+    mov     esi, [rbx + NB4S_W_LM_HEAD]
+    mov     edx, eax                    ; x_off = last token in NB4_ARENA_HIDDEN
+    mov     ecx, NB4_ARENA_QKV
+    mov     r8d, [rbx + NB4S_VOCAB_SIZE]
+    mov     r9d, NB4_DIM
+    sub     rsp, 16
+    mov     dword [rsp], 1              ; B = 1 (last token only)
+    call    eng_vk_dispatch_q4_gemm
+    add     rsp, 16
+
+    mov     rdi, [rbx + NB4S_CMD_MAIN]
+    mov     esi, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     edx, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     ecx, VK_ACCESS_SHADER_WRITE_BIT
+    mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
+    call    vkrt_barrier
+
+    mov     rdi, [rbx + NB4S_CMD_MAIN]
+    mov     rsi, [rbx + NB4S_ARENA_BUF]
+    mov     rdx, NB4_ARENA_QKV * 4
+    mov     rcx, [rbx + NB4S_LOGITS_BUF]
+    xor     r8d, r8d                    ; dst_off = 0
+    mov     r9d, [rbx + NB4S_VOCAB_SIZE]
+    shl     r9, 2                       ; vocab * 4 bytes (664,576 B)
+    call    eng_vk_cmd_copy
 
 .submit:
     mov     rdi, [rbx + NB4S_CMD_MAIN]
@@ -1394,8 +1429,8 @@ nb4_vk_prefill_chunk:
     test    rax, rax
     jnz     .err
 
-    test    r13d, r13d
-    jz      .ok_zero
+    cmp     r13d, 1
+    jne     .ok_zero
     test    r14, r14
     jz      .ok_zero
     mov     eax, [rbp + NB4_RB_ARGMAX_U32 * 4]

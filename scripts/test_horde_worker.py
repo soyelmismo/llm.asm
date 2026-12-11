@@ -209,6 +209,7 @@ class TestHordeWorker(unittest.TestCase):
             nsfw=True,
             priority_usernames=["alice"],
             poll_interval=0.05,
+            prompt_format="raw",
         )
         worker = hw.HordeWorker(cfg, logger=logger)
         rc = worker.run(once=True)
@@ -832,6 +833,224 @@ class TestHordeWorker(unittest.TestCase):
 
         self.assertIsNone(hw._parse_retry_after({"Retry-After": "not-a-valid-date"}))
         self.assertIsNone(hw._parse_retry_after({}))
+
+    def test_chatml_passthrough_unmodified(self) -> None:
+        raw_chatml = "<|im_start|>user\nhola<|im_end|>\n<|im_start|>assistant\n"
+        adapted, stops = hw.adapt_prompt_for_chatml(raw_chatml, enable_thinking=False)
+        self.assertEqual(adapted, raw_chatml)
+        self.assertEqual(stops, ["<|im_end|>", "<|endoftext|>"])
+
+    def test_chatml_kobold_input_output_with_and_without_system(self) -> None:
+        p_no_sys = "{{[INPUT]}}\nhola\n{{[OUTPUT]}}\n"
+        adapted, stops = hw.adapt_prompt_for_chatml(p_no_sys, enable_thinking=False)
+        self.assertEqual(
+            adapted,
+            "<|im_start|>user\nhola<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+        self.assertEqual(stops, ["<|im_end|>", "<|endoftext|>"])
+
+        p_with_sys = (
+            "Eres un asistente util.\n"
+            "{{[INPUT]}}\nhola\n"
+            "{{[OUTPUT]}}\nhola!\n"
+            "{{[INPUT]}}\ncomo estas?\n"
+            "{{[OUTPUT]}}\n"
+        )
+        adapted_sys, _ = hw.adapt_prompt_for_chatml(p_with_sys, enable_thinking=True)
+        self.assertEqual(
+            adapted_sys,
+            "<|im_start|>system\nEres un asistente util.<|im_end|>\n"
+            "<|im_start|>user\nhola<|im_end|>\n"
+            "<|im_start|>assistant\nhola!<|im_end|>\n"
+            "<|im_start|>user\ncomo estas?<|im_end|>\n"
+            "<|im_start|>assistant\n",
+        )
+
+    def test_chatml_transcript_own_line_and_colon_headers(self) -> None:
+        p_lines = "  User\nhola quien sos\n\tKoboldAI\n"
+        adapted_lines, _ = hw.adapt_prompt_for_chatml(p_lines, enable_thinking=False)
+        self.assertEqual(
+            adapted_lines,
+            "<|im_start|>user\nhola quien sos<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        p_colon = "User: hello\nKoboldAI:"
+        adapted_colon, _ = hw.adapt_prompt_for_chatml(p_colon, enable_thinking=False)
+        self.assertEqual(
+            adapted_colon,
+            "<|im_start|>user\nhello<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+    def test_chatml_generic_wrap_raw_mode_thinking_and_stop_cap(self) -> None:
+        # Generic prompt in auto-chatml (--no-thinking default) + stop priority & cap at 4
+        req, _ = hw.map_horde_job_to_completion(
+            {
+                "prompt": "  Tell me a joke.  ",
+                "max_length": 64,
+                "stop_sequence": ["\nUser:", "END", "STOP", "<|im_end|>", "EXTRA"],
+            },
+            worker_max_length=256,
+            prompt_format="auto-chatml",
+            enable_thinking=False,
+        )
+        self.assertEqual(
+            req["prompt"],
+            "<|im_start|>user\nTell me a joke.<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+        self.assertEqual(
+            req["stop"],
+            ["<|im_end|>", "<|endoftext|>", "\nUser:", "END"],
+        )
+
+        # --thinking omits empty <think></think> prefill
+        req_think, _ = hw.map_horde_job_to_completion(
+            {"prompt": "2+2?", "max_length": 64},
+            worker_max_length=256,
+            prompt_format="auto-chatml",
+            enable_thinking=True,
+        )
+        self.assertEqual(
+            req_think["prompt"],
+            "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n",
+        )
+
+        # --prompt-format raw keeps prompt and stops untouched
+        req_raw, _ = hw.map_horde_job_to_completion(
+            {"prompt": "Raw prompt", "max_length": 64, "stop_sequence": ["STOP"]},
+            worker_max_length=256,
+            prompt_format="raw",
+            enable_thinking=False,
+        )
+        self.assertEqual(req_raw["prompt"], "Raw prompt")
+        self.assertEqual(req_raw["stop"], ["STOP"])
+
+        # Residual ChatML suffix cleanup
+        self.assertEqual(
+            hw.strip_residual_chatml_suffix("Hola mundo<|im_end|>"),
+            "Hola mundo",
+        )
+        self.assertEqual(
+            hw.strip_residual_chatml_suffix("Hola mundo<|endoftext|>\n"),
+            "Hola mundo",
+        )
+
+        # CLI flags --prompt-format and --thinking
+        parser = hw.build_arg_parser()
+        health = hw.BackendHealth(model="m", max_seq=8192, max_slots=3)
+        args = parser.parse_args(["--prompt-format", "raw", "--thinking"])
+        cfg = hw.resolve_config(args, health)
+        self.assertEqual(cfg.prompt_format, "raw")
+        self.assertTrue(cfg.enable_thinking)
+
+
+    def test_chatml_code_and_yaml_false_positives_stay_in_user_turn(self) -> None:
+        # Fenced YAML with backticks containing User: and Assistant: must stay intact in one user turn
+        yaml_fenced = (
+            "Fix this YAML config:\n"
+            "```yaml\n"
+            "User: alice\n"
+            "Assistant: bob\n"
+            "```\n"
+            "Explain the error."
+        )
+        adapted, _ = hw.adapt_prompt_for_chatml(yaml_fenced, enable_thinking=False)
+        self.assertNotIn("<|im_start|>system\n", adapted)
+        self.assertEqual(
+            adapted,
+            f"<|im_start|>user\n{yaml_fenced.strip()}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        # Fenced block with tildes (~~~) containing User: and Assistant:
+        tilde_fenced = (
+            "Review this snippet:\n"
+            "~~~\n"
+            "User: foo\n"
+            "Assistant: bar\n"
+            "~~~"
+        )
+        adapted_tilde, _ = hw.adapt_prompt_for_chatml(tilde_fenced, enable_thinking=False)
+        self.assertNotIn("<|im_start|>system\n", adapted_tilde)
+        self.assertEqual(
+            adapted_tilde,
+            f"<|im_start|>user\n{tilde_fenced.strip()}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        # Single User: line after preceding text/code -> NOT a chat transcript
+        single_after_code = "Check this config:\nUser: alice"
+        adapted_after, _ = hw.adapt_prompt_for_chatml(single_after_code, enable_thinking=False)
+        self.assertNotIn("<|im_start|>system\n", adapted_after)
+        self.assertEqual(
+            adapted_after,
+            f"<|im_start|>user\n{single_after_code}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        # Indented single User: line -> NOT a chat transcript
+        indented_yaml = "  User: alice\n  role: admin"
+        adapted_ind, _ = hw.adapt_prompt_for_chatml(indented_yaml, enable_thinking=False)
+        self.assertEqual(
+            adapted_ind,
+            f"<|im_start|>user\n{indented_yaml.strip()}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        # Single Assistant: line on line 0 -> NOT a chat transcript
+        only_assistant = "Assistant: bob"
+        adapted_asst, _ = hw.adapt_prompt_for_chatml(only_assistant, enable_thinking=False)
+        self.assertEqual(
+            adapted_asst,
+            "<|im_start|>user\nAssistant: bob<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+        # Single User: at col 0 on first non-empty line -> valid chat transcript
+        valid_single = "\nUser: hello there"
+        adapted_valid, _ = hw.adapt_prompt_for_chatml(valid_single, enable_thinking=False)
+        self.assertEqual(
+            adapted_valid,
+            "<|im_start|>user\nhello there<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+
+    def test_generate_completion_strips_chatml_suffix_only_in_auto_chatml(self) -> None:
+        raw_text = "Hola mundo<|im_end|>"
+
+        def fake_http(*_args, **_kwargs):
+            return 200, {"choices": [{"text": raw_text}]}
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            cfg_chatml = hw.WorkerConfig(
+                backend_url="http://127.0.0.1:8080",
+                horde_url="https://aihorde.net",
+                api_key="test-key",
+                worker_name="w",
+                horde_model="m",
+                max_context_length=4096,
+                max_length=256,
+                threads=1,
+                prompt_format="auto-chatml",
+            )
+            w_chatml = hw.HordeWorker(cfg_chatml)
+            self.assertEqual(w_chatml.generate_completion({"prompt": "hi"}), "Hola mundo")
+
+            cfg_raw = hw.WorkerConfig(
+                backend_url="http://127.0.0.1:8080",
+                horde_url="https://aihorde.net",
+                api_key="test-key",
+                worker_name="w",
+                horde_model="m",
+                max_context_length=4096,
+                max_length=256,
+                threads=1,
+                prompt_format="raw",
+            )
+            w_raw = hw.HordeWorker(cfg_raw)
+            self.assertEqual(w_raw.generate_completion({"prompt": "hi"}), raw_text)
 
 if __name__ == "__main__":
     unittest.main()

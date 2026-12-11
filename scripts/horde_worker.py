@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import sys
@@ -31,6 +32,15 @@ MAX_BACKOFF_SECONDS = 30.0
 MAX_STOP_SEQUENCES = 4
 DEFAULT_SUBMIT_RETRIES = 5
 DEFAULT_FAULTED_SUBMIT_RETRIES = 2
+DEFAULT_PROMPT_FORMAT = "auto-chatml"
+CHATML_STOPS = ("<|im_end|>", "<|endoftext|>")
+_KOBOLD_TAG_RE = re.compile(r"(\{\{\[(?:INPUT|OUTPUT)\]\}\})")
+_CHAT_ROLE_LINE_RE = re.compile(
+    r"^[ \t]*(User|Human|You|KoboldAI|Assistant|AI|Bot)[ \t]*(?::[ \t]*(.*)|[ \t]*)$",
+    re.IGNORECASE,
+)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_USER_ROLES = frozenset({"user", "human", "you"})
 
 
 class FatalAuthError(RuntimeError):
@@ -80,6 +90,8 @@ class WorkerConfig:
     client_agent: str = CLIENT_AGENT
     bridge_agent: str = CLIENT_AGENT
     bridge_version: int = 1
+    prompt_format: str = DEFAULT_PROMPT_FORMAT
+    enable_thinking: bool = False
 
     def safe_summary(self) -> dict[str, Any]:
         return {
@@ -97,6 +109,8 @@ class WorkerConfig:
             "request_timeout": self.request_timeout,
             "client_agent": self.client_agent,
             "bridge_version": self.bridge_version,
+            "prompt_format": self.prompt_format,
+            "enable_thinking": self.enable_thinking,
         }
 
 
@@ -285,10 +299,160 @@ def _parse_seed(raw_seed: Any) -> int:
     return random.randint(1, 2**31 - 1)
 
 
+def _assistant_open_turn(enable_thinking: bool) -> str:
+    if enable_thinking:
+        return "<|im_start|>assistant\n"
+    return "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def _render_chatml_turns(
+    system_text: str,
+    turns: list[tuple[str, str]],
+    enable_thinking: bool,
+) -> str:
+    out: list[str] = []
+    if system_text:
+        out.append(f"<|im_start|>system\n{system_text}<|im_end|>\n")
+
+    opened_assistant = False
+    for idx, (role, content) in enumerate(turns):
+        is_last = idx == len(turns) - 1
+        if is_last and role == "assistant":
+            if content:
+                out.append(f"{_assistant_open_turn(enable_thinking)}{content}")
+            else:
+                out.append(_assistant_open_turn(enable_thinking))
+            opened_assistant = True
+        elif content:
+            out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+
+    if not opened_assistant:
+        out.append(_assistant_open_turn(enable_thinking))
+    return "".join(out)
+
+
+def adapt_prompt_for_chatml(
+    prompt: str, enable_thinking: bool = False
+) -> tuple[str, list[str]]:
+    extra_stops = list(CHATML_STOPS)
+
+    # 1. Already formatted in ChatML -> passthrough unmodified
+    if "<|im_start|>" in prompt:
+        return prompt, extra_stops
+
+    # 2. KoboldAI Lite {{[INPUT]}} / {{[OUTPUT]}} markers
+    if "{{[INPUT]}}" in prompt or "{{[OUTPUT]}}" in prompt:
+        parts = _KOBOLD_TAG_RE.split(prompt)
+        system_text = parts[0].strip()
+        turns: list[tuple[str, str]] = []
+        for i in range(1, len(parts), 2):
+            tag = parts[i]
+            content = parts[i + 1].strip() if i + 1 < len(parts) else ""
+            role = "user" if tag == "{{[INPUT]}}" else "assistant"
+            turns.append((role, content))
+        return _render_chatml_turns(system_text, turns, enable_thinking), extra_stops
+
+    # 3. Chat transcript headers (User/Human/You & KoboldAI/Assistant/AI/Bot)
+    lines = prompt.splitlines()
+    matches: list[tuple[int, str, str, bool, bool]] = []
+    first_non_empty_idx: int | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if first_non_empty_idx is None and line.strip():
+            first_non_empty_idx = idx
+
+        if fence_char is not None:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+            continue
+
+        fm = _FENCE_OPEN_RE.match(line)
+        if fm:
+            token = fm.group(1)
+            # Ignore single-line inline backtick spans (CommonMark: backtick info strings cannot contain `)
+            if not (token[0] == "`" and "`" in line[fm.end() :]):
+                fence_char = token[0]
+                fence_len = len(token)
+                continue
+
+        m = _CHAT_ROLE_LINE_RE.match(line)
+        if m:
+            role_raw = m.group(1).lower()
+            role = "user" if role_raw in _USER_ROLES else "assistant"
+            has_colon = m.group(2) is not None
+            inline = (m.group(2) or "").strip()
+            is_col0 = not line.startswith((" ", "\t"))
+            matches.append((idx, role, inline, has_colon, is_col0))
+
+    roles_found = {entry[1] for entry in matches}
+    is_chat_transcript = ("user" in roles_found and "assistant" in roles_found) or (
+        len(matches) == 1
+        and matches[0][1] == "user"
+        and matches[0][3]
+        and matches[0][4]
+        and matches[0][0] == first_non_empty_idx
+    )
+
+    if is_chat_transcript:
+        first_idx = matches[0][0]
+        system_text = "\n".join(lines[:first_idx]).strip()
+        turns = []
+        for m_i, (line_idx, role, inline, _has_colon, _is_col0) in enumerate(matches):
+            next_idx = matches[m_i + 1][0] if m_i + 1 < len(matches) else len(lines)
+            body_lines: list[str] = []
+            if inline:
+                body_lines.append(inline)
+            if line_idx + 1 < next_idx:
+                body_lines.extend(lines[line_idx + 1 : next_idx])
+            turns.append((role, "\n".join(body_lines).strip()))
+        return _render_chatml_turns(system_text, turns, enable_thinking), extra_stops
+
+    # 4. Generic raw prompt -> wrap as single user turn + open assistant turn
+    wrapped = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n{_assistant_open_turn(enable_thinking)}"
+    return wrapped, extra_stops
+
+
+def strip_residual_chatml_suffix(text: str) -> str:
+    changed = True
+    while changed:
+        changed = False
+        for tok in CHATML_STOPS:
+            if text.endswith(tok):
+                text = text[: -len(tok)]
+                changed = True
+            elif text.rstrip().endswith(tok):
+                text = text[: text.rfind(tok)]
+                changed = True
+    return text
+
+
+def _merge_stop_sequences(
+    priority_stops: list[str], extra_stops: list[str]
+) -> list[str]:
+    merged: list[str] = []
+    for item in priority_stops + extra_stops:
+        if isinstance(item, str) and item != "" and item not in merged:
+            merged.append(item)
+            if len(merged) >= MAX_STOP_SEQUENCES:
+                break
+    return merged
+
+
 def map_horde_job_to_completion(
-    job_payload: dict[str, Any], worker_max_length: int
+    job_payload: dict[str, Any],
+    worker_max_length: int,
+    prompt_format: str = DEFAULT_PROMPT_FORMAT,
+    enable_thinking: bool = False,
 ) -> tuple[dict[str, Any], int]:
     prompt = str(job_payload.get("prompt") or "")
+    extra_stops: list[str] = []
+    if prompt_format == "auto-chatml":
+        prompt, extra_stops = adapt_prompt_for_chatml(
+            prompt, enable_thinking=enable_thinking
+        )
 
     raw_max_len = job_payload.get("max_length", worker_max_length)
     try:
@@ -319,11 +483,12 @@ def map_horde_job_to_completion(
     if rep_pen is not None:
         req["repetition_penalty"] = float(rep_pen)
 
-    stops = normalize_stop_sequences(
+    raw_job_stops = normalize_stop_sequences(
         job_payload.get("stop_sequence")
         if job_payload.get("stop_sequence") is not None
         else job_payload.get("stop")
     )
+    stops = _merge_stop_sequences(extra_stops, raw_job_stops)
     if stops:
         req["stop"] = stops
 
@@ -421,7 +586,10 @@ class HordeWorker:
         first = choices[0]
         if not isinstance(first, dict) or "text" not in first:
             raise BackendError("Backend /v1/completions choice missing 'text'")
-        return str(first["text"])
+        text = str(first["text"])
+        if self.cfg.prompt_format == "auto-chatml":
+            return strip_residual_chatml_suffix(text)
+        return text
 
     def submit_result(
         self,
@@ -519,7 +687,10 @@ class HordeWorker:
             # Phase 1: local inference (on failure -> report faulted)
             try:
                 comp_req, seed = map_horde_job_to_completion(
-                    job_payload, self.cfg.max_length
+                    job_payload,
+                    self.cfg.max_length,
+                    prompt_format=self.cfg.prompt_format,
+                    enable_thinking=self.cfg.enable_thinking,
                 )
                 text = self.generate_completion(comp_req)
             except Exception as exc:
@@ -721,6 +892,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow NSFW prompts (default: --no-nsfw)",
     )
     parser.add_argument(
+        "--prompt-format",
+        choices=("auto-chatml", "raw"),
+        default=os.environ.get("PROMPT_FORMAT", DEFAULT_PROMPT_FORMAT),
+        help=f"Prompt adaptation mode (default: {DEFAULT_PROMPT_FORMAT})",
+    )
+    parser.add_argument(
+        "--thinking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable <think> reasoning block in auto-chatml mode (default: --no-thinking)",
+    )
+    parser.add_argument(
         "--priority-usernames",
         nargs="*",
         default=None,
@@ -784,6 +967,8 @@ def resolve_config(
         priority_usernames=_parse_priority_usernames(args.priority_usernames),
         poll_interval=max(0.05, float(args.poll_interval)),
         request_timeout=max(1.0, float(args.request_timeout)),
+        prompt_format=str(args.prompt_format),
+        enable_thinking=bool(args.thinking),
     )
 
 

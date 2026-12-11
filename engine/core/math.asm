@@ -1217,76 +1217,108 @@ sample_top_p:
     vcvtsi2ss xmm0, xmm0, eax
     vmulss  xmm0, xmm0, [rel f_inv_2p24]; u in [0, 1)
 
-    ; Top-p cutoff filter: if topp < 1.0, filter out tiny-prob tail below (1 - topp)/(vocab)
-    ; and re-scale u by cumulative kept probability, or if topp >= 0.9999 sample full CDF.
-    vmovss  xmm4, [rsp]                 ; topp
-    vmovss  xmm5, [rel f_one]
-    vsubss  xmm5, xmm5, xmm4            ; 1 - topp
-    vucomiss xmm5, [rel f_tiny]
-    jbe     .full_cdf
-
-    ; Find max prob to build an exact top-k/top-p candidate threshold:
-    ; Keep tokens with p >= threshold = max_p * 0.01 (fast nucleus approximation
-    ; that strictly zeroes out all 150k+ near-zero tail tokens in O(V) without sorting!)
+    ; Find max_p (xmm3) and argmax_id (r8) over probs[0..vocab-1]
     vmovss  xmm3, [r13]
+    xor     r8d, r8d
     mov     rcx, 1
 .mp_lp:
     cmp     rcx, r14
     jae     .mp_done
-    vmaxss  xmm3, xmm3, [r13 + rcx*4]
+    vmovss  xmm7, [r13 + rcx*4]
+    vucomiss xmm7, xmm3
+    jbe     .mp_next
+    vmovaps xmm3, xmm7
+    mov     r8, rcx
+.mp_next:
     inc     rcx
     jmp     .mp_lp
 .mp_done:
-    vmulss  xmm3, xmm3, [rel f_min_p]   ; min_p = max_p * 0.05 * (1 - topp) / 0.05 = max_p * (1 - topp)
-    vmulss  xmm3, xmm3, xmm5
-    ; Sum kept probs
+
+    ; Real nucleus top_p:
+    ;   top_p <= 0.0f      -> return argmax_id
+    ;   top_p >= 0.99999f  -> full CDF sampling (fallback argmax_id)
+    ;   else               -> 16-step binary bisection on [0.0f, max_p]
+    vmovss  xmm4, [rsp]                 ; topp
+    vxorps  xmm2, xmm2, xmm2            ; 0.0f
+    vucomiss xmm4, xmm2
+    jbe     .ret_argmax
+    vucomiss xmm4, [rel f_topp_max]     ; 0.99999f
+    jae     .full_cdf
+
+    ; 16-iteration bisection: find largest threshold lo in [0, max_p] with sum_{p>=lo} p >= top_p
+    vxorps  xmm1, xmm1, xmm1            ; lo = 0.0f
+    vmovaps xmm2, xmm3                  ; hi = max_p
+    vmovss  xmm5, [rel f_exp_c2]        ; 0.5f
+    mov     r9d, 16
+.bisect_lp:
+    vaddss  xmm8, xmm1, xmm2
+    vmulss  xmm8, xmm8, xmm5            ; mid = 0.5f * (lo + hi)
+    vxorps  xmm6, xmm6, xmm6            ; S = 0.0f
+    xor     ecx, ecx
+.bs_sum_lp:
+    cmp     rcx, r14
+    jae     .bs_sum_done
+    vmovss  xmm7, [r13 + rcx*4]
+    vucomiss xmm7, xmm8
+    jb      .bs_sum_skip
+    vaddss  xmm6, xmm6, xmm7
+.bs_sum_skip:
+    inc     rcx
+    jmp     .bs_sum_lp
+.bs_sum_done:
+    vucomiss xmm6, xmm4                 ; S >= top_p ?
+    jb      .bs_hi
+    vmovaps xmm1, xmm8                  ; lo = mid
+    jmp     .bs_next
+.bs_hi:
+    vmovaps xmm2, xmm8                  ; hi = mid
+.bs_next:
+    dec     r9d
+    jnz     .bisect_lp
+
+    ; Sum kept probs with probs[i] >= lo (xmm1)
     vxorps  xmm6, xmm6, xmm6
     xor     ecx, ecx
 .sum_lp:
     cmp     rcx, r14
     jae     .sum_done
     vmovss  xmm7, [r13 + rcx*4]
-    vucomiss xmm7, xmm3
+    vucomiss xmm7, xmm1
     jb      .sum_skip
     vaddss  xmm6, xmm6, xmm7
 .sum_skip:
     inc     rcx
     jmp     .sum_lp
 .sum_done:
-    vmulss  xmm0, xmm0, xmm6            ; target = u * kept_sum
-    vxorps  xmm6, xmm6, xmm6
+    vmulss  xmm0, xmm0, xmm6            ; target = rand01 * kept_sum
+    vxorps  xmm6, xmm6, xmm6            ; acc = 0.0f
     xor     eax, eax
-    xor     edx, edx                    ; last valid index
 .cdf_filt:
     cmp     rax, r14
-    jae     .ret_last
+    jae     .ret_argmax
     vmovss  xmm7, [r13 + rax*4]
-    vucomiss xmm7, xmm3
+    vucomiss xmm7, xmm1
     jb      .cf_next
-    mov     rdx, rax
     vaddss  xmm6, xmm6, xmm7
     vucomiss xmm6, xmm0
     jae     .ret_rax
 .cf_next:
     inc     rax
     jmp     .cdf_filt
-.ret_last:
-    mov     rax, rdx
-    jmp     .ret_rax
 
 .full_cdf:
     vxorps  xmm6, xmm6, xmm6
     xor     eax, eax
 .cdf_lp:
     cmp     rax, r14
-    jae     .ret_end
+    jae     .ret_argmax
     vaddss  xmm6, xmm6, [r13 + rax*4]
     vucomiss xmm6, xmm0
     jae     .ret_rax
     inc     rax
     jmp     .cdf_lp
-.ret_end:
-    lea     rax, [r14 - 1]
+.ret_argmax:
+    mov     rax, r8
 .ret_rax:
     add     rsp, 24
     pop     r14
@@ -1377,6 +1409,7 @@ f_exp_c6:    dd 0.0013888889225199819
 f_inv_2p24:  dd 5.960464477539063e-8
 f_tiny:      dd 1.0e-5
 f_min_p:     dd 1.0
+f_topp_max:  dd 0.99999
 i_127:       dd 127
 i_abs_mask:  dd 0x7FFFFFFF
 i_sign_mask: dd 0x80000000
