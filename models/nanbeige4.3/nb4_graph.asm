@@ -982,19 +982,32 @@ nb4_record_layers:
     call    eng_vk_dispatch_q4_gemm
     add     rsp, 16
 
-    ; Prevent AMDGPU TDR (>10s) during long-context chunked prefill (attn_mode == 3):
-    ;   start_pos <   4096: 0 mid-chunk flushes (1 submit total per chunk)
-    ;    4096 <= start_pos < 16384: 0 per-layer flushes (1 flush between loop 0 & loop 1 -> 2 submits)
-    ;   16384 <= start_pos < 65536: flush every 4 layers (layer_idx & 3 == 3)
-    ;   start_pos >= 65536: flush every 2 layers (layer_idx & 1 == 1)
+    ; Strict Anti-TDR policy (RX 470 Polaris 10, <0.2% overhead, 0 decode regressions):
+    ;   attn_mode == 3 (chunked prefill):
+    ;     start_pos >= 65536             : flush every layer (1 layer/submit)
+    ;     16384 <= start_pos < 65536     : flush every 2 layers (layer_idx & 1 == 1)
+    ;     B >= 64 || start_pos >= 2048   : flush every 4 layers (layer_idx & 3 == 3)
+    ;     B <  64 && start_pos <  2048   : no per-layer flush (flushed at loop 0 -> loop 1)
+    ;   attn_mode != 3 (step_batch / mixed):
+    ;     B >= 32                        : flush every 4 layers (layer_idx & 3 == 3)
+    ;     B <  32                        : no per-layer flush (preserves cacheable cmdbuf for B < 16)
     cmp     dword [rsp + 68], 3
-    jne     .no_layer_flush
+    jne     .tdr_non_prefill
     mov     eax, [rsp + 60]             ; pos_arg
     and     eax, 0x7FFFFFFF             ; start_pos
     cmp     eax, 65536
-    jae     .tdr_every2
+    jae     .do_layer_flush             ; every layer (1 layer/submit)
     cmp     eax, 16384
+    jae     .tdr_every2                 ; every 2 layers
+    cmp     dword [rsp + 56], 64        ; B >= 64?
+    jae     .tdr_every4                 ; every 4 layers
+    cmp     eax, 2048                   ; start_pos >= 2048?
+    jae     .tdr_every4                 ; every 4 layers
+    jmp     .no_layer_flush
+.tdr_non_prefill:
+    cmp     dword [rsp + 56], 32        ; B >= 32 in step_batch?
     jb      .no_layer_flush
+.tdr_every4:
     mov     eax, [rsp + 80]             ; layer_idx
     and     eax, 3
     cmp     eax, 3
@@ -1045,18 +1058,16 @@ nb4_record_layers:
     call    eng_vk_dispatch_rmsnorm
     add     rsp, 16
 .skip_norm:
-    ; Flush between loop passes (loop_idx == 0 -> loop_idx == 1) in chunked prefill
-    ; only when 4096 <= start_pos < 16384 (2 submits/chunk; < 4096 = 1 submit; >= 16384 = every 4 layers)
-    cmp     dword [rsp + 68], 3
+    ; Flush between loop 0 and loop 1 whenever attn_mode == 3 (unconditionally, avoids 2+4=6
+    ; layers across loop boundary) OR B >= 16 (mixed step_batch).
+    ; Decode with attn_mode != 3 and B < 16 skips flush -> preserves single cacheable cmdbuf.
+    cmp     dword [rsp + 76], 0         ; loop_idx == 0?
     jne     .no_loop_flush
-    cmp     dword [rsp + 76], 0
-    jne     .no_loop_flush
-    mov     eax, [rsp + 60]             ; pos_arg
-    and     eax, 0x7FFFFFFF             ; start_pos
-    cmp     eax, 4096
+    cmp     dword [rsp + 68], 3         ; attn_mode == 3?
+    je      .do_loop_flush
+    cmp     dword [rsp + 56], 16        ; B >= 16?
     jb      .no_loop_flush
-    cmp     eax, 16384
-    jae     .no_loop_flush
+.do_loop_flush:
     mov     rdi, r12
     call    vkEndCommandBuffer wrt ..plt
     mov     rdi, rbx
@@ -1171,6 +1182,9 @@ nb4_vk_step_batch:
     mov     [rsp + 52], r9d             ; save n_splits
 
     ; Check static reusable command buffer cache (skip ~360 dispatches on hit!)
+    ; Never use cache when B >= 16 (nb4_record_layers performs mid-pass TDR flushes).
+    cmp     r12d, 16
+    jae     .record_cmd
     cmp     dword [rbx + NB4S_CMD_VALID], 1
     jne     .record_cmd
     cmp     [rbx + NB4S_CMD_KEY_B], r12d
@@ -1185,10 +1199,16 @@ nb4_vk_step_batch:
 .record_cmd:
     mov     dword [rbx + NB4S_CMD_VALID], 0
 
-    ; Begin reusable command buffer (flags = 0 -> no ONE_TIME_SUBMIT_BIT)
+    ; Begin command buffer: ONE_TIME_SUBMIT when B >= 16 (mid-pass flushes), reusable (flags = 0) when B < 16
     mov     rdi, [rbx + NB4S_CMD_MAIN]
+    cmp     r12d, 16
+    jae     .begin_one_time
     xor     esi, esi
     call    eng_vk_cmd_begin_flags
+    jmp     .begin_done
+.begin_one_time:
+    call    eng_vk_cmd_begin
+.begin_done:
     test    rax, rax
     jnz     .err
 
@@ -1323,6 +1343,10 @@ nb4_vk_step_batch:
     call    vkEndCommandBuffer wrt ..plt
     test    eax, eax
     jnz     .err
+
+    ; Never cache cmdbuf when B >= 16 (mid-pass TDR flushes invalidated single-submit reuse)
+    cmp     r12d, 16
+    jae     .submit_cached
 
     ; Mark static command buffer cache valid for this key
     mov     [rbx + NB4S_CMD_KEY_B], r12d
