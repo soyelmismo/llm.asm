@@ -82,7 +82,7 @@
 %define NB4_KV_Q4_TOK_WORDS             288
 %define NB4_KV_Q4_TOK_BYTES             1152
 
-; --- Pipeline Indices (shared 0..7 + model 8..13 + extended 21..22) ---
+; --- Pipeline Indices (shared 0..7 + model 8..15 + extended 21..22) ---
 %define NB4_PIPE_RMSNORM                0           ; ENG_PIPE_RMSNORM
 %define NB4_PIPE_Q4_GEMM_B1             1           ; ENG_PIPE_Q4_GEMM_B1
 %define NB4_PIPE_Q4_GEMM_B4             2           ; ENG_PIPE_Q4_GEMM_B4
@@ -97,6 +97,8 @@
 %define NB4_PIPE_GQA_ATTN               11
 %define NB4_PIPE_FFN_SWIGLU_B1          12
 %define NB4_PIPE_GQA_PREFILL            13
+%define NB4_PIPE_FFN_SWIGLU_B64         14
+%define NB4_PIPE_GQA_PREFILL_FA2        15
 %define NB4_PIPE_Q4_GEMM_B32            21          ; ENG_PIPE_Q4_GEMM_B32
 %define NB4_PIPE_Q4_GEMM_B64            22          ; ENG_PIPE_Q4_GEMM_B64
 %define NB4_N_PIPES                     23

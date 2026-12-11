@@ -18,6 +18,9 @@
 
 #if GQA_MODE == 1 || GQA_MODE == 7 || GQA_MODE == 8
 #extension GL_KHR_shader_subgroup_shuffle : enable
+#elif GQA_MODE == 9
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #else
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
@@ -2051,6 +2054,301 @@ void main() {
     if (has_b1) {
         nb4_p8_reduce_and_emit_head(b1, h_base,      m2, l2, a2_0, a2_1, a2_2, a2_3, lane, tok_lane, d_lane);
         nb4_p8_reduce_and_emit_head(b1, h_base + 1u, m3, l3, a3_0, a3_1, a3_2, a3_3, lane, tok_lane, d_lane);
+    }
+}
+#elif GQA_MODE == 9
+// ============================================================================
+// GQA_MODE == 9: Nanbeige4.3-3B FA2-GQA6 Tiled Q4_0/Q2_0 Prefill (Polaris 10)
+//   48 Q heads, 8 KV heads (GQA 6:1), head_dim = 128
+//   64-Token Page-Head-Major KV layout: [page64][h_kv][in_page64]
+//   Grid       : gx=8 (h_kv), gy=ceil(batch/16) (16 query tokens/WG), gz=1
+//   Local size : (64, 8, 1) = 8 Waves64 = 512 threads/WG
+//   LDS        : 16 KiB exact (s_k[32][64] + s_v[32][64], f16vec2 packed)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1)          buffer ArenaF    { float a[];  };
+layout(set = 0, binding = 2) readonly buffer ReadbackU { uint  rb[]; };
+layout(set = 0, binding = 3) readonly buffer KVCache0  { uint  kv0[]; };
+layout(set = 0, binding = 4) readonly buffer KVCache1  { uint  kv1[]; };
+
+layout(push_constant) uniform PC {
+    uint qkv_off;      // pc[0]:  float offset of [B, 8192] QKV in arena_buf
+    uint out_off;      // pc[1]:  float offset of [B, 6144] att_out in arena_buf
+    uint splitk_off;   // pc[2]:  unused in prefill
+    uint pos_off;      // pc[3]:  u32 offset in rb[], OR bit31=1 -> start_pos + b
+    uint seq_off;      // pc[4]:  u32 offset in rb[], OR bit31=1 -> constant seq_id
+    uint kv_layer_off; // pc[5]:  u32 word offset of layer l (0..21) in kv0/kv1
+    uint seq_stride_w; // pc[6]:  u32 words per sequence slot in kv0/kv1
+    uint kv_mode;      // pc[7]:  0 = Q4_0 (36 w/tok/h), 1 = SealKV RHT Q2_0 (18 w/tok/h)
+    uint n_splits;     // pc[8]:  unused in prefill
+    uint mode;         // pc[9]:  unused in prefill
+    uint batch;        // pc[10]: B (1..256)
+    uint loop_idx;     // pc[11]: 0 -> kv0, 1 -> kv1
+};
+
+const float NB4_KQ_SCALE_LOG2E = 0.12751748802274627; // LOG2E * (1 / sqrt(128))
+
+// 16 KiB LDS total (4 WGs/CU in 64 KiB LDS, 0 bank conflicts on [j][lane])
+shared uint s_k[32][64];
+shared uint s_v[32][64];
+
+uint nb4_kv_load(uint idx) {
+    return (loop_idx == 0u) ? kv0[idx] : kv1[idx];
+}
+
+float nb4_pick_half(uint w, uint hi) {
+    vec2 h = unpackHalf2x16(w);
+    return (hi != 0u) ? h.y : h.x;
+}
+
+vec4 nb4_unpack_q4_lo(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w,  0, 4)) - 8),
+        float(int(bitfieldExtract(w,  4, 4)) - 8),
+        float(int(bitfieldExtract(w,  8, 4)) - 8),
+        float(int(bitfieldExtract(w, 12, 4)) - 8));
+}
+
+vec4 nb4_unpack_q4_hi(uint w) {
+    return vec4(
+        float(int(bitfieldExtract(w, 16, 4)) - 8),
+        float(int(bitfieldExtract(w, 20, 4)) - 8),
+        float(int(bitfieldExtract(w, 24, 4)) - 8),
+        float(int(bitfieldExtract(w, 28, 4)) - 8));
+}
+
+float nb4_decode_q2(uint bits) {
+    uint mag_bits = ((bits & 1u) != 0u) ? 0x3FC154CAu : 0x3EE7D567u;
+    return uintBitsToFloat(mag_bits | ((bits & 2u) << 30u));
+}
+
+vec4 nb4_unpack_q2_q(uint w, int base_bit) {
+    return vec4(
+        nb4_decode_q2(bitfieldExtract(w, base_bit,      2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 2,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 4,  2)),
+        nb4_decode_q2(bitfieldExtract(w, base_bit + 6,  2)));
+}
+
+float nb4_rht_sign(uint idx) {
+    uint h = (idx * 0x9e3779b9u) ^ 0x55555555u;
+    h ^= h >> 16u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+void nb4_wht_stage(inout float a, inout float b, uint lane, uint mask) {
+    float pa = subgroupShuffleXor(a, mask);
+    float pb = subgroupShuffleXor(b, mask);
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (pa - a) : (a + pa);
+    b = hi ? (pb - b) : (b + pb);
+}
+
+void nb4_wht128_rht_inv(inout float a, inout float b, uint lane) {
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+    nb4_wht_stage(a, b, lane,  1u);
+    nb4_wht_stage(a, b, lane,  2u);
+    nb4_wht_stage(a, b, lane,  4u);
+    nb4_wht_stage(a, b, lane,  8u);
+    nb4_wht_stage(a, b, lane, 16u);
+    nb4_wht_stage(a, b, lane, 32u);
+    a *= 0.08838834764831845 * nb4_rht_sign(lane * 2u);
+    b *= 0.08838834764831845 * nb4_rht_sign(lane * 2u + 1u);
+}
+
+void nb4_fa2_step(float score, vec2 v, inout float m, inout float l, inout vec2 acc) {
+    if (score > m) {
+        float alpha = exp2(m - score);
+        l   = fma(l, alpha, 1.0);
+        acc = fma(acc, vec2(alpha), v);
+        m   = score;
+    } else {
+        float w = exp2(score - m);
+        l  += w;
+        acc = fma(v, vec2(w), acc);
+    }
+}
+
+void main() {
+    uint h_kv   = gl_WorkGroupID.x;
+    uint b_base = gl_WorkGroupID.y * 16u;
+    if (h_kv >= 8u || b_base >= batch) return;
+
+    uint lane = gl_LocalInvocationID.x; // 0..63 -> dims [lane*2, lane*2+1]
+    uint wy   = gl_LocalInvocationID.y; // 0..7  -> 2 query tokens x 6 Q heads
+    uint d0   = lane * 2u;
+
+    uint t0     = b_base + wy * 2u;
+    uint t1     = t0 + 1u;
+    bool has_t0 = (t0 < batch);
+    bool has_t1 = (t1 < batch);
+
+    uint h_q_base = h_kv * 6u;
+
+    vec2  q[12];
+    vec2  acc[12];
+    float m[12];
+    float l[12];
+    for (uint i = 0u; i < 12u; ++i) {
+        q[i]   = vec2(0.0);
+        acc[i] = vec2(0.0);
+        m[i]   = -3.402823466e+38;
+        l[i]   = 0.0;
+    }
+
+    if (has_t0) {
+        uint q_tok0 = qkv_off + t0 * 8192u + h_q_base * 128u + d0;
+        for (uint g = 0u; g < 6u; ++g) {
+            uint off = q_tok0 + g * 128u;
+            q[g] = vec2(a[off], a[off + 1u]) * NB4_KQ_SCALE_LOG2E;
+        }
+    }
+    if (has_t1) {
+        uint q_tok1 = qkv_off + t1 * 8192u + h_q_base * 128u + d0;
+        for (uint g = 0u; g < 6u; ++g) {
+            uint off = q_tok1 + g * 128u;
+            q[6u + g] = vec2(a[off], a[off + 1u]) * NB4_KQ_SCALE_LOG2E;
+        }
+    }
+
+    bool pos_imm   = (pos_off & 0x80000000u) != 0u;
+    uint start_pos = pos_off & 0x7FFFFFFFu;
+    uint pos0 = has_t0 ? (pos_imm ? (start_pos + t0) : rb[pos_off + t0]) : 0u;
+    uint pos1 = has_t1 ? (pos_imm ? (start_pos + t1) : rb[pos_off + t1]) : 0u;
+    uint seq  = ((seq_off & 0x80000000u) != 0u) ? (seq_off & 0x7FFFFFFFu) : rb[seq_off + b_base];
+
+    uint b_last = min(b_base + 15u, batch - 1u);
+    uint max_kv_pos;
+    if (pos_imm) {
+        max_kv_pos = start_pos + b_last;
+    } else {
+        max_kv_pos = 0u;
+        for (uint b = b_base; b <= b_last; ++b) {
+            max_kv_pos = max(max_kv_pos, rb[pos_off + b]);
+        }
+    }
+
+    uint wave_max_pos = has_t1 ? max(pos0, pos1) : pos0;
+    uint seq_base     = kv_layer_off + seq * seq_stride_w;
+    uint seq_head     = seq_base + h_kv * ((kv_mode == 0u) ? 2304u : 1152u);
+
+    // Cooperative loader coordinates: 512 threads = 32 KV tokens x 16 u32 words (8 dims/thread)
+    uint tid      = wy * 64u + lane;
+    uint kv_t     = tid >> 4u; // 0..31
+    uint q_word   = tid & 15u; // 0..15
+    uint lds_base = q_word * 4u;
+
+    // Q4_0 scale word & half selector for q_word (32 dims = 4 q_words per fp16 scale)
+    uint q4_sc_rel = 16u + (q_word >> 3u);
+    uint q4_sc_hi  = (q_word >> 2u) & 1u;
+
+    // Q2_0 word, half selector & scale half for q_word (16 dims/word, 64 dims/scale)
+    uint q2_w_idx    = q_word >> 1u;
+    int  q2_base_bit = int(q_word & 1u) * 16;
+    uint q2_blk_hi   = q_word >> 3u;
+
+    for (uint tb = 0u; tb <= max_kv_pos; tb += 32u) {
+        uint kv_pos_ld = tb + kv_t;
+        if (kv_pos_ld <= max_kv_pos) {
+            if (kv_mode == 0u) {
+                uint k_base = seq_head + (kv_pos_ld >> 6u) * 18432u + (kv_pos_ld & 63u) * 36u;
+                uint kw     = nb4_kv_load(k_base + q_word);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + q4_sc_rel), q4_sc_hi);
+                vec4 klo    = nb4_unpack_q4_lo(kw) * sc_k;
+                vec4 khi    = nb4_unpack_q4_hi(kw) * sc_k;
+                s_k[kv_t][lds_base + 0u] = packHalf2x16(klo.xy);
+                s_k[kv_t][lds_base + 1u] = packHalf2x16(klo.zw);
+                s_k[kv_t][lds_base + 2u] = packHalf2x16(khi.xy);
+                s_k[kv_t][lds_base + 3u] = packHalf2x16(khi.zw);
+
+                uint v_base = k_base + 18u;
+                uint vw     = nb4_kv_load(v_base + q_word);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + q4_sc_rel), q4_sc_hi);
+                vec4 vlo    = nb4_unpack_q4_lo(vw) * sc_v;
+                vec4 vhi    = nb4_unpack_q4_hi(vw) * sc_v;
+                s_v[kv_t][lds_base + 0u] = packHalf2x16(vlo.xy);
+                s_v[kv_t][lds_base + 1u] = packHalf2x16(vlo.zw);
+                s_v[kv_t][lds_base + 2u] = packHalf2x16(vhi.xy);
+                s_v[kv_t][lds_base + 3u] = packHalf2x16(vhi.zw);
+            } else {
+                uint k_base = seq_head + (kv_pos_ld >> 6u) * 9216u + (kv_pos_ld & 63u) * 18u;
+                uint kw     = nb4_kv_load(k_base + q2_w_idx);
+                float sc_k  = nb4_pick_half(nb4_kv_load(k_base + 8u), q2_blk_hi);
+                vec4 klo    = nb4_unpack_q2_q(kw, q2_base_bit) * sc_k;
+                vec4 khi    = nb4_unpack_q2_q(kw, q2_base_bit + 8) * sc_k;
+                s_k[kv_t][lds_base + 0u] = packHalf2x16(klo.xy);
+                s_k[kv_t][lds_base + 1u] = packHalf2x16(klo.zw);
+                s_k[kv_t][lds_base + 2u] = packHalf2x16(khi.xy);
+                s_k[kv_t][lds_base + 3u] = packHalf2x16(khi.zw);
+
+                uint v_base = k_base + 9u;
+                uint vw     = nb4_kv_load(v_base + q2_w_idx);
+                float sc_v  = nb4_pick_half(nb4_kv_load(v_base + 8u), q2_blk_hi);
+                vec4 vlo    = nb4_unpack_q2_q(vw, q2_base_bit) * sc_v;
+                vec4 vhi    = nb4_unpack_q2_q(vw, q2_base_bit + 8) * sc_v;
+                s_v[kv_t][lds_base + 0u] = packHalf2x16(vlo.xy);
+                s_v[kv_t][lds_base + 1u] = packHalf2x16(vlo.zw);
+                s_v[kv_t][lds_base + 2u] = packHalf2x16(vhi.xy);
+                s_v[kv_t][lds_base + 3u] = packHalf2x16(vhi.zw);
+            }
+        }
+        barrier();
+
+        // All conditions on has_t0/has_t1/pos0/pos1/kv_pos are wave-uniform (same across 64 lanes)
+        if (has_t0 && tb <= wave_max_pos) {
+            uint t_end = min(32u, wave_max_pos - tb + 1u);
+            for (uint j = 0u; j < t_end; ++j) {
+                uint kv_pos = tb + j;
+                vec2 kv_k   = unpackHalf2x16(s_k[j][lane]);
+                vec2 kv_v   = unpackHalf2x16(s_v[j][lane]);
+
+                if (kv_pos <= pos0) {
+                    for (uint g = 0u; g < 6u; ++g) {
+                        float dot0 = subgroupAdd(dot(q[g], kv_k));
+                        nb4_fa2_step(dot0, kv_v, m[g], l[g], acc[g]);
+                    }
+                }
+                if (has_t1 && kv_pos <= pos1) {
+                    for (uint g = 0u; g < 6u; ++g) {
+                        float dot1 = subgroupAdd(dot(q[6u + g], kv_k));
+                        nb4_fa2_step(dot1, kv_v, m[6u + g], l[6u + g], acc[6u + g]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (has_t0) {
+        uint o_tok0 = out_off + t0 * 6144u + h_q_base * 128u + d0;
+        for (uint g = 0u; g < 6u; ++g) {
+            float inv_l = (l[g] > 0.0) ? (1.0 / l[g]) : 0.0;
+            vec2 o = acc[g] * inv_l;
+            if (kv_mode != 0u) {
+                nb4_wht128_rht_inv(o.x, o.y, lane);
+            }
+            uint dst    = o_tok0 + g * 128u;
+            a[dst]      = o.x;
+            a[dst + 1u] = o.y;
+        }
+    }
+    if (has_t1) {
+        uint o_tok1 = out_off + t1 * 6144u + h_q_base * 128u + d0;
+        for (uint g = 0u; g < 6u; ++g) {
+            float inv_l = (l[6u + g] > 0.0) ? (1.0 / l[6u + g]) : 0.0;
+            vec2 o = acc[6u + g] * inv_l;
+            if (kv_mode != 0u) {
+                nb4_wht128_rht_inv(o.x, o.y, lane);
+            }
+            uint dst    = o_tok1 + g * 128u;
+            a[dst]      = o.x;
+            a[dst + 1u] = o.y;
+        }
     }
 }
 #else

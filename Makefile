@@ -98,7 +98,7 @@ QW4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 Q35_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, \
 	vk_rmsnorm vk_q4_gemm_b1 vk_q4_gemm_b4 vk_q4_gemm_b8 vk_swiglu vk_vec_add vk_f32_gemv q35_gqa_attn q35_rope_kv q35_deltanet vk_embed_q4 vk_lmhead_argmax_b1 vk_lmhead_argmax_b4 vk_lmhead_argmax_b8 vk_argmax_pairs)
 
-NB4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, nb4_rope_kv nb4_gqa_attn nb4_gqa_prefill nb4_ffn_swiglu_b1)
+NB4_SPVS := $(patsubst %,$(ENG_SHADER_OUT)/%.spv, nb4_rope_kv nb4_gqa_attn nb4_gqa_prefill nb4_gqa_prefill_fa2 nb4_ffn_swiglu_b1 nb4_ffn_swiglu_b64)
 
 ALL_SPVS := $(ENG_SHARED_SPVS) $(MC5_SPVS) $(IK2_SPVS) $(G4_SPVS) $(LFM3_SPVS) $(QWEN3_SPVS) $(QW4_SPVS) $(Q35_SPVS) $(NB4_SPVS)
 
@@ -253,8 +253,14 @@ $(ENG_SHADER_OUT)/nb4_gqa_attn.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_S
 $(ENG_SHADER_OUT)/nb4_gqa_prefill.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DGQA_MODE=8)
 
+$(ENG_SHADER_OUT)/nb4_gqa_prefill_fa2.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DGQA_MODE=9)
+
 $(ENG_SHADER_OUT)/nb4_ffn_swiglu_b1.spv: $(ENG_SHADER_SRC)/vk_q4_gemm.comp | $(ENG_SHADER_OUT)
 	$(call COMPILE_GLSL,-DBATCH=1 -DGEMM_EPILOGUE=4)
+
+$(ENG_SHADER_OUT)/nb4_ffn_swiglu_b64.spv: $(ENG_SHADER_SRC)/vk_q4_gemm.comp | $(ENG_SHADER_OUT)
+	$(call COMPILE_GLSL,-DBATCH=64 -DGEMM_EPILOGUE=4)
 
 # 8. GQA Attention & Split-K Reduce (vk_gqa_attn.comp, vk_gqa_reduce.comp)
 $(ENG_SHADER_OUT)/g4_gqa_attn_splitk_hd%.spv: $(ENG_SHADER_SRC)/vk_gqa_attn.comp | $(ENG_SHADER_OUT)
@@ -304,7 +310,7 @@ $(ENG_CPU_BUILD)/%.o: $(ENG_DIR)/cpu/%.asm $(ENG_DIR)/core/constants.inc $(CPU_I
 $(ENG_VK_BUILD)/%.o: $(ENG_DIR)/vk/%.asm $(VK_INCS) | $(ENG_VK_BUILD)
 	$(NASM) $(ENG_AFLAGS) $< -o $@
 
-$(ENG_VK_BUILD)/vk_shaders.o: $(ENG_DIR)/vk/vk_shaders.asm $(ENG_SHARED_SPVS) | $(ENG_VK_BUILD)
+$(ENG_VK_BUILD)/vk_shaders.o: $(ENG_DIR)/vk/vk_shaders.asm $(ENG_SHARED_SPVS) $(ENG_SHADER_OUT)/nb4_gqa_prefill_fa2.spv $(ENG_SHADER_OUT)/nb4_ffn_swiglu_b64.spv | $(ENG_VK_BUILD)
 	$(NASM) $(ENG_AFLAGS) -I$(ENG_SHADER_OUT)/ $< -o $@
 
 # --- Per-Model Architecture Object Rules (`models/<model>/`) ---
