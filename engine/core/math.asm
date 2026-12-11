@@ -1217,18 +1217,35 @@ sample_top_p:
     vcvtsi2ss xmm0, xmm0, eax
     vmulss  xmm0, xmm0, [rel f_inv_2p24]; u in [0, 1)
 
-    ; Find max_p (xmm3) and argmax_id (r8) over probs[0..vocab-1]
+    ; Single pass over probs[0..vocab-1]:
+    ;   - find max_p (xmm3) and argmax_id (r8)
+    ;   - collect candidates with probs[i] >= 1e-4f into L1/L2 .bss buffers
+    ;     g_topp_cand_p[0..4095] / g_topp_cand_id[0..4095], tracking cand_cnt (r10) & cand_sum (xmm9)
     vmovss  xmm3, [r13]
-    xor     r8d, r8d
-    mov     rcx, 1
+    xor     r8d, r8d                    ; argmax_id = 0
+    xor     r10d, r10d                  ; cand_cnt = 0
+    vxorps  xmm9, xmm9, xmm9            ; cand_sum = 0.0f
+    vmovss  xmm10, [rel f_topp_cand_thr]; 1e-4f
+    lea     rdi, [rel g_topp_cand_p]
+    lea     rsi, [rel g_topp_cand_id]
+    xor     ecx, ecx
 .mp_lp:
     cmp     rcx, r14
     jae     .mp_done
     vmovss  xmm7, [r13 + rcx*4]
     vucomiss xmm7, xmm3
-    jbe     .mp_next
+    jbe     .mp_chk_cand
     vmovaps xmm3, xmm7
     mov     r8, rcx
+.mp_chk_cand:
+    vucomiss xmm7, xmm10
+    jb      .mp_next
+    cmp     r10, 4096
+    jae     .mp_next
+    vmovss  [rdi + r10*4], xmm7
+    mov     [rsi + r10*4], ecx
+    inc     r10
+    vaddss  xmm9, xmm9, xmm7
 .mp_next:
     inc     rcx
     jmp     .mp_lp
@@ -1237,7 +1254,7 @@ sample_top_p:
     ; Real nucleus top_p:
     ;   top_p <= 0.0f      -> return argmax_id
     ;   top_p >= 0.99999f  -> full CDF sampling (fallback argmax_id)
-    ;   else               -> 16-step binary bisection on [0.0f, max_p]
+    ;   else               -> 16-step binary bisection (L1 candidate fast-path or full fallback)
     vmovss  xmm4, [rsp]                 ; topp
     vxorps  xmm2, xmm2, xmm2            ; 0.0f
     vucomiss xmm4, xmm2
@@ -1245,7 +1262,78 @@ sample_top_p:
     vucomiss xmm4, [rel f_topp_max]     ; 0.99999f
     jae     .full_cdf
 
-    ; 16-iteration bisection: find largest threshold lo in [0, max_p] with sum_{p>=lo} p >= top_p
+    ; Fast path (99.99%): 0 < cand_cnt < 4096 and cand_sum >= top_p -> bisect only candidates!
+    test    r10, r10
+    jz      .bisect_full
+    cmp     r10, 4096
+    jae     .bisect_full
+    vucomiss xmm9, xmm4
+    jb      .bisect_full
+
+    vxorps  xmm1, xmm1, xmm1            ; lo = 0.0f
+    vmovaps xmm2, xmm3                  ; hi = max_p
+    vmovss  xmm5, [rel f_exp_c2]        ; 0.5f
+    mov     r9d, 16
+.cand_bs_lp:
+    vaddss  xmm8, xmm1, xmm2
+    vmulss  xmm8, xmm8, xmm5            ; mid = 0.5f * (lo + hi)
+    vxorps  xmm6, xmm6, xmm6            ; S = 0.0f
+    xor     ecx, ecx
+.cand_sum_lp:
+    cmp     rcx, r10
+    jae     .cand_sum_done
+    vmovss  xmm7, [rdi + rcx*4]
+    vucomiss xmm7, xmm8
+    jb      .cand_sum_skip
+    vaddss  xmm6, xmm6, xmm7
+.cand_sum_skip:
+    inc     rcx
+    jmp     .cand_sum_lp
+.cand_sum_done:
+    vucomiss xmm6, xmm4                 ; S >= top_p ?
+    jb      .cand_bs_hi
+    vmovaps xmm1, xmm8                  ; lo = mid
+    jmp     .cand_bs_next
+.cand_bs_hi:
+    vmovaps xmm2, xmm8                  ; hi = mid
+.cand_bs_next:
+    dec     r9d
+    jnz     .cand_bs_lp
+
+    ; Sum kept candidates with cand_p[j] >= lo (xmm1)
+    vxorps  xmm6, xmm6, xmm6
+    xor     ecx, ecx
+.cand_kept_lp:
+    cmp     rcx, r10
+    jae     .cand_kept_done
+    vmovss  xmm7, [rdi + rcx*4]
+    vucomiss xmm7, xmm1
+    jb      .cand_kept_skip
+    vaddss  xmm6, xmm6, xmm7
+.cand_kept_skip:
+    inc     rcx
+    jmp     .cand_kept_lp
+.cand_kept_done:
+    vmulss  xmm0, xmm0, xmm6            ; target = rand01 * kept_sum
+    vxorps  xmm6, xmm6, xmm6            ; acc = 0.0f
+    xor     ecx, ecx
+.cand_cdf_lp:
+    cmp     rcx, r10
+    jae     .ret_argmax
+    vmovss  xmm7, [rdi + rcx*4]
+    vucomiss xmm7, xmm1
+    jb      .cand_cdf_next
+    vaddss  xmm6, xmm6, xmm7
+    vucomiss xmm6, xmm0
+    jb      .cand_cdf_next
+    mov     eax, [rsi + rcx*4]          ; return g_topp_cand_id[j]
+    jmp     .ret_rax
+.cand_cdf_next:
+    inc     rcx
+    jmp     .cand_cdf_lp
+
+.bisect_full:
+    ; Exact fallback for ultra-flat distributions (extreme temperature): 16-step bisection on full vocab
     vxorps  xmm1, xmm1, xmm1            ; lo = 0.0f
     vmovaps xmm2, xmm3                  ; hi = max_p
     vmovss  xmm5, [rel f_exp_c2]        ; 0.5f
@@ -1409,7 +1497,8 @@ f_exp_c6:    dd 0.0013888889225199819
 f_inv_2p24:  dd 5.960464477539063e-8
 f_tiny:      dd 1.0e-5
 f_min_p:     dd 1.0
-f_topp_max:  dd 0.99999
+f_topp_max:      dd 0.99999
+f_topp_cand_thr: dd 1.0e-4
 i_127:       dd 127
 i_abs_mask:  dd 0x7FFFFFFF
 i_sign_mask: dd 0x80000000
@@ -1461,3 +1550,8 @@ d_e7:        dq 0.00019841269841269841
 d_e8:        dq 0.00002480158730158730
 d_e9:        dq 0.00000275573192239859
 d_e10:       dq 0.00000027557319223986
+
+section .bss
+alignb 64
+g_topp_cand_p:  resd 4096
+g_topp_cand_id: resd 4096
