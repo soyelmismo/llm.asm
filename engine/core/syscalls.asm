@@ -693,10 +693,78 @@ sys_socket_listen:
 
     push    rbx
     push    r12
-    sub     rsp, 24                     ; 2 pushes (16) + 24 + ret(8) = 48 -> 16B aligned
+    sub     rsp, 40                     ; 2 pushes (16) + 40 + ret(8) = 64 -> 16B aligned
     mov     r12d, edi                   ; save port
 
-    ; socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+    ; --- Attempt 1: Dual-stack IPv6+IPv4 (AF_INET6 + IPV6_V6ONLY=0) ---
+    mov     edi, AF_INET6
+    mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    xor     edx, edx
+    mov     eax, SYS_socket
+    syscall
+    test    rax, rax
+    js      .try_ipv4
+    mov     rbx, rax                    ; listen_fd (IPv6)
+
+    ; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &1, 4)
+    mov     dword [rsp], 1
+    mov     edi, ebx
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_REUSEADDR
+    mov     r10, rsp
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    rax, rax
+    js      .v6_close_fallback
+
+    ; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &0, 4) -> accept IPv4-mapped clients too
+    mov     dword [rsp], 0
+    mov     edi, ebx
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_V6ONLY
+    mov     r10, rsp
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    rax, rax
+    js      .v6_close_fallback
+
+    ; sockaddr_in6 (28 bytes): family=AF_INET6, port=htons(port), flowinfo=0, in6addr_any=0, scope_id=0
+    mov     qword [rsp + 0], 0
+    mov     qword [rsp + 8], 0
+    mov     qword [rsp + 16], 0
+    mov     qword [rsp + 24], 0
+    mov     word [rsp + 0], AF_INET6
+    mov     eax, r12d
+    xchg    al, ah                      ; htons(port)
+    mov     [rsp + 2], ax
+    mov     edi, ebx
+    mov     rsi, rsp
+    mov     edx, 28
+    mov     eax, SYS_bind
+    syscall
+    test    rax, rax
+    js      .v6_close_fallback
+
+    ; listen(fd, 64)
+    mov     edi, ebx
+    mov     esi, 64
+    mov     eax, SYS_listen
+    syscall
+    test    rax, rax
+    js      .fail_close
+
+    mov     rax, rbx
+    jmp     .ret
+
+.v6_close_fallback:
+    mov     edi, ebx
+    mov     eax, SYS_close
+    syscall
+
+.try_ipv4:
+    ; --- Fallback: IPv4-only (AF_INET, INADDR_ANY) ---
     mov     edi, AF_INET
     mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
     xor     edx, edx
@@ -704,7 +772,7 @@ sys_socket_listen:
     syscall
     test    rax, rax
     js      .ret
-    mov     rbx, rax                    ; listen_fd
+    mov     rbx, rax                    ; listen_fd (IPv4)
 
     ; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4)
     mov     dword [rsp], 1
@@ -751,7 +819,7 @@ sys_socket_listen:
     syscall
     mov     rax, r12
 .ret:
-    add     rsp, 24
+    add     rsp, 40
     pop     r12
     pop     rbx
     ret

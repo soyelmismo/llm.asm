@@ -43,11 +43,14 @@ CLOCK_REALTIME              equ 0
 
 ; --- Linux socket / poll / signal / errno constants ---
 AF_INET                     equ 2
+AF_INET6                    equ 10
 SOCK_STREAM                 equ 1
 SOCK_NONBLOCK               equ 0x800
 SOCK_CLOEXEC                equ 0x80000
 SOL_SOCKET                  equ 1
 SO_REUSEADDR                equ 2
+IPPROTO_IPV6                equ 41
+IPV6_V6ONLY                 equ 26
 POLLIN                      equ 1
 POLLOUT                     equ 4
 POLLERR                     equ 8

@@ -3982,7 +3982,7 @@ srv_encode_with_specials:
 
 section .rodata
 s_err_listen:       db "[http] error: failed to bind/listen socket", 10, 0
-s_banner_1:         db "[http] listening on 0.0.0.0:", 0
+s_banner_1:         db "[http] listening on [::]:", 0
 s_banner_2:         db " model=", 0
 s_banner_3:         db " slots=", 0
 s_banner_4:         db " max_seq=", 0
