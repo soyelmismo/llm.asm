@@ -983,18 +983,27 @@ nb4_record_layers:
     add     rsp, 16
 
     ; Prevent AMDGPU TDR (>10s) during long-context chunked prefill (attn_mode == 3):
-    ;   start_pos <  4096: 0 mid-chunk flushes (1 submit total per chunk)
-    ;   4096 <= start_pos < 16384: 0 per-layer flushes (1 flush between loop 0 & loop 1 -> 2 submits)
-    ;   start_pos >= 16384: flush every 4 layers (layer_idx & 3 == 3)
+    ;   start_pos <   4096: 0 mid-chunk flushes (1 submit total per chunk)
+    ;    4096 <= start_pos < 16384: 0 per-layer flushes (1 flush between loop 0 & loop 1 -> 2 submits)
+    ;   16384 <= start_pos < 65536: flush every 4 layers (layer_idx & 3 == 3)
+    ;   start_pos >= 65536: flush every 2 layers (layer_idx & 1 == 1)
     cmp     dword [rsp + 68], 3
     jne     .no_layer_flush
     mov     eax, [rsp + 60]             ; pos_arg
     and     eax, 0x7FFFFFFF             ; start_pos
+    cmp     eax, 65536
+    jae     .tdr_every2
     cmp     eax, 16384
     jb      .no_layer_flush
     mov     eax, [rsp + 80]             ; layer_idx
     and     eax, 3
     cmp     eax, 3
+    jne     .no_layer_flush
+    jmp     .do_layer_flush
+.tdr_every2:
+    mov     eax, [rsp + 80]             ; layer_idx
+    and     eax, 1
+    cmp     eax, 1
     jne     .no_layer_flush
 .do_layer_flush:
     mov     rdi, r12

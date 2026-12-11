@@ -2233,6 +2233,7 @@ void main() {
         }
     }
 
+    uint wave_min_pos = has_t1 ? min(pos0, pos1) : pos0;
     uint wave_max_pos = has_t1 ? max(pos0, pos1) : pos0;
     uint seq_base     = kv_layer_off + seq * seq_stride_w;
     uint seq_head     = seq_base + h_kv * ((kv_mode == 0u) ? 2304u : 1152u);
@@ -2300,7 +2301,72 @@ void main() {
         barrier();
 
         // All conditions on has_t0/has_t1/pos0/pos1/kv_pos are wave-uniform (same across 64 lanes)
-        if (has_t0 && tb <= wave_max_pos) {
+        if (has_t1 && (tb + 31u) <= wave_min_pos) {
+            // Fast-path: full 32-token tile with zero causal branches, unrolled x2 with batched subgroupAdd
+            for (uint j = 0u; j < 32u; j += 2u) {
+                uint pk0 = s_k[j][lane];
+                uint pv0 = s_v[j][lane];
+                uint pk1 = s_k[j + 1u][lane];
+                uint pv1 = s_v[j + 1u][lane];
+
+                vec2 k0 = unpackHalf2x16(pk0);
+                vec2 v0 = unpackHalf2x16(pv0);
+                vec2 k1 = unpackHalf2x16(pk1);
+                vec2 v1 = unpackHalf2x16(pv1);
+
+                float s0_0 = subgroupAdd(dot(q[0], k0));
+                float s0_1 = subgroupAdd(dot(q[1], k0));
+                float s0_2 = subgroupAdd(dot(q[2], k0));
+                float s0_3 = subgroupAdd(dot(q[3], k0));
+                float s0_4 = subgroupAdd(dot(q[4], k0));
+                float s0_5 = subgroupAdd(dot(q[5], k0));
+                nb4_fa2_step(s0_0, v0, m[0], l[0], acc[0]);
+                nb4_fa2_step(s0_1, v0, m[1], l[1], acc[1]);
+                nb4_fa2_step(s0_2, v0, m[2], l[2], acc[2]);
+                nb4_fa2_step(s0_3, v0, m[3], l[3], acc[3]);
+                nb4_fa2_step(s0_4, v0, m[4], l[4], acc[4]);
+                nb4_fa2_step(s0_5, v0, m[5], l[5], acc[5]);
+
+                float s1_0 = subgroupAdd(dot(q[6],  k0));
+                float s1_1 = subgroupAdd(dot(q[7],  k0));
+                float s1_2 = subgroupAdd(dot(q[8],  k0));
+                float s1_3 = subgroupAdd(dot(q[9],  k0));
+                float s1_4 = subgroupAdd(dot(q[10], k0));
+                float s1_5 = subgroupAdd(dot(q[11], k0));
+                nb4_fa2_step(s1_0, v0, m[6],  l[6],  acc[6]);
+                nb4_fa2_step(s1_1, v0, m[7],  l[7],  acc[7]);
+                nb4_fa2_step(s1_2, v0, m[8],  l[8],  acc[8]);
+                nb4_fa2_step(s1_3, v0, m[9],  l[9],  acc[9]);
+                nb4_fa2_step(s1_4, v0, m[10], l[10], acc[10]);
+                nb4_fa2_step(s1_5, v0, m[11], l[11], acc[11]);
+
+                float r0_0 = subgroupAdd(dot(q[0], k1));
+                float r0_1 = subgroupAdd(dot(q[1], k1));
+                float r0_2 = subgroupAdd(dot(q[2], k1));
+                float r0_3 = subgroupAdd(dot(q[3], k1));
+                float r0_4 = subgroupAdd(dot(q[4], k1));
+                float r0_5 = subgroupAdd(dot(q[5], k1));
+                nb4_fa2_step(r0_0, v1, m[0], l[0], acc[0]);
+                nb4_fa2_step(r0_1, v1, m[1], l[1], acc[1]);
+                nb4_fa2_step(r0_2, v1, m[2], l[2], acc[2]);
+                nb4_fa2_step(r0_3, v1, m[3], l[3], acc[3]);
+                nb4_fa2_step(r0_4, v1, m[4], l[4], acc[4]);
+                nb4_fa2_step(r0_5, v1, m[5], l[5], acc[5]);
+
+                float r1_0 = subgroupAdd(dot(q[6],  k1));
+                float r1_1 = subgroupAdd(dot(q[7],  k1));
+                float r1_2 = subgroupAdd(dot(q[8],  k1));
+                float r1_3 = subgroupAdd(dot(q[9],  k1));
+                float r1_4 = subgroupAdd(dot(q[10], k1));
+                float r1_5 = subgroupAdd(dot(q[11], k1));
+                nb4_fa2_step(r1_0, v1, m[6],  l[6],  acc[6]);
+                nb4_fa2_step(r1_1, v1, m[7],  l[7],  acc[7]);
+                nb4_fa2_step(r1_2, v1, m[8],  l[8],  acc[8]);
+                nb4_fa2_step(r1_3, v1, m[9],  l[9],  acc[9]);
+                nb4_fa2_step(r1_4, v1, m[10], l[10], acc[10]);
+                nb4_fa2_step(r1_5, v1, m[11], l[11], acc[11]);
+            }
+        } else if (has_t0 && tb <= wave_max_pos) {
             uint t_end = min(32u, wave_max_pos - tb + 1u);
             for (uint j = 0u; j < t_end; ++j) {
                 uint kv_pos = tb + j;

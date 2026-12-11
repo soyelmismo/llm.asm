@@ -72,7 +72,7 @@
 ; --- Runtime Limits ---
 %define NB4_MAX_CTX                     262144      ; 256K context (1x256K or 32x8K)
 %define NB4_MAX_SLOTS                   32          ; up to 32 parallel sessions
-%define NB4_MAX_PREFILL_B               128         ; chunked prefill batch size (2x BM=64 tiles, arena sized for B_max=128)
+%define NB4_MAX_PREFILL_B               256         ; chunked prefill batch size (4x BM=64 tiles, arena sized for B_max=256)
 
 ; --- KV Cache Strides per Token per Layer ---
 ; Q2_0 (SealKV RHT 2-bit): 8 kv_heads * 2 (K,V) * 9 u32 = 144 u32 = 576 B/tok/layer
@@ -103,26 +103,26 @@
 %define NB4_PIPE_Q4_GEMM_B64            22          ; ENG_PIPE_Q4_GEMM_B64
 %define NB4_N_PIPES                     23
 
-; --- Arena Layout (in float32 elements, total 16M floats = 64 MiB) ---
-; Sized for B_max = 128 tokens:
-;   hidden:      128 * 3072  =   393,216 floats (1.50 MiB)
-;   norm:        128 * 3072  =   393,216 floats (1.50 MiB)
-;   qkv:         128 * 8192  = 1,048,576 floats (4.00 MiB)
-;   att_out:     128 * 6144  =   786,432 floats (3.00 MiB)
-;   ffn_gu:      128 * 21504 = 2,752,512 floats (10.50 MiB)
-;   ffn_act:     128 * 10752 = 1,376,256 floats (5.25 MiB)
-;   lmhead_pairs: 32 * 10384 =   332,288 floats (1.27 MiB)
-;   tok_ids:             256 =       256 floats (1 KiB)
-;   splitk:     up to 8,388,608 floats (32.0 MiB -> covers B=1*64splits OR B=32*32splits!)
+; --- Arena Layout (in float32 elements, total 16M floats = 64 MiB, 0 B extra VRAM) ---
+; Sized for B_max = 256 tokens (all offsets multiples of 256 floats / 1 KiB):
+;   hidden:      256 * 3072  =   786,432 floats ( 3.000 MiB)
+;   norm:        256 * 3072  =   786,432 floats ( 3.000 MiB)
+;   qkv:         256 * 8192  = 2,097,152 floats ( 8.000 MiB)
+;   att_out:     256 * 6144  = 1,572,864 floats ( 6.000 MiB)
+;   ffn_gu:       32 * 21504 =   688,128 floats ( 2.625 MiB; used only for 2 <= B <= 32)
+;   ffn_act:     256 * 10752 = 2,752,512 floats (10.500 MiB)
+;   lmhead_pairs: 32 * 10384 =   332,288 floats ( 1.268 MiB)
+;   tok_ids:             256 =       256 floats ( 0.001 MiB)
+;   splitk:    7,761,152 free floats (29.606 MiB -> >4.7x headroom over worst-case B=32 6.19 MiB)
 %define NB4_ARENA_HIDDEN                0
-%define NB4_ARENA_NORM                  393216
-%define NB4_ARENA_QKV                   786432
-%define NB4_ARENA_ATT_OUT               1835008
-%define NB4_ARENA_FFN_GU                2621440
-%define NB4_ARENA_FFN_ACT               5373952
-%define NB4_ARENA_LMHEAD_PAIRS          6750208
-%define NB4_ARENA_TOK_IDS               7100000
-%define NB4_ARENA_SPLITK                7100416
+%define NB4_ARENA_NORM                  786432
+%define NB4_ARENA_QKV                   1572864
+%define NB4_ARENA_ATT_OUT               3670016
+%define NB4_ARENA_FFN_GU                5242880
+%define NB4_ARENA_FFN_ACT               5931008
+%define NB4_ARENA_LMHEAD_PAIRS          8683520
+%define NB4_ARENA_TOK_IDS               9015808
+%define NB4_ARENA_SPLITK                9016064
 %define NB4_ARENA_TOTAL_FLOATS          16777216    ; 64 MiB
 %define NB4_ARENA_TOTAL_BYTES           67108864
 

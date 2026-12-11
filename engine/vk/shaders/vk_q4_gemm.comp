@@ -54,6 +54,8 @@ layout(set = 0, binding = 1) buffer ArenaW { float a[]; };
 #endif
 #if BATCH == 64 && GEMM_EPILOGUE == 0
 layout(set = 0, binding = 1) buffer ArenaW4 { vec4 aw4[]; };
+#elif BATCH == 64 && GEMM_EPILOGUE == 4
+layout(set = 0, binding = 1) writeonly buffer ArenaW2 { vec2 aw2[]; };
 #endif
 
 layout(push_constant) uniform PC {
@@ -88,7 +90,11 @@ shared float s_x[32][33];
 shared float s_w[32][65];
 #elif BATCH == 64
 shared vec4 s_x4[32][16];
+#if GEMM_EPILOGUE == 4
+shared vec2 s_w2[32][32];
+#else
 shared vec4 s_w4[32][16];
+#endif
 #else
 shared float s_x[8][8][32];
 #if GEMM_EPILOGUE == 3
@@ -634,9 +640,10 @@ void main() {
 #elif BATCH == 64
     // Polaris 10 (RX 470, 32 CUs, Wave64, 64 KiB LDS/CU, 256 VGPR/SIMD) High-Occupancy Q4_0 GEMM:
     //   - local_size = (16, 16, 1) = 256 threads (4 Wave64/WG)
-    //   - BM = 64, BN = 64 (or 32 Gate+Up pairs for GEMM_EPILOGUE == 4), BK = 32
-    //   - LDS = 16 KiB exact (s_x4[32][16] + s_w4[32][16]) -> 4 WGs/CU = 16 waves/CU (4 waves/SIMD)
-    //   - 16 FP32 accumulators/thread (4 vec4s) + XOR bank swizzle (0 bank conflicts on R/W)
+    //   - BM = 64, BN = 64 (ep0) or 32 Gate+Up pairs (ep4), BK = 32
+    //   - LDS = 16 KiB exact (s_x4[32][16] + s_w4[32][16] / s_w2[32][32]) -> 4 WGs/CU = 16 waves/CU
+    //   - Software-pipelined global prefetch (k+32) + amortized sw/unpackHalf2x16 every k+=64
+    //   - 2-level FMA loop (kb=0..3, 8 unrolled steps) + 0-conflict XOR swizzle + 16 FP32 accs/thread
     uint b0 = gl_WorkGroupID.z * 64u;
     if (b0 >= batch) return;
 #if GEMM_EPILOGUE == 4
@@ -651,58 +658,54 @@ void main() {
     uint ty  = gl_LocalInvocationID.y;  // 0..15 -> 4 rows (ep0) or 2 Gate+Up pairs (ep4)
     uint tid = ty * 16u + tx;           // 0..255
 
-    // Cooperative X loader: 256 threads x 2 vec4 = 512 vec4 = 64 tokens x 32 K
-    // 4 threads/token (x_sub = 0..3) read contiguous k4={0..3} and {4..7} (coalesced)
-    // XOR swizzle: col ^ (((kk >> 2) & 3) << 1) == x_tok4 ^ (x_sub << 1) -> 0 bank conflicts across all 32 lanes
-    uint x_tok   = tid >> 2u;           // 0..63
-    uint x_sub   = tid & 3u;            // 0..3
-    uint x_tok4  = x_tok >> 2u;         // 0..15 (vec4 column in s_x4)
-    uint x_tok_c = x_tok & 3u;          // 0..3  (component within vec4)
-    uint x_swz   = x_tok4 ^ (x_sub << 1u);
-    uint x_kk0   = x_sub << 2u;         // 0, 4, 8, 12
-    uint x_kk1   = (x_sub + 4u) << 2u;  // 16, 20, 24, 28
-    uint x_gb    = b0 + x_tok;
+    // Shared cooperative loader indices (4 threads/row & 4 threads/token)
+    uint lane_row = tid >> 2u;          // 0..63 (token index for X, row index for W)
+    uint lane_sub = tid & 3u;           // 0..3  (coalesced sub-word index)
+
+    // X loader: 256 threads x 2 vec4 = 64 tokens x 32 K
+    // XOR swizzle: col ^ (((kk >> 2) & 3) << 1) == x_tok4 ^ (lane_sub << 1) -> 0 bank conflicts
+    uint x_tok4  = lane_row >> 2u;      // 0..15
+    uint x_tok_c = lane_row & 3u;       // 0..3
+    uint x_swz   = x_tok4 ^ (lane_sub << 1u);
+    uint x_kk0   = lane_sub << 2u;      // 0, 4, 8, 12
+    uint x_kk1   = x_kk0 + 16u;         // 16, 20, 24, 28
+    uint x_gb    = b0 + lane_row;
     bool x_ok    = (x_gb < batch);
     uint x_ptr   = x_off4 + min(x_gb, batch - 1u) * x_str4;
 
-    // Cooperative W loader: 256 threads x 1 uint32 = 256 words = 64 rows x 32 Q4_0 weights
-    // 4 threads/row (w_sub = 0..3) read 4 contiguous uints (16B coalesced) + 1 shared f16 scale (L1 broadcast)
-    // XOR swizzle: col ^ (((kk >> 3) & 3) << 1) == w_n4 ^ (w_sub << 1) -> 0 bank conflicts across all 32 lanes
-    uint w_row  = tid >> 2u;            // 0..63 (ep4: 0..31 = Gate, 32..63 = Up)
-    uint w_sub  = tid & 3u;             // 0..3
-    uint w_n4   = w_row >> 2u;          // 0..15 (ep4: 0..7 = Gate, 8..15 = Up)
-    uint w_comp = w_row & 3u;           // 0..3
-    uint w_swz  = w_n4 ^ (w_sub << 1u);
-    uint w_kk   = w_sub << 3u;          // 0, 8, 16, 24
+    // W loader: 256 threads x 1 uint32 = 64 rows x 32 Q4_0 weights (16B coalesced/row)
+    uint w_kk = lane_sub << 3u;         // 0, 8, 16, 24
 #if GEMM_EPILOGUE == 4
-    uint w_pair = pair_base + (w_row & 31u);
+    // s_w2[32][32]: cols 0..15 = 32 Gate rows, cols 16..31 = 32 Up rows
+    // XOR swizzle: col2 ^ (((kk >> 3) & 3) << 2) == w_n2 ^ (lane_sub << 2) -> 0 bank conflicts
+    uint w_n2   = lane_row >> 1u;       // 0..31 (0..15 Gate, 16..31 Up)
+    uint w_c2   = lane_row & 1u;        // 0..1
+    uint w_swz  = w_n2 ^ (lane_sub << 2u);
+    uint w_pair = pair_base + (lane_row & 31u);
     bool w_ok   = (w_pair < N);
-    uint w_gn   = ((w_row >= 32u) ? N : 0u) + min(w_pair, N - 1u);
+    uint w_gn   = ((lane_row >= 32u) ? N : 0u) + min(w_pair, N - 1u);
     uint w_rb   = w_off + w_gn * row_stride_w;
-#else
-    uint w_gn   = row_base + w_row;
-    bool w_ok   = (w_gn < N);
-    uint w_rb   = w_off + min(w_gn, N - 1u) * row_stride_w;
-#endif
-
-#if GEMM_EPILOGUE == 4
-    uint col_g     = ty >> 1u;          // 0..7  (Gate vec4 column)
-    uint col_u     = col_g + 8u;        // 8..15 (Up vec4 column)
-    uint pair_half = ty & 1u;           // 0 -> .xy (pairs 0,1), 1 -> .zw (pairs 2,3)
+    uint col2_g = ty;                   // 0..15  (Gate pair ty*2, ty*2+1)
+    uint col2_u = ty + 16u;             // 16..31 (Up   pair ty*2, ty*2+1)
     vec4 g0 = vec4(0.0), g1 = vec4(0.0);
     vec4 u0 = vec4(0.0), u1 = vec4(0.0);
 #else
+    // s_w4[32][16]: XOR swizzle col ^ (((kk >> 3) & 3) << 1) == x_tok4 ^ (lane_sub << 1) == x_swz
+    uint w_gn = row_base + lane_row;
+    bool w_ok = (w_gn < N);
+    uint w_rb = w_off + min(w_gn, N - 1u) * row_stride_w;
     vec4 c0 = vec4(0.0), c1 = vec4(0.0);
     vec4 c2 = vec4(0.0), c3 = vec4(0.0);
 #endif
 
-    for (uint k = 0u; k < K; k += 32u) {
-        uint k4 = k >> 2u;
-        bool in_xk0 = (k + x_kk0) < K;
-        bool in_xk1 = (k + x_kk1) < K;
+    if (K > 0u) {
+        // Prologue: load & stage k = 0 tile into LDS
+        vec4 t0 = x_ok ? a4[x_ptr + lane_sub]      : vec4(0.0);
+        vec4 t1 = x_ok ? a4[x_ptr + lane_sub + 4u] : vec4(0.0);
+        uint qw = w_ok ? w[w_rb + lane_sub]        : 0u;
+        uint sw = w_ok ? w[w_rb + q_words_per_row] : 0u;
+        vec2 sc2 = unpackHalf2x16(sw);
 
-        vec4 t0 = (x_ok && in_xk0) ? a4[x_ptr + k4 + x_sub]      : vec4(0.0);
-        vec4 t1 = (x_ok && in_xk1) ? a4[x_ptr + k4 + x_sub + 4u] : vec4(0.0);
         s_x4[x_kk0 + 0u][x_swz][x_tok_c] = t0.x;
         s_x4[x_kk0 + 1u][x_swz][x_tok_c] = t0.y;
         s_x4[x_kk0 + 2u][x_swz][x_tok_c] = t0.z;
@@ -712,76 +715,218 @@ void main() {
         s_x4[x_kk1 + 2u][x_swz][x_tok_c] = t1.z;
         s_x4[x_kk1 + 3u][x_swz][x_tok_c] = t1.w;
 
-        uint qw_base  = k >> 3u;
-        uint sc_idx   = k >> 6u;
-        uint sc_shift = ((k >> 5u) & 1u) * 16u;
-        bool in_wk    = (k + w_kk) < K;
-
-        if (w_ok && in_wk) {
-            uint qw  = w[w_rb + qw_base + w_sub];
-            uint sw  = w[w_rb + q_words_per_row + sc_idx];
-            float sc = unpackHalf2x16((sw >> sc_shift) & 0xFFFFu).x;
+        if (w_ok) {
+            float sc = sc2.x;
             float zp = -8.0 * sc;
-
             uint lo = qw & 0x0F0F0F0Fu;
             uint hi = (qw >> 4u) & 0x0F0F0F0Fu;
-            s_w4[w_kk + 0u][w_swz][w_comp] = fma(float(lo & 0xFFu),          sc, zp);
-            s_w4[w_kk + 1u][w_swz][w_comp] = fma(float(hi & 0xFFu),          sc, zp);
-            s_w4[w_kk + 2u][w_swz][w_comp] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
-            s_w4[w_kk + 3u][w_swz][w_comp] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
-            s_w4[w_kk + 4u][w_swz][w_comp] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
-            s_w4[w_kk + 5u][w_swz][w_comp] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
-            s_w4[w_kk + 6u][w_swz][w_comp] = fma(float(lo >> 24u),           sc, zp);
-            s_w4[w_kk + 7u][w_swz][w_comp] = fma(float(hi >> 24u),           sc, zp);
-        } else {
-            s_w4[w_kk + 0u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 1u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 2u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 3u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 4u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 5u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 6u][w_swz][w_comp] = 0.0;
-            s_w4[w_kk + 7u][w_swz][w_comp] = 0.0;
-        }
-
-        barrier();
-
-        #pragma unroll 4
-        for (uint kk = 0u; kk < 32u; ++kk) {
-            uint swz_x = ((kk >> 2u) & 3u) << 1u;
-            uint swz_w = ((kk >> 3u) & 3u) << 1u;
-            vec4 xv = s_x4[kk][tx ^ swz_x];
 #if GEMM_EPILOGUE == 4
-            vec4 wg = s_w4[kk][col_g ^ swz_w];
-            vec4 wu = s_w4[kk][col_u ^ swz_w];
-            float gw0 = (pair_half == 0u) ? wg.x : wg.z;
-            float gw1 = (pair_half == 0u) ? wg.y : wg.w;
-            float uw0 = (pair_half == 0u) ? wu.x : wu.z;
-            float uw1 = (pair_half == 0u) ? wu.y : wu.w;
-            g0 = fma(vec4(gw0), xv, g0);
-            g1 = fma(vec4(gw1), xv, g1);
-            u0 = fma(vec4(uw0), xv, u0);
-            u1 = fma(vec4(uw1), xv, u1);
+            s_w2[w_kk + 0u][w_swz][w_c2] = fma(float(lo & 0xFFu),          sc, zp);
+            s_w2[w_kk + 1u][w_swz][w_c2] = fma(float(hi & 0xFFu),          sc, zp);
+            s_w2[w_kk + 2u][w_swz][w_c2] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+            s_w2[w_kk + 3u][w_swz][w_c2] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+            s_w2[w_kk + 4u][w_swz][w_c2] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+            s_w2[w_kk + 5u][w_swz][w_c2] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+            s_w2[w_kk + 6u][w_swz][w_c2] = fma(float(lo >> 24u),           sc, zp);
+            s_w2[w_kk + 7u][w_swz][w_c2] = fma(float(hi >> 24u),           sc, zp);
 #else
-            vec4 wv = s_w4[kk][ty ^ swz_w];
-            c0 = fma(vec4(wv.x), xv, c0);
-            c1 = fma(vec4(wv.y), xv, c1);
-            c2 = fma(vec4(wv.z), xv, c2);
-            c3 = fma(vec4(wv.w), xv, c3);
+            s_w4[w_kk + 0u][x_swz][x_tok_c] = fma(float(lo & 0xFFu),          sc, zp);
+            s_w4[w_kk + 1u][x_swz][x_tok_c] = fma(float(hi & 0xFFu),          sc, zp);
+            s_w4[w_kk + 2u][x_swz][x_tok_c] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+            s_w4[w_kk + 3u][x_swz][x_tok_c] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+            s_w4[w_kk + 4u][x_swz][x_tok_c] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+            s_w4[w_kk + 5u][x_swz][x_tok_c] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+            s_w4[w_kk + 6u][x_swz][x_tok_c] = fma(float(lo >> 24u),           sc, zp);
+            s_w4[w_kk + 7u][x_swz][x_tok_c] = fma(float(hi >> 24u),           sc, zp);
+#endif
+        } else {
+#if GEMM_EPILOGUE == 4
+            s_w2[w_kk + 0u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 1u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 2u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 3u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 4u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 5u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 6u][w_swz][w_c2] = 0.0;
+            s_w2[w_kk + 7u][w_swz][w_c2] = 0.0;
+#else
+            s_w4[w_kk + 0u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 1u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 2u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 3u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 4u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 5u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 6u][x_swz][x_tok_c] = 0.0;
+            s_w4[w_kk + 7u][x_swz][x_tok_c] = 0.0;
 #endif
         }
 
         barrier();
+
+        for (uint k = 0u; k < K; k += 32u) {
+            uint k_nxt = k + 32u;
+            bool has_nxt = (k_nxt < K);
+            bool new_sc_pair = ((k_nxt & 32u) == 0u);
+
+            // 1. Issue global prefetch for k + 32 (latency hidden behind 512 FMAs below)
+            vec4 t0_nxt = vec4(0.0);
+            vec4 t1_nxt = vec4(0.0);
+            uint qw_nxt = 0u;
+            if (has_nxt) {
+                uint k4_nxt = k_nxt >> 2u;
+                if (x_ok) {
+                    t0_nxt = a4[x_ptr + k4_nxt + lane_sub];
+                    t1_nxt = a4[x_ptr + k4_nxt + lane_sub + 4u];
+                }
+                if (w_ok) {
+                    qw_nxt = w[w_rb + (k_nxt >> 3u) + lane_sub];
+                    if (new_sc_pair) {
+                        sw = w[w_rb + q_words_per_row + (k_nxt >> 6u)];
+                    }
+                }
+            }
+
+            // 2. 2-level FMA loop: kb = 0..3 (8 unrolled steps/kb -> 4 col_w, 8 col_x per k+=32)
+            #pragma unroll
+            for (uint kb = 0u; kb < 4u; ++kb) {
+                uint kk_base = kb << 3u;
+                uint col_x0  = tx ^ ((kb & 1u) << 2u);
+                uint col_x1  = col_x0 ^ 2u;
+#if GEMM_EPILOGUE == 4
+                uint swz_w2 = kb << 2u;
+                uint cw_g   = col2_g ^ swz_w2;
+                uint cw_u   = col2_u ^ swz_w2;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint kk = kk_base + r;
+                    vec4 xv = s_x4[kk][col_x0];
+                    vec2 wg = s_w2[kk][cw_g];
+                    vec2 wu = s_w2[kk][cw_u];
+                    g0 = fma(vec4(wg.x), xv, g0);
+                    g1 = fma(vec4(wg.y), xv, g1);
+                    u0 = fma(vec4(wu.x), xv, u0);
+                    u1 = fma(vec4(wu.y), xv, u1);
+                }
+                #pragma unroll
+                for (uint r = 4u; r < 8u; ++r) {
+                    uint kk = kk_base + r;
+                    vec4 xv = s_x4[kk][col_x1];
+                    vec2 wg = s_w2[kk][cw_g];
+                    vec2 wu = s_w2[kk][cw_u];
+                    g0 = fma(vec4(wg.x), xv, g0);
+                    g1 = fma(vec4(wg.y), xv, g1);
+                    u0 = fma(vec4(wu.x), xv, u0);
+                    u1 = fma(vec4(wu.y), xv, u1);
+                }
+#else
+                uint col_w = ty ^ (kb << 1u);
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint kk = kk_base + r;
+                    vec4 xv = s_x4[kk][col_x0];
+                    vec4 wv = s_w4[kk][col_w];
+                    c0 = fma(vec4(wv.x), xv, c0);
+                    c1 = fma(vec4(wv.y), xv, c1);
+                    c2 = fma(vec4(wv.z), xv, c2);
+                    c3 = fma(vec4(wv.w), xv, c3);
+                }
+                #pragma unroll
+                for (uint r = 4u; r < 8u; ++r) {
+                    uint kk = kk_base + r;
+                    vec4 xv = s_x4[kk][col_x1];
+                    vec4 wv = s_w4[kk][col_w];
+                    c0 = fma(vec4(wv.x), xv, c0);
+                    c1 = fma(vec4(wv.y), xv, c1);
+                    c2 = fma(vec4(wv.z), xv, c2);
+                    c3 = fma(vec4(wv.w), xv, c3);
+                }
+#endif
+            }
+
+            // 3. Stage prefetched tile into LDS for next iteration
+            if (has_nxt) {
+                barrier();
+
+                s_x4[x_kk0 + 0u][x_swz][x_tok_c] = t0_nxt.x;
+                s_x4[x_kk0 + 1u][x_swz][x_tok_c] = t0_nxt.y;
+                s_x4[x_kk0 + 2u][x_swz][x_tok_c] = t0_nxt.z;
+                s_x4[x_kk0 + 3u][x_swz][x_tok_c] = t0_nxt.w;
+                s_x4[x_kk1 + 0u][x_swz][x_tok_c] = t1_nxt.x;
+                s_x4[x_kk1 + 1u][x_swz][x_tok_c] = t1_nxt.y;
+                s_x4[x_kk1 + 2u][x_swz][x_tok_c] = t1_nxt.z;
+                s_x4[x_kk1 + 3u][x_swz][x_tok_c] = t1_nxt.w;
+
+                if (w_ok) {
+                    if (new_sc_pair) {
+                        sc2 = unpackHalf2x16(sw);
+                    }
+                    float sc = new_sc_pair ? sc2.x : sc2.y;
+                    float zp = -8.0 * sc;
+                    uint lo = qw_nxt & 0x0F0F0F0Fu;
+                    uint hi = (qw_nxt >> 4u) & 0x0F0F0F0Fu;
+#if GEMM_EPILOGUE == 4
+                    s_w2[w_kk + 0u][w_swz][w_c2] = fma(float(lo & 0xFFu),          sc, zp);
+                    s_w2[w_kk + 1u][w_swz][w_c2] = fma(float(hi & 0xFFu),          sc, zp);
+                    s_w2[w_kk + 2u][w_swz][w_c2] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+                    s_w2[w_kk + 3u][w_swz][w_c2] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+                    s_w2[w_kk + 4u][w_swz][w_c2] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+                    s_w2[w_kk + 5u][w_swz][w_c2] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+                    s_w2[w_kk + 6u][w_swz][w_c2] = fma(float(lo >> 24u),           sc, zp);
+                    s_w2[w_kk + 7u][w_swz][w_c2] = fma(float(hi >> 24u),           sc, zp);
+#else
+                    s_w4[w_kk + 0u][x_swz][x_tok_c] = fma(float(lo & 0xFFu),          sc, zp);
+                    s_w4[w_kk + 1u][x_swz][x_tok_c] = fma(float(hi & 0xFFu),          sc, zp);
+                    s_w4[w_kk + 2u][x_swz][x_tok_c] = fma(float((lo >> 8u) & 0xFFu),  sc, zp);
+                    s_w4[w_kk + 3u][x_swz][x_tok_c] = fma(float((hi >> 8u) & 0xFFu),  sc, zp);
+                    s_w4[w_kk + 4u][x_swz][x_tok_c] = fma(float((lo >> 16u) & 0xFFu), sc, zp);
+                    s_w4[w_kk + 5u][x_swz][x_tok_c] = fma(float((hi >> 16u) & 0xFFu), sc, zp);
+                    s_w4[w_kk + 6u][x_swz][x_tok_c] = fma(float(lo >> 24u),           sc, zp);
+                    s_w4[w_kk + 7u][x_swz][x_tok_c] = fma(float(hi >> 24u),           sc, zp);
+#endif
+                } else {
+#if GEMM_EPILOGUE == 4
+                    s_w2[w_kk + 0u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 1u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 2u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 3u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 4u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 5u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 6u][w_swz][w_c2] = 0.0;
+                    s_w2[w_kk + 7u][w_swz][w_c2] = 0.0;
+#else
+                    s_w4[w_kk + 0u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 1u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 2u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 3u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 4u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 5u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 6u][x_swz][x_tok_c] = 0.0;
+                    s_w4[w_kk + 7u][x_swz][x_tok_c] = 0.0;
+#endif
+                }
+
+                barrier();
+            }
+        }
     }
 
     uint b_base = b0 + tx * 4u;
 #if GEMM_EPILOGUE == 4
     uint p_base = pair_base + ty * 2u;
+    bool aligned_v2 = ((p_base & 1u) == 0u) && ((p_base + 1u) < N) &&
+                      ((y_off & 1u) == 0u)  && ((y_str & 1u) == 0u);
     for (uint j = 0u; j < 4u; ++j) {
         if (b_base + j < batch) {
-            uint dst = y_off + (b_base + j) * y_str + p_base;
-            if (p_base + 0u < N) a[dst + 0u] = silu(g0[j]) * u0[j];
-            if (p_base + 1u < N) a[dst + 1u] = silu(g1[j]) * u1[j];
+            float v0 = silu(g0[j]) * u0[j];
+            float v1 = silu(g1[j]) * u1[j];
+            if (aligned_v2) {
+                uint dst2 = (y_off + (b_base + j) * y_str + p_base) >> 1u;
+                aw2[dst2] = vec2(v0, v1);
+            } else {
+                uint dst = y_off + (b_base + j) * y_str + p_base;
+                if (p_base + 0u < N) a[dst + 0u] = v0;
+                if (p_base + 1u < N) a[dst + 1u] = v1;
+            }
         }
     }
 #else
