@@ -34,6 +34,9 @@ DEFAULT_SUBMIT_RETRIES = 5
 DEFAULT_FAULTED_SUBMIT_RETRIES = 2
 DEFAULT_PROMPT_FORMAT = "auto-chatml"
 CHATML_STOPS = ("<|im_end|>", "<|endoftext|>")
+CHAT_FEATURES = ("seed", "tools", "prompt_overflow_refused")
+VALID_CHAT_FINISH_REASONS = frozenset({"stop", "length", "tool_calls"})
+OVERFLOW_CHARS_PER_TOKEN_UPPER = 5
 _KOBOLD_TAG_RE = re.compile(r"(\{\{\[(?:INPUT|OUTPUT)\]\}\})")
 _CHAT_ROLE_LINE_RE = re.compile(
     r"^[ \t]*(User|Human|You|KoboldAI|Assistant|AI|Bot)[ \t]*(?::[ \t]*(.*)|[ \t]*)$",
@@ -65,6 +68,10 @@ class BackendError(RuntimeError):
     """Raised when the local llm-asm backend fails or returns invalid data."""
 
 
+class PromptOverflowError(BackendError):
+    """Raised when a chat prompt exceeds the worker's max_context_length."""
+
+
 @dataclass(frozen=True)
 class BackendHealth:
     model: str
@@ -76,6 +83,14 @@ class BackendHealth:
 @dataclass(frozen=True)
 class CompletionResult:
     text: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class ChatCompletionResult:
+    message: dict[str, Any]
+    finish_reason: str = "stop"
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
 
@@ -109,6 +124,8 @@ class WorkerConfig:
     bridge_version: int = 1
     prompt_format: str = DEFAULT_PROMPT_FORMAT
     enable_thinking: bool = False
+    chat_jobs: bool = True
+    prompt_jobs: bool = True
 
     def safe_summary(self) -> dict[str, Any]:
         return {
@@ -128,6 +145,8 @@ class WorkerConfig:
             "bridge_version": self.bridge_version,
             "prompt_format": self.prompt_format,
             "enable_thinking": self.enable_thinking,
+            "chat_jobs": self.chat_jobs,
+            "prompt_jobs": self.prompt_jobs,
         }
 
 
@@ -512,8 +531,128 @@ def map_horde_job_to_completion(
     return req, seed
 
 
+def normalize_chat_messages(raw_messages: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise BackendError("Chat job payload missing non-empty 'messages' list")
+    normalized: list[dict[str, Any]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            raise BackendError("Chat job message entry must be an object")
+        role = str(item.get("role") or "user")
+        raw_content = item.get("content")
+        if isinstance(raw_content, list):
+            text_parts: list[str] = []
+            for part in raw_content:
+                if isinstance(part, str):
+                    text_parts.append(part)
+                elif isinstance(part, dict):
+                    part_type = part.get("type")
+                    if (part_type == "text" or part_type is None) and isinstance(
+                        part.get("text"), str
+                    ):
+                        text_parts.append(part["text"])
+            content = "".join(text_parts)
+        elif raw_content is None:
+            content = ""
+        else:
+            content = str(raw_content)
+
+        msg: dict[str, Any] = {"role": role, "content": content}
+        if "tool_calls" in item and item["tool_calls"] is not None:
+            msg["tool_calls"] = item["tool_calls"]
+        if "tool_call_id" in item and item["tool_call_id"] is not None:
+            msg["tool_call_id"] = str(item["tool_call_id"])
+        if "name" in item and item["name"] is not None:
+            msg["name"] = str(item["name"])
+        normalized.append(msg)
+    return normalized
+
+
+def _estimate_chat_prompt_chars(
+    messages: list[dict[str, Any]], tools: list[Any] | None
+) -> int:
+    total = 0
+    for msg in messages:
+        total += len(msg.get("content") or "")
+        if "tool_calls" in msg:
+            try:
+                total += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
+            except (TypeError, ValueError):
+                pass
+    if tools:
+        try:
+            total += len(json.dumps(tools, ensure_ascii=False))
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def map_horde_chat_job_to_request(
+    job: dict[str, Any], cfg: WorkerConfig
+) -> tuple[dict[str, Any], int]:
+    job_payload = job.get("payload") if isinstance(job.get("payload"), dict) else job
+    messages = normalize_chat_messages(job_payload.get("messages"))
+
+    tools = job_payload.get("tools")
+    valid_tools = tools if isinstance(tools, list) and len(tools) > 0 else None
+
+    total_chars = _estimate_chat_prompt_chars(messages, valid_tools)
+    if total_chars > cfg.max_context_length * OVERFLOW_CHARS_PER_TOKEN_UPPER:
+        raise PromptOverflowError(
+            f"Estimated chat prompt size ({total_chars} chars) exceeds "
+            f"max_context_length ({cfg.max_context_length})"
+        )
+
+    raw_max_len = job_payload.get("max_length")
+    if raw_max_len is None:
+        raw_max_len = job_payload.get("max_tokens", cfg.max_length)
+    try:
+        max_tokens = int(raw_max_len)
+    except (TypeError, ValueError):
+        max_tokens = cfg.max_length
+    max_tokens = max(1, min(max_tokens, max(1, cfg.max_length)))
+
+    seed = _parse_seed(job_payload.get("seed"))
+
+    req: dict[str, Any] = {
+        "model": cfg.horde_model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "seed": seed,
+        "enable_thinking": bool(cfg.enable_thinking),
+        "stream": False,
+    }
+    if valid_tools is not None:
+        req["tools"] = valid_tools
+
+    if job_payload.get("temperature") is not None:
+        req["temperature"] = float(job_payload["temperature"])
+    if job_payload.get("top_p") is not None:
+        req["top_p"] = float(job_payload["top_p"])
+    if job_payload.get("top_k") is not None:
+        req["top_k"] = int(job_payload["top_k"])
+
+    rep_pen = job_payload.get("rep_pen")
+    if rep_pen is None:
+        rep_pen = job_payload.get("repetition_penalty")
+    if rep_pen is not None:
+        req["repetition_penalty"] = float(rep_pen)
+
+    raw_stops = normalize_stop_sequences(
+        job_payload.get("stop_sequence")
+        if job_payload.get("stop_sequence") is not None
+        else job_payload.get("stop")
+    )
+    if raw_stops:
+        req["stop"] = raw_stops[:MAX_STOP_SEQUENCES]
+
+    return req, seed
+
+
 def build_pop_payload(cfg: WorkerConfig) -> dict[str, Any]:
-    return {
+    if not cfg.chat_jobs and not cfg.prompt_jobs:
+        raise ValueError("Cannot disable both chat_jobs and prompt_jobs")
+    payload: dict[str, Any] = {
         "name": cfg.worker_name,
         "models": [cfg.horde_model],
         "max_length": cfg.max_length,
@@ -525,6 +664,21 @@ def build_pop_payload(cfg: WorkerConfig) -> dict[str, Any]:
         "priority_usernames": list(cfg.priority_usernames),
         "softprompts": [],
     }
+    if cfg.chat_jobs:
+        if ":" in cfg.horde_model:
+            raise ValueError(
+                f"Invalid model_id '{cfg.horde_model}': ':' is not allowed when chat_jobs is enabled"
+            )
+        payload["chat_jobs"] = True
+        payload["prompt_jobs"] = bool(cfg.prompt_jobs)
+        payload["chat_features"] = list(CHAT_FEATURES)
+        payload["chat_limits"] = {
+            "max_context_length": cfg.max_context_length,
+            "max_length": cfg.max_length,
+        }
+        payload["model_id"] = cfg.horde_model
+        payload["image_transports"] = []
+    return payload
 
 
 def compute_backoff_seconds(
@@ -623,6 +777,199 @@ class HordeWorker:
             completion_tokens=completion_tokens,
         )
 
+    def generate_chat_completion(
+        self, req_payload: dict[str, Any]
+    ) -> ChatCompletionResult:
+        url = f"{self.cfg.backend_url.rstrip('/')}/v1/chat/completions"
+        try:
+            _, body = http_json_request(
+                url,
+                method="POST",
+                payload=req_payload,
+                timeout=self.cfg.request_timeout,
+                secret_to_mask=self.cfg.api_key,
+            )
+        except Exception as exc:
+            msg_lower = str(exc).lower()
+            if "http 400" in msg_lower and any(
+                kw in msg_lower
+                for kw in (
+                    "context",
+                    "overflow",
+                    "too long",
+                    "exceed",
+                    "max_seq",
+                    "max_context",
+                    "prompt",
+                )
+            ):
+                raise PromptOverflowError(str(exc)) from exc
+            raise BackendError(str(exc)) from exc
+
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise BackendError("Backend /v1/chat/completions returned empty choices")
+        first = choices[0]
+        if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+            raise BackendError("Backend /v1/chat/completions choice missing 'message'")
+
+        raw_msg = first["message"]
+        role = str(raw_msg.get("role") or "assistant")
+        raw_content = raw_msg.get("content")
+        message_obj: dict[str, Any] = {
+            "role": role,
+            "content": "" if raw_content is None else str(raw_content),
+        }
+        if isinstance(raw_msg.get("tool_calls"), list) and raw_msg["tool_calls"]:
+            message_obj["tool_calls"] = raw_msg["tool_calls"]
+
+        raw_finish = str(first.get("finish_reason") or "").strip().lower()
+        if raw_finish in VALID_CHAT_FINISH_REASONS:
+            finish_reason = raw_finish
+        elif message_obj.get("tool_calls"):
+            finish_reason = "tool_calls"
+        else:
+            finish_reason = "stop"
+
+        usage = body.get("usage") if isinstance(body, dict) else None
+        prompt_tokens = (
+            _parse_optional_token_count(usage.get("prompt_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
+        completion_tokens = (
+            _parse_optional_token_count(usage.get("completion_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
+        if prompt_tokens is not None and prompt_tokens > self.cfg.max_context_length:
+            raise PromptOverflowError(
+                f"Prompt tokens ({prompt_tokens}) exceeded max_context_length "
+                f"({self.cfg.max_context_length})"
+            )
+
+        return ChatCompletionResult(
+            message=message_obj,
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+
+    def submit_chat_result(
+        self,
+        job_id: str,
+        model_id: str,
+        message: dict[str, Any] | None = None,
+        finish_reason: str = "stop",
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        state: str = "ok",
+        fault_reason: str | None = None,
+    ) -> None:
+        url = f"{self.cfg.horde_url.rstrip('/')}/api/v2/generate/text/submit"
+        if state == "ok":
+            payload: dict[str, Any] = {
+                "id": job_id,
+                "message": message if message is not None else {"role": "assistant", "content": ""},
+                "finish_reason": finish_reason,
+                "model_id": model_id,
+                "state": "ok",
+            }
+            if prompt_tokens is not None:
+                payload["prompt_tokens"] = prompt_tokens
+            if completion_tokens is not None:
+                payload["completion_tokens"] = completion_tokens
+        else:
+            payload = {
+                "id": job_id,
+                "state": state,
+                "model_id": model_id,
+            }
+            if fault_reason:
+                payload["fault_reason"] = fault_reason
+        http_json_request(
+            url,
+            method="POST",
+            payload=payload,
+            headers=self._horde_headers,
+            timeout=30.0,
+            secret_to_mask=self.cfg.api_key,
+        )
+
+    def _submit_chat_with_retry(
+        self,
+        job_id: str,
+        model_id: str,
+        message: dict[str, Any] | None = None,
+        finish_reason: str = "stop",
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        state: str = "ok",
+        fault_reason: str | None = None,
+        max_attempts: int = DEFAULT_SUBMIT_RETRIES,
+    ) -> bool:
+        for attempt in range(1, max(1, max_attempts) + 1):
+            try:
+                self.submit_chat_result(
+                    job_id,
+                    model_id=model_id,
+                    message=message,
+                    finish_reason=finish_reason,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    state=state,
+                    fault_reason=fault_reason,
+                )
+                return True
+            except FatalAuthError as exc:
+                with self._stats_lock:
+                    if self._fatal_auth_error is None:
+                        self._fatal_auth_error = exc
+                self.request_stop()
+                self.log.error(
+                    "Fatal AI Horde auth error on chat /submit for job %s: %s",
+                    job_id,
+                    exc,
+                )
+                return False
+            except RetryableHttpError as exc:
+                if attempt < max_attempts:
+                    delay = compute_backoff_seconds(
+                        attempt,
+                        base=0.5,
+                        cap=MAX_BACKOFF_SECONDS,
+                        retry_after=exc.retry_after,
+                    )
+                    self.log.warning(
+                        "Transient error on chat /submit (%s) for job %s "
+                        "(attempt %d/%d); retrying in %.2fs: %s",
+                        state,
+                        job_id,
+                        attempt,
+                        max_attempts,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+                    continue
+                self.log.error(
+                    "Failed to submit chat (%s) for job %s after %d attempts: %s",
+                    state,
+                    job_id,
+                    max_attempts,
+                    exc,
+                )
+                return False
+            except Exception as exc:
+                self.log.error(
+                    "Non-retryable error on chat /submit (%s) for job %s: %s",
+                    state,
+                    job_id,
+                    mask_secret(str(exc), self.cfg.api_key),
+                )
+                return False
+        return False
+
     def submit_result(
         self,
         job_id: str,
@@ -708,6 +1055,93 @@ class HordeWorker:
                 return False
         return False
 
+    def _process_chat_job(self, job: dict[str, Any], t0: float) -> None:
+        job_id = str(job["id"])
+        job_model_id = str(job.get("model") or self.cfg.horde_model)
+
+        try:
+            chat_req, _seed = map_horde_chat_job_to_request(job, self.cfg)
+            chat_res = self.generate_chat_completion(chat_req)
+        except PromptOverflowError as exc:
+            self.log.warning(
+                "Chat job %s refused due to prompt overflow (%s); reporting faulted",
+                job_id,
+                mask_secret(str(exc), self.cfg.api_key),
+            )
+            with self._stats_lock:
+                self.faulted_jobs += 1
+            self._submit_chat_with_retry(
+                job_id,
+                model_id=job_model_id,
+                state="faulted",
+                fault_reason="prompt_overflow",
+                max_attempts=DEFAULT_FAULTED_SUBMIT_RETRIES,
+            )
+            return
+        except Exception as exc:
+            self.log.error(
+                "Chat job %s inference failed (%s); reporting faulted",
+                job_id,
+                mask_secret(str(exc), self.cfg.api_key),
+            )
+            with self._stats_lock:
+                self.faulted_jobs += 1
+            self._submit_chat_with_retry(
+                job_id,
+                model_id=job_model_id,
+                state="faulted",
+                max_attempts=DEFAULT_FAULTED_SUBMIT_RETRIES,
+            )
+            return
+
+        if self._submit_chat_with_retry(
+            job_id,
+            model_id=job_model_id,
+            message=chat_res.message,
+            finish_reason=chat_res.finish_reason,
+            prompt_tokens=chat_res.prompt_tokens,
+            completion_tokens=chat_res.completion_tokens,
+            state="ok",
+            max_attempts=DEFAULT_SUBMIT_RETRIES,
+        ):
+            with self._stats_lock:
+                self.completed_jobs += 1
+            elapsed = time.monotonic() - t0
+            p_toks = chat_res.prompt_tokens
+            g_toks = chat_res.completion_tokens
+            chars = len(chat_res.message.get("content") or "")
+            if p_toks is not None and g_toks is not None:
+                tok_s = g_toks / elapsed if elapsed > 0 else 0.0
+                self.log.info(
+                    "Submitted chat job %s (prompt=%dt, gen=%dt, finish=%s, chars=%d, %.2fs, %.1f tok/s)",
+                    job_id,
+                    p_toks,
+                    g_toks,
+                    chat_res.finish_reason,
+                    chars,
+                    elapsed,
+                    tok_s,
+                )
+            elif g_toks is not None:
+                tok_s = g_toks / elapsed if elapsed > 0 else 0.0
+                self.log.info(
+                    "Submitted chat job %s (gen=%dt, finish=%s, chars=%d, %.2fs, %.1f tok/s)",
+                    job_id,
+                    g_toks,
+                    chat_res.finish_reason,
+                    chars,
+                    elapsed,
+                    tok_s,
+                )
+            else:
+                self.log.info(
+                    "Submitted chat job %s (finish=%s, chars=%d, %.2fs)",
+                    job_id,
+                    chat_res.finish_reason,
+                    chars,
+                    elapsed,
+                )
+
     def _process_job(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])
         job_payload = job.get("payload")
@@ -716,6 +1150,9 @@ class HordeWorker:
 
         t0 = time.monotonic()
         try:
+            if job.get("chat") is True:
+                self._process_chat_job(job, t0)
+                return
             # Phase 1: local inference (on failure -> report faulted)
             try:
                 comp_req, seed = map_horde_job_to_completion(
@@ -890,6 +1327,18 @@ class HordeWorker:
         return exit_code
 
 
+def _parse_env_bool(env_name: str, default: bool) -> bool:
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _parse_priority_usernames(raw: list[str] | None) -> list[str]:
     if not raw:
         return []
@@ -970,6 +1419,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable <think> reasoning block in auto-chatml mode (default: --no-thinking)",
     )
     parser.add_argument(
+        "--chat-jobs",
+        action=argparse.BooleanOptionalAction,
+        default=_parse_env_bool("CHAT_JOBS", True),
+        help="Accept AI Horde Chat jobs via /v1/chat/completions (default: --chat-jobs, env: CHAT_JOBS)",
+    )
+    parser.add_argument(
+        "--prompt-jobs",
+        action=argparse.BooleanOptionalAction,
+        default=_parse_env_bool("PROMPT_JOBS", True),
+        help="Accept legacy text prompt jobs via /v1/completions (default: --prompt-jobs, env: PROMPT_JOBS)",
+    )
+    parser.add_argument(
         "--priority-usernames",
         nargs="*",
         default=None,
@@ -1020,6 +1481,15 @@ def resolve_config(
     )
     worker_name = args.worker_name or f"llm-asm-{socket.gethostname()}"
 
+    chat_jobs = bool(getattr(args, "chat_jobs", True))
+    prompt_jobs = bool(getattr(args, "prompt_jobs", True))
+    if not chat_jobs and not prompt_jobs:
+        raise ValueError("Cannot disable both --chat-jobs and --prompt-jobs")
+    if chat_jobs and ":" in horde_model:
+        raise ValueError(
+            f"Invalid --horde-model '{horde_model}': ':' is not allowed when --chat-jobs is enabled"
+        )
+
     return WorkerConfig(
         backend_url=args.backend_url.rstrip("/"),
         horde_url=args.horde_url.rstrip("/"),
@@ -1035,6 +1505,8 @@ def resolve_config(
         request_timeout=max(1.0, float(args.request_timeout)),
         prompt_format=str(args.prompt_format),
         enable_thinking=bool(args.thinking),
+        chat_jobs=chat_jobs,
+        prompt_jobs=prompt_jobs,
     )
 
 
@@ -1067,13 +1539,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logger = configure_logging(args.api_key or "", verbose=args.verbose)
 
+    if not args.chat_jobs and not args.prompt_jobs:
+        parser.error("Cannot disable both --chat-jobs and --prompt-jobs")
+
     try:
         health = fetch_backend_health(args.backend_url)
     except BackendError as exc:
         logger.error("%s", exc)
         return 1
 
-    cfg = resolve_config(args, health)
+    try:
+        cfg = resolve_config(args, health)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
 
     if args.check:
         print(json.dumps(cfg.safe_summary(), indent=2))

@@ -13,16 +13,20 @@ set -euo pipefail
 #     CTX=4096 CONC=6 ./scripts/run_horde.sh
 #   High concurrency + long context Q2 (6x8K):
 #     KV_MODE=q2 CTX=8192 CONC=6 ./scripts/run_horde.sh
+#   Chat-only mode (accept only AI Horde Chat jobs):
+#     PROMPT_JOBS=false ./scripts/run_horde.sh
 # ============================================================================
 MODEL_PATH="${MODEL_PATH:-models/nanbeige4.3/nanbeige4.3-3b-q4_0.nb4bin}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-8192}"
-CONC="${CONC:-3}"
+CONC="${CONC:-2}"
 KV_MODE="${KV_MODE:-q4}"
 WORKER_NAME="${WORKER_NAME:-lilseeker}"
 HORDE_MODEL="${HORDE_MODEL:-Nanbeige/Nanbeige4.3-3B}"
 MAX_LENGTH="${MAX_LENGTH:-512}"
 PROMPT_FORMAT="${PROMPT_FORMAT:-auto-chatml}"
+CHAT_JOBS="${CHAT_JOBS:-true}"
+PROMPT_JOBS="${PROMPT_JOBS:-true}"
 ENV_FILE="${ENV_FILE:-$HOME/.config/llm-asm/horde.env}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -124,6 +128,16 @@ else
     echo "[run_horde] llm-asm server is healthy on $HEALTH_URL" >&2
 fi
 
+CHAT_JOBS_FLAG="--chat-jobs"
+if [[ "${CHAT_JOBS,,}" == "false" || "$CHAT_JOBS" == "0" ]]; then
+    CHAT_JOBS_FLAG="--no-chat-jobs"
+fi
+
+PROMPT_JOBS_FLAG="--prompt-jobs"
+if [[ "${PROMPT_JOBS,,}" == "false" || "$PROMPT_JOBS" == "0" ]]; then
+    PROMPT_JOBS_FLAG="--no-prompt-jobs"
+fi
+
 python3 scripts/horde_worker.py \
     --backend-url "http://127.0.0.1:${PORT}" \
     --worker-name "$WORKER_NAME" \
@@ -132,4 +146,6 @@ python3 scripts/horde_worker.py \
     --max-context-length "$CTX" \
     --max-length "$MAX_LENGTH" \
     --prompt-format "$PROMPT_FORMAT" \
+    "$CHAT_JOBS_FLAG" \
+    "$PROMPT_JOBS_FLAG" \
     "$@"

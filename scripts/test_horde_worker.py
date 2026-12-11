@@ -1114,5 +1114,361 @@ class TestHordeWorker(unittest.TestCase):
         self.assertNotIn("tok/s", joined2)
         self.assertNotIn(secret, joined2)
 
+
+    def test_chat_jobs_pop_payload_and_validation(self) -> None:
+        cfg_both = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="test-key",
+            worker_name="chat-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=512,
+            max_context_length=8192,
+            threads=3,
+            chat_jobs=True,
+            prompt_jobs=True,
+        )
+        pop_both = hw.build_pop_payload(cfg_both)
+        self.assertTrue(pop_both["chat_jobs"])
+        self.assertTrue(pop_both["prompt_jobs"])
+        self.assertEqual(
+            pop_both["chat_features"], ["seed", "tools", "prompt_overflow_refused"]
+        )
+        self.assertEqual(
+            pop_both["chat_limits"], {"max_context_length": 8192, "max_length": 512}
+        )
+        self.assertEqual(pop_both["model_id"], "Nanbeige/Nanbeige4.3-3B")
+        self.assertEqual(pop_both["image_transports"], [])
+
+        # chat_jobs=True, prompt_jobs=False (chat-only mode)
+        cfg_chat_only = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="test-key",
+            worker_name="chat-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=512,
+            max_context_length=8192,
+            threads=3,
+            chat_jobs=True,
+            prompt_jobs=False,
+        )
+        pop_chat_only = hw.build_pop_payload(cfg_chat_only)
+        self.assertTrue(pop_chat_only["chat_jobs"])
+        self.assertFalse(pop_chat_only["prompt_jobs"])
+
+        # chat_jobs=False -> classic text payload without chat fields
+        cfg_text_only = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="test-key",
+            worker_name="text-worker",
+            horde_model="org/model:quant",
+            max_length=512,
+            max_context_length=8192,
+            threads=3,
+            chat_jobs=False,
+            prompt_jobs=True,
+        )
+        pop_text = hw.build_pop_payload(cfg_text_only)
+        for key in (
+            "chat_jobs",
+            "prompt_jobs",
+            "chat_features",
+            "chat_limits",
+            "model_id",
+            "image_transports",
+        ):
+            self.assertNotIn(key, pop_text)
+
+        # ':' forbidden in model_id when chat_jobs=True
+        cfg_bad_colon = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="test-key",
+            worker_name="chat-worker",
+            horde_model="org/model:q4",
+            max_length=512,
+            max_context_length=8192,
+            threads=3,
+            chat_jobs=True,
+            prompt_jobs=True,
+        )
+        with self.assertRaises(ValueError):
+            hw.build_pop_payload(cfg_bad_colon)
+
+        parser = hw.build_arg_parser()
+        health = hw.BackendHealth(model="Nanbeige/Nanbeige4.3-3B", max_seq=8192, max_slots=3)
+
+        args_colon = parser.parse_args(["--horde-model", "org/model:q4", "--chat-jobs"])
+        with self.assertRaises(ValueError):
+            hw.resolve_config(args_colon, health)
+
+        # Cannot disable both --chat-jobs and --prompt-jobs
+        args_none = parser.parse_args(["--no-chat-jobs", "--no-prompt-jobs"])
+        with self.assertRaises(ValueError):
+            hw.resolve_config(args_none, health)
+
+    def test_chat_job_full_cycle_multimodal_parts_and_tools(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-chat-key",
+            worker_name="chat-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            enable_thinking=False,
+            chat_jobs=True,
+            prompt_jobs=True,
+        )
+        worker = hw.HordeWorker(cfg)
+        captured: dict[str, object] = {}
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        chat_job = {
+            "id": "chat-job-1",
+            "chat": True,
+            "model": "Nanbeige/Nanbeige4.3-3B",
+            "payload": {
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Hello "},
+                            {"type": "text", "text": "world!"},
+                        ],
+                    },
+                ],
+                "tools": tools,
+                "max_length": 500,
+                "temperature": 0.6,
+                "top_p": 0.9,
+                "top_k": 40,
+                "rep_pen": 1.05,
+                "stop_sequence": ["A", "B", "C", "D", "E"],
+                "seed": 42,
+            },
+        }
+
+        def fake_http(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            if url.endswith("/v1/chat/completions"):
+                captured["chat_req"] = payload
+                return 200, {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "Hi there!"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 32, "completion_tokens": 5},
+                }
+            if url.endswith("/api/v2/generate/text/submit"):
+                captured["submit_req"] = payload
+                return 200, {"reward": 1.0}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            worker._slot_sem.acquire()
+            worker._process_job(chat_job)
+
+        chat_req = captured["chat_req"]
+        self.assertEqual(chat_req["model"], "Nanbeige/Nanbeige4.3-3B")
+        self.assertEqual(chat_req["messages"][0], {"role": "system", "content": "Be concise."})
+        self.assertEqual(chat_req["messages"][1], {"role": "user", "content": "Hello world!"})
+        self.assertEqual(chat_req["tools"], tools)
+        self.assertEqual(chat_req["max_tokens"], 256)
+        self.assertAlmostEqual(chat_req["temperature"], 0.6)
+        self.assertAlmostEqual(chat_req["top_p"], 0.9)
+        self.assertEqual(chat_req["top_k"], 40)
+        self.assertAlmostEqual(chat_req["repetition_penalty"], 1.05)
+        self.assertEqual(chat_req["stop"], ["A", "B", "C", "D"])
+        self.assertEqual(chat_req["seed"], 42)
+        self.assertFalse(chat_req["enable_thinking"])
+        self.assertFalse(chat_req["stream"])
+
+        submit_req = captured["submit_req"]
+        self.assertEqual(submit_req["id"], "chat-job-1")
+        self.assertEqual(submit_req["state"], "ok")
+        self.assertEqual(submit_req["message"], {"role": "assistant", "content": "Hi there!"})
+        self.assertEqual(submit_req["finish_reason"], "stop")
+        self.assertEqual(submit_req["model_id"], "Nanbeige/Nanbeige4.3-3B")
+        self.assertEqual(submit_req["prompt_tokens"], 32)
+        self.assertEqual(submit_req["completion_tokens"], 5)
+        self.assertNotIn("generation", submit_req)
+        self.assertEqual(worker.completed_jobs, 1)
+
+    def test_chat_job_tool_calls_finish_reason(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-chat-key",
+            worker_name="chat-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+        )
+        worker = hw.HordeWorker(cfg)
+        captured: dict[str, object] = {}
+
+        tool_calls = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Medellin\"}"},
+            }
+        ]
+        chat_job = {
+            "id": "chat-job-tools",
+            "chat": True,
+            "payload": {
+                "messages": [{"role": "user", "content": "Weather in Medellin?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+        }
+
+        def fake_http(url: str, *, payload=None, **_kwargs):
+            if url.endswith("/v1/chat/completions"):
+                return 200, {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": tool_calls,
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 18},
+                }
+            if url.endswith("/api/v2/generate/text/submit"):
+                captured["submit_req"] = payload
+                return 200, {"reward": 1.0}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            worker._slot_sem.acquire()
+            worker._process_job(chat_job)
+
+        submit_req = captured["submit_req"]
+        self.assertEqual(submit_req["state"], "ok")
+        self.assertEqual(submit_req["finish_reason"], "tool_calls")
+        self.assertEqual(submit_req["message"]["tool_calls"], tool_calls)
+        self.assertEqual(submit_req["model_id"], "Nanbeige/Nanbeige4.3-3B")
+        self.assertNotIn("generation", submit_req)
+
+    def test_chat_job_prompt_overflow_submits_faulted_reason(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-chat-key",
+            worker_name="chat-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=128,
+            threads=1,
+        )
+        worker = hw.HordeWorker(cfg)
+        submits: list[dict[str, object]] = []
+
+        # Case 1: Pre-check conservative overflow (never calls /v1/chat/completions)
+        huge_job = {
+            "id": "chat-overflow-pre",
+            "chat": True,
+            "model": "Nanbeige/Nanbeige4.3-3B",
+            "payload": {
+                "messages": [{"role": "user", "content": "x" * 1000}],
+            },
+        }
+
+        def fake_http_pre(url: str, *, payload=None, **_kwargs):
+            if url.endswith("/v1/chat/completions"):
+                raise AssertionError("Should not call backend when pre-check overflows")
+            submits.append(payload)
+            return 200, {}
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http_pre):
+            worker._slot_sem.acquire()
+            worker._process_job(huge_job)
+
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(
+            submits[0],
+            {
+                "id": "chat-overflow-pre",
+                "state": "faulted",
+                "model_id": "Nanbeige/Nanbeige4.3-3B",
+                "fault_reason": "prompt_overflow",
+            },
+        )
+        self.assertNotIn("message", submits[0])
+        self.assertNotIn("generation", submits[0])
+
+        # Case 2: Backend HTTP 400 context exceeded
+        job_400 = {
+            "id": "chat-overflow-400",
+            "chat": True,
+            "payload": {"messages": [{"role": "user", "content": "short"}]},
+        }
+
+        def fake_http_400(url: str, *, payload=None, **_kwargs):
+            if url.endswith("/v1/chat/completions"):
+                raise RuntimeError("HTTP 400 from http://127.0.0.1:8080/v1/chat/completions: prompt exceeds max_seq context")
+            submits.append(payload)
+            return 200, {}
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http_400):
+            worker._slot_sem.acquire()
+            worker._process_job(job_400)
+
+        self.assertEqual(len(submits), 2)
+        self.assertEqual(submits[1]["id"], "chat-overflow-400")
+        self.assertEqual(submits[1]["state"], "faulted")
+        self.assertEqual(submits[1]["fault_reason"], "prompt_overflow")
+        self.assertEqual(submits[1]["model_id"], "Nanbeige/Nanbeige4.3-3B")
+        self.assertNotIn("message", submits[1])
+        self.assertNotIn("generation", submits[1])
+
+        # Case 3: Backend returns usage.prompt_tokens > max_context_length
+        job_usage = {
+            "id": "chat-overflow-usage",
+            "chat": True,
+            "payload": {"messages": [{"role": "user", "content": "short"}]},
+        }
+
+        def fake_http_usage(url: str, *, payload=None, **_kwargs):
+            if url.endswith("/v1/chat/completions"):
+                return 200, {
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 5},
+                }
+            submits.append(payload)
+            return 200, {}
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http_usage):
+            worker._slot_sem.acquire()
+            worker._process_job(job_usage)
+
+        self.assertEqual(len(submits), 3)
+        self.assertEqual(submits[2]["id"], "chat-overflow-usage")
+        self.assertEqual(submits[2]["state"], "faulted")
+        self.assertEqual(submits[2]["fault_reason"], "prompt_overflow")
+        self.assertNotIn("message", submits[2])
+        self.assertNotIn("generation", submits[2])
+        self.assertEqual(worker.faulted_jobs, 3)
+
 if __name__ == "__main__":
     unittest.main()
