@@ -2696,7 +2696,7 @@ srv_step_active_batch:
     test    r12d, r12d
     jz      .cp_prefill_only
 
-    ; Mixed prefill + decode: toggle g_srv_phase (0 = decode, 1 = bounded prefill C_mix <= 32)
+    ; Mixed prefill + decode: toggle g_srv_phase (0 = decode, 1 = bounded prefill C_mix <= 64)
     xor     dword [rel g_srv_phase], 1
     cmp     dword [rel g_srv_phase], 0
     jne     .cp_prefill_mixed
@@ -2710,9 +2710,9 @@ srv_step_active_batch:
     jnz     .cp_mix_cap
     mov     r13d, 64
 .cp_mix_cap:
-    cmp     r13d, 32
+    cmp     r13d, 64
     jbe     .cp_run_chunk
-    mov     r13d, 32                    ; C_mix cap = 32
+    mov     r13d, 64                    ; C_mix cap = 64
     jmp     .cp_run_chunk
 
 .cp_prefill_only:

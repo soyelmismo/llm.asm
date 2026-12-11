@@ -934,19 +934,20 @@ nb4_record_layers:
     call    eng_vk_dispatch_q4_gemm
     add     rsp, 16
 
-    ; Prevent AMDGPU TDR (>10s) during long-context chunked prefill (attn_mode == 3)
+    ; Prevent AMDGPU TDR (>10s) during long-context chunked prefill (attn_mode == 3):
+    ;   start_pos <  4096: 0 mid-chunk flushes (1 submit total per chunk)
+    ;   4096 <= start_pos < 16384: 0 per-layer flushes (1 flush between loop 0 & loop 1 -> 2 submits)
+    ;   start_pos >= 16384: flush every 4 layers (layer_idx & 3 == 3)
     cmp     dword [rsp + 68], 3
     jne     .no_layer_flush
     mov     eax, [rsp + 60]             ; pos_arg
     and     eax, 0x7FFFFFFF             ; start_pos
     cmp     eax, 16384
-    jae     .do_layer_flush             ; start_pos >= 16384: flush every 1 layer
-    cmp     eax, 2048
-    jb      .no_layer_flush             ; start_pos < 2048: flush at end of loop pass
+    jb      .no_layer_flush
     mov     eax, [rsp + 80]             ; layer_idx
     and     eax, 3
     cmp     eax, 3
-    jne     .no_layer_flush             ; start_pos >= 2048: flush every 4 layers
+    jne     .no_layer_flush
 .do_layer_flush:
     mov     rdi, r12
     call    vkEndCommandBuffer wrt ..plt
@@ -988,7 +989,7 @@ nb4_record_layers:
     add     rsp, 16
 .skip_norm:
     ; Flush between loop passes (loop_idx == 0 -> loop_idx == 1) in chunked prefill
-    ; only when 4096 <= start_pos < 16384 (for >= 16384 layer 21 already flushed)
+    ; only when 4096 <= start_pos < 16384 (2 submits/chunk; < 4096 = 1 submit; >= 16384 = every 4 layers)
     cmp     dword [rsp + 68], 3
     jne     .no_loop_flush
     cmp     dword [rsp + 76], 0

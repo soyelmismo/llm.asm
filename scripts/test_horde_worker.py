@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Any
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1469,6 +1471,1144 @@ class TestHordeWorker(unittest.TestCase):
         self.assertNotIn("message", submits[2])
         self.assertNotIn("generation", submits[2])
         self.assertEqual(worker.faulted_jobs, 3)
+
+
+    def test_stream_progress_sse_throttling_flush_and_submit(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-stream-key",
+            worker_name="stream-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=1.0,
+        )
+        worker = hw.HordeWorker(cfg)
+
+        sse_lines = [
+            b": keepalive\n",
+            b"\n",
+            b'data: {"choices":[{"delta":{"reasoning_content":"Think 1."}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":" Think 2."}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"world!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":12}}\n',
+            b"data: [DONE]\n",
+        ]
+
+        # Deterministic monotonic clock:
+        # t0=100.0, last_progress_ts=100.0
+        # chunk 1: 100.2 (throttled: 0.2 < 1.0)
+        # chunk 2: 101.2 (>= 1.0 -> post seq=1, update last_progress_ts=101.2)
+        # chunk 3: 101.5 (throttled: 0.3 < 1.0)
+        # chunk 4: 101.8 (throttled: 0.6 < 1.0 -> CANNOT post in-loop; MUST wait for forced post-[DONE] flush)
+        # post-[DONE] forced flush: 101.9 -> post seq=2, update last_progress_ts=101.9
+        # elapsed: 102.0
+        clock_values = iter([100.0, 100.0, 100.2, 101.2, 101.2, 101.5, 101.8, 101.9, 101.9, 102.0, 102.0])
+        done_seen = False
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                self._lines = list(lines)
+                self._body = body
+                self.status = 200
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self.closed = True
+                return False
+
+            def __iter__(self):
+                nonlocal done_seen
+                for ln in self._lines:
+                    if b"[DONE]" in ln:
+                        done_seen = True
+                    yield ln
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        progress_calls: list[dict[str, object]] = []
+        progress_after_done: list[bool] = []
+        submit_calls: list[dict[str, object]] = []
+        backend_reqs: list[dict[str, object]] = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            if url.endswith("/v1/chat/completions"):
+                self.assertEqual(req.get_header("Accept"), "text/event-stream")
+                backend_reqs.append(body)
+                return FakeResp(sse_lines)
+            if url.endswith("/api/v2/generate/text/progress"):
+                self.assertEqual(req.get_header("Apikey"), "secret-stream-key")
+                self.assertEqual(req.get_header("Client-agent"), hw.CLIENT_AGENT)
+                self.assertEqual(req.get_header("User-agent"), hw.CLIENT_AGENT)
+                self.assertEqual(req.get_header("Content-type"), "application/json")
+                self.assertEqual(req.get_header("Accept"), "application/json")
+                progress_calls.append(body)
+                progress_after_done.append(done_seen)
+                return FakeResp([], b'{"cancelled": false}')
+            if url.endswith("/api/v2/generate/text/submit"):
+                submit_calls.append(body)
+                return FakeResp([], b'{"reward": 1.0}')
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        job = {
+            "id": "stream-job-1",
+            "chat": True,
+            "model": "Nanbeige/Nanbeige4.3-3B",
+            "payload": {
+                "messages": [{"role": "user", "content": "Say hello"}],
+                "stream_progress": True,
+            },
+        }
+
+        with (
+            unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+            unittest.mock.patch.object(hw.time, "monotonic", side_effect=lambda: next(clock_values)),
+            self.assertLogs(worker.log, level="INFO") as cm,
+        ):
+            worker._slot_sem.acquire()
+            worker._process_job(job)
+
+        self.assertEqual(len(backend_reqs), 1)
+        self.assertTrue(backend_reqs[0]["stream"])
+
+        # seq=1 posted in-loop (before [DONE]), seq=2 posted ONLY by forced post-[DONE] flush
+        self.assertEqual(progress_after_done, [False, True])
+        self.assertEqual(
+            progress_calls,
+            [
+                {
+                    "id": "stream-job-1",
+                    "seq": 1,
+                    "delta": {"reasoning_content": "Think 1. Think 2."},
+                },
+                {
+                    "id": "stream-job-1",
+                    "seq": 2,
+                    "delta": {"content": "Hello world!"},
+                },
+            ],
+        )
+
+        self.assertEqual(len(submit_calls), 1)
+        sub = submit_calls[0]
+        self.assertEqual(sub["id"], "stream-job-1")
+        self.assertEqual(sub["state"], "ok")
+        self.assertEqual(sub["finish_reason"], "stop")
+        self.assertEqual(sub["prompt_tokens"], 42)
+        self.assertEqual(sub["completion_tokens"], 12)
+        self.assertEqual(
+            sub["message"],
+            {
+                "role": "assistant",
+                "content": "Hello world!",
+                "reasoning_content": "Think 1. Think 2.",
+            },
+        )
+        self.assertNotIn("generation", sub)
+        self.assertIn("progress=2", "\n".join(cm.output))
+        self.assertEqual(worker.completed_jobs, 1)
+
+    def test_stream_progress_false_or_absent_uses_non_streaming_route(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+        )
+        worker = hw.HordeWorker(cfg)
+        seen_urls: list[str] = []
+        seen_streams: list[bool] = []
+
+        def fake_http(url: str, *, payload=None, **_kwargs):
+            seen_urls.append(url)
+            if url.endswith("/v1/chat/completions"):
+                seen_streams.append(bool(payload.get("stream")))
+                return 200, {
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                }
+            return 200, {"reward": 1.0}
+
+        with unittest.mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            for sp_val in (False, None):
+                payload = {"messages": [{"role": "user", "content": "hi"}]}
+                if sp_val is not None:
+                    payload["stream_progress"] = sp_val
+                worker._slot_sem.acquire()
+                worker._process_job({"id": f"job-ns-{sp_val}", "chat": True, "payload": payload})
+
+        self.assertEqual(seen_streams, [False, False])
+        self.assertFalse(any(u.endswith("/progress") for u in seen_urls))
+        self.assertEqual(worker.completed_jobs, 2)
+
+    def test_stream_progress_cancelled_200_stops_stream_and_skips_submit(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        lines_yielded = 0
+        resp_closed = False
+
+        class TrackingSSEResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                nonlocal resp_closed
+                resp_closed = True
+                return False
+
+            def __iter__(self):
+                nonlocal lines_yielded
+                for ln in (
+                    b'data: {"choices":[{"delta":{"content":"Part 1"}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"Part 2"}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"Part 3"}}]}\n',
+                    b"data: [DONE]\n",
+                ):
+                    lines_yielded += 1
+                    yield ln
+
+        class FakeOkResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        submit_called = False
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal submit_called
+            if req.full_url.endswith("/v1/chat/completions"):
+                return TrackingSSEResp()
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                return FakeOkResp(b'{"cancelled": true}')
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submit_called = True
+                return FakeOkResp(b"{}")
+            raise AssertionError(req.full_url)
+
+        with (
+            unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+            self.assertLogs(worker.log, level="INFO") as cm,
+        ):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-cancel-200",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        self.assertEqual(lines_yielded, 1)
+        self.assertTrue(resp_closed)
+        self.assertFalse(submit_called)
+        self.assertEqual(worker.completed_jobs, 0)
+        self.assertEqual(worker.faulted_jobs, 0)
+        self.assertIn("cancelled", "\n".join(cm.output).lower())
+
+    def test_stream_progress_404_chat_job_aborted_stops_stream_and_skips_submit(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        lines_yielded = 0
+        resp_closed = False
+        submit_called = False
+
+        class TrackingSSEResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                nonlocal resp_closed
+                resp_closed = True
+                return False
+
+            def __iter__(self):
+                nonlocal lines_yielded
+                for ln in (
+                    b'data: {"choices":[{"delta":{"content":"First"}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"Second"}}]}\n',
+                    b"data: [DONE]\n",
+                ):
+                    lines_yielded += 1
+                    yield ln
+
+        class FakeSubmitResp:
+            def __init__(self, body: bytes = b"{}") -> None:
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal submit_called
+            if req.full_url.endswith("/v1/chat/completions"):
+                return TrackingSSEResp()
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    404,
+                    "Not Found",
+                    hdrs={},
+                    fp=io.BytesIO(b'{"rc":"ChatJobAborted","message":"aborted"}'),
+                )
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submit_called = True
+                return FakeSubmitResp()
+            raise AssertionError(req.full_url)
+
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-aborted-404",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        self.assertEqual(lines_yielded, 1)
+        self.assertTrue(resp_closed)
+        self.assertFalse(submit_called)
+        self.assertEqual(worker.completed_jobs, 0)
+        self.assertEqual(worker.faulted_jobs, 0)
+
+    def test_stream_progress_not_streaming_404_and_413_degrade_to_submit(self) -> None:
+        for err_status, err_rc in (
+            (404, "ChatProgressNotStreaming"),
+            (413, "ChatProgressCapReached"),
+        ):
+            cfg = hw.WorkerConfig(
+                backend_url="http://127.0.0.1:8080",
+                horde_url="https://aihorde.net",
+                api_key="secret-key",
+                worker_name="w",
+                horde_model="Nanbeige/Nanbeige4.3-3B",
+                max_length=256,
+                max_context_length=8192,
+                threads=1,
+                progress_interval=0.0,
+            )
+            worker = hw.HordeWorker(cfg)
+            progress_count = 0
+            submits: list[dict[str, object]] = []
+
+            class FakeResp:
+                def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                    self._lines = lines
+                    self._body = body
+                    self.status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def __iter__(self):
+                    return iter(self._lines)
+
+                def getcode(self) -> int:
+                    return self.status
+
+                def read(self) -> bytes:
+                    return self._body
+
+            def fake_urlopen(req, timeout=None):
+                nonlocal progress_count
+                if req.full_url.endswith("/v1/chat/completions"):
+                    return FakeResp(
+                        [
+                            b'data: {"choices":[{"delta":{"content":"A"}}]}\n',
+                            b'data: {"choices":[{"delta":{"content":"B"}}]}\n',
+                            b'data: {"choices":[{"delta":{"content":"C"},"finish_reason":"stop"}]}\n',
+                            b"data: [DONE]\n",
+                        ]
+                    )
+                if req.full_url.endswith("/api/v2/generate/text/progress"):
+                    progress_count += 1
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        err_status,
+                        "Error",
+                        hdrs={},
+                        fp=io.BytesIO(json.dumps({"rc": err_rc}).encode("utf-8")),
+                    )
+                if req.full_url.endswith("/api/v2/generate/text/submit"):
+                    submits.append(json.loads(req.data.decode("utf-8")))
+                    return FakeResp([], b'{"reward": 1.0}')
+                raise AssertionError(req.full_url)
+
+            with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                worker._slot_sem.acquire()
+                worker._process_job(
+                    {
+                        "id": f"job-degrade-{err_status}",
+                        "chat": True,
+                        "payload": {
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream_progress": True,
+                        },
+                    }
+                )
+
+            self.assertEqual(progress_count, 1)
+            self.assertEqual(len(submits), 1)
+            self.assertEqual(submits[0]["state"], "ok")
+            self.assertEqual(submits[0]["message"]["content"], "ABC")
+            self.assertEqual(worker.completed_jobs, 1)
+
+    def test_stream_progress_503_and_network_error_retry_same_seq_then_degrade(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        progress_attempts: list[dict[str, object]] = []
+        submits: list[dict[str, object]] = []
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                self._lines = lines
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        # First call returns 503, retry returns URLError -> disables progress cleanly and still submits!
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/v1/chat/completions"):
+                return FakeResp(
+                    [
+                        b'data: {"choices":[{"delta":{"content":"Chunk1"}}]}\n',
+                        b'data: {"choices":[{"delta":{"content":"Chunk2"},"finish_reason":"stop"}]}\n',
+                        b"data: [DONE]\n",
+                    ]
+                )
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                progress_attempts.append(json.loads(req.data.decode("utf-8")))
+                if len(progress_attempts) == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        503,
+                        "Service Unavailable",
+                        hdrs={},
+                        fp=io.BytesIO(b"busy"),
+                    )
+                raise urllib.error.URLError("connection reset")
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submits.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"reward": 1.0}')
+            raise AssertionError(req.full_url)
+
+        with (
+            unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+            unittest.mock.patch.object(hw.time, "sleep", return_value=None),
+        ):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-503-retry",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        # Exactly 2 attempts (initial + 1 retry) with identical seq=1 and delta, then disabled
+        self.assertEqual(len(progress_attempts), 2)
+        self.assertEqual(progress_attempts[0], progress_attempts[1])
+        self.assertEqual(progress_attempts[0]["seq"], 1)
+        self.assertEqual(progress_attempts[0]["delta"], {"content": "Chunk1"})
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["state"], "ok")
+        self.assertEqual(submits[0]["message"]["content"], "Chunk1Chunk2")
+        self.assertEqual(worker.completed_jobs, 1)
+        self.assertEqual(worker.faulted_jobs, 0)
+
+    def test_stream_progress_tool_calls_never_sent_in_progress_and_assembled_in_submit(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        progress_calls: list[dict[str, object]] = []
+        submits: list[dict[str, object]] = []
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                self._lines = lines
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        sse_lines = [
+            b"data: "
+            + json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_9",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_",
+                                            "arguments": '{"city":',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            + b"\n",
+            b"data: "
+            + json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {
+                                            "name": "weather",
+                                            "arguments": '"Bello"}',
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 14},
+                }
+            ).encode("utf-8")
+            + b"\n",
+            b"data: [DONE]\n",
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/v1/chat/completions"):
+                return FakeResp(sse_lines)
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                progress_calls.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"cancelled": false}')
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submits.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"reward": 1.0}')
+            raise AssertionError(req.full_url)
+
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-stream-tools",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "Weather in Bello?"}],
+                        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        # No text/reasoning delta -> /progress must NEVER be called with empty delta or tool_calls
+        self.assertEqual(progress_calls, [])
+        self.assertEqual(len(submits), 1)
+        sub = submits[0]
+        self.assertEqual(sub["state"], "ok")
+        self.assertEqual(sub["finish_reason"], "tool_calls")
+        self.assertEqual(
+            sub["message"]["tool_calls"],
+            [
+                {
+                    "id": "call_9",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city":"Bello"}',
+                    },
+                }
+            ],
+        )
+
+    def test_stream_progress_prompt_overflow_submits_faulted_reason(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=128,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        submits: list[dict[str, object]] = []
+
+        class FakeResp:
+            def __init__(self, body: bytes = b"{}") -> None:
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/v1/chat/completions"):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    hdrs={},
+                    fp=io.BytesIO(b'{"error":"prompt exceeds max_seq context length"}'),
+                )
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submits.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp()
+            raise AssertionError(req.full_url)
+
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-stream-overflow",
+                    "chat": True,
+                    "model": "Nanbeige/Nanbeige4.3-3B",
+                    "payload": {
+                        "messages": [{"role": "user", "content": "too many tokens"}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(
+            submits[0],
+            {
+                "id": "job-stream-overflow",
+                "state": "faulted",
+                "model_id": "Nanbeige/Nanbeige4.3-3B",
+                "fault_reason": "prompt_overflow",
+            },
+        )
+        self.assertEqual(worker.faulted_jobs, 1)
+
+
+    def test_stream_progress_mixed_reasoning_content_and_tool_calls(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        progress_calls: list[dict[str, object]] = []
+        submits: list[dict[str, object]] = []
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                self._lines = lines
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        sse_lines = [
+            b"data: "
+            + json.dumps({"choices": [{"delta": {"reasoning_content": "Need weather."}}]}).encode("utf-8")
+            + b"\n",
+            b"data: "
+            + json.dumps({"choices": [{"delta": {"content": "Checking..."}}]}).encode("utf-8")
+            + b"\n",
+            b"data: "
+            + json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_mix_1",
+                                        "type": "function",
+                                        "function": {"name": "get_", "arguments": '{"city":'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            + b"\n",
+            b"data: "
+            + json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"name": "weather", "arguments": '"Bello"}'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 20},
+                }
+            ).encode("utf-8")
+            + b"\n",
+            b"data: [DONE]\n",
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/v1/chat/completions"):
+                return FakeResp(sse_lines)
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                progress_calls.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"cancelled": false}')
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submits.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"reward": 1.0}')
+            raise AssertionError(req.full_url)
+
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-mixed-tools",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "Weather?"}],
+                        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        self.assertEqual(
+            progress_calls,
+            [
+                {"id": "job-mixed-tools", "seq": 1, "delta": {"reasoning_content": "Need weather."}},
+                {"id": "job-mixed-tools", "seq": 2, "delta": {"content": "Checking..."}},
+            ],
+        )
+        for pc in progress_calls:
+            self.assertNotIn("tool_calls", pc["delta"])
+            self.assertTrue(bool(pc["delta"]))
+
+        self.assertEqual(len(submits), 1)
+        sub = submits[0]
+        self.assertEqual(sub["state"], "ok")
+        self.assertEqual(sub["finish_reason"], "tool_calls")
+        self.assertEqual(sub["message"]["reasoning_content"], "Need weather.")
+        self.assertEqual(sub["message"]["content"], "Checking...")
+        self.assertEqual(
+            sub["message"]["tool_calls"],
+            [
+                {
+                    "id": "call_mix_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city":"Bello"}'},
+                }
+            ],
+        )
+
+    def test_stream_progress_final_chunk_empty_choices_with_usage(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-key",
+            worker_name="w",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=256,
+            max_context_length=8192,
+            threads=1,
+            progress_interval=0.0,
+        )
+        worker = hw.HordeWorker(cfg)
+        progress_calls: list[dict[str, object]] = []
+        submits: list[dict[str, object]] = []
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                self._lines = lines
+                self._body = body
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self) -> bytes:
+                return self._body
+
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]}\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":77,"completion_tokens":19}}\n',
+            b"data: [DONE]\n",
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/v1/chat/completions"):
+                return FakeResp(sse_lines)
+            if req.full_url.endswith("/api/v2/generate/text/progress"):
+                progress_calls.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"cancelled": false}')
+            if req.full_url.endswith("/api/v2/generate/text/submit"):
+                submits.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp([], b'{"reward": 1.0}')
+            raise AssertionError(req.full_url)
+
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-empty-choices-usage",
+                    "chat": True,
+                    "payload": {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream_progress": True,
+                    },
+                }
+            )
+
+        self.assertEqual(
+            progress_calls,
+            [{"id": "job-empty-choices-usage", "seq": 1, "delta": {"content": "Done."}}],
+        )
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["prompt_tokens"], 77)
+        self.assertEqual(submits[0]["completion_tokens"], 19)
+        self.assertEqual(submits[0]["message"]["content"], "Done.")
+        self.assertEqual(worker.completed_jobs, 1)
+
+    def test_stream_progress_cancelled_during_final_forced_flush_skips_submit(self) -> None:
+        for mode in ("200_cancelled", "404_aborted"):
+            cfg = hw.WorkerConfig(
+                backend_url="http://127.0.0.1:8080",
+                horde_url="https://aihorde.net",
+                api_key="secret-key",
+                worker_name="w",
+                horde_model="Nanbeige/Nanbeige4.3-3B",
+                max_length=256,
+                max_context_length=8192,
+                threads=1,
+                progress_interval=10.0,
+            )
+            worker = hw.HordeWorker(cfg)
+            done_seen = False
+            progress_on_flush = False
+            submit_called = False
+
+            class FakeResp:
+                def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                    self._lines = lines
+                    self._body = body
+                    self.status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def __iter__(self):
+                    nonlocal done_seen
+                    for ln in self._lines:
+                        if b"[DONE]" in ln:
+                            done_seen = True
+                        yield ln
+
+                def getcode(self) -> int:
+                    return self.status
+
+                def read(self) -> bytes:
+                    return self._body
+
+            sse_lines = [
+                b'data: {"choices":[{"delta":{"content":"Buffered text"},"finish_reason":"stop"}]}\n',
+                b"data: [DONE]\n",
+            ]
+
+            def fake_urlopen(req, timeout=None):
+                nonlocal progress_on_flush, submit_called
+                if req.full_url.endswith("/v1/chat/completions"):
+                    return FakeResp(sse_lines)
+                if req.full_url.endswith("/api/v2/generate/text/progress"):
+                    progress_on_flush = done_seen
+                    if mode == "200_cancelled":
+                        return FakeResp([], b'{"cancelled": true}')
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        404,
+                        "Not Found",
+                        hdrs={},
+                        fp=io.BytesIO(b'{"rc":"ChatJobAborted"}'),
+                    )
+                if req.full_url.endswith("/api/v2/generate/text/submit"):
+                    submit_called = True
+                    return FakeResp([], b"{}")
+                raise AssertionError(req.full_url)
+
+            with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                worker._slot_sem.acquire()
+                worker._process_job(
+                    {
+                        "id": f"job-final-cancel-{mode}",
+                        "chat": True,
+                        "payload": {
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream_progress": True,
+                        },
+                    }
+                )
+
+            self.assertTrue(progress_on_flush)
+            self.assertFalse(submit_called)
+            self.assertEqual(worker.completed_jobs, 0)
+            self.assertEqual(worker.faulted_jobs, 0)
+
+    def test_stream_progress_transient_retry_succeeds_and_advances_seq(self) -> None:
+        for err_kind in ("503", "urlerror"):
+            cfg = hw.WorkerConfig(
+                backend_url="http://127.0.0.1:8080",
+                horde_url="https://aihorde.net",
+                api_key="secret-key",
+                worker_name="w",
+                horde_model="Nanbeige/Nanbeige4.3-3B",
+                max_length=256,
+                max_context_length=8192,
+                threads=1,
+                progress_interval=0.0,
+            )
+            worker = hw.HordeWorker(cfg)
+            progress_attempts: list[dict[str, object]] = []
+            submits: list[dict[str, object]] = []
+
+            class FakeResp:
+                def __init__(self, lines: list[bytes], body: bytes = b"") -> None:
+                    self._lines = lines
+                    self._body = body
+                    self.status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def __iter__(self):
+                    return iter(self._lines)
+
+                def getcode(self) -> int:
+                    return self.status
+
+                def read(self) -> bytes:
+                    return self._body
+
+            def fake_urlopen(req, timeout=None):
+                if req.full_url.endswith("/v1/chat/completions"):
+                    return FakeResp(
+                        [
+                            b'data: {"choices":[{"delta":{"content":"First "}}]}\n',
+                            b'data: {"choices":[{"delta":{"content":"Second"},"finish_reason":"stop"}]}\n',
+                            b"data: [DONE]\n",
+                        ]
+                    )
+                if req.full_url.endswith("/api/v2/generate/text/progress"):
+                    payload = json.loads(req.data.decode("utf-8"))
+                    progress_attempts.append(payload)
+                    if len(progress_attempts) == 1:
+                        if err_kind == "503":
+                            raise urllib.error.HTTPError(
+                                req.full_url,
+                                503,
+                                "Service Unavailable",
+                                hdrs={},
+                                fp=io.BytesIO(b"busy"),
+                            )
+                        raise urllib.error.URLError("temporary reset")
+                    return FakeResp([], b'{"cancelled": false}')
+                if req.full_url.endswith("/api/v2/generate/text/submit"):
+                    submits.append(json.loads(req.data.decode("utf-8")))
+                    return FakeResp([], b'{"reward": 1.0}')
+                raise AssertionError(req.full_url)
+
+            with (
+                unittest.mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+                unittest.mock.patch.object(hw.time, "sleep", return_value=None),
+            ):
+                worker._slot_sem.acquire()
+                worker._process_job(
+                    {
+                        "id": f"job-retry-ok-{err_kind}",
+                        "chat": True,
+                        "payload": {
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream_progress": True,
+                        },
+                    }
+                )
+
+            # Attempt 1 (failed) + Attempt 2 (retry succeeded, same seq=1 & delta) + Attempt 3 (seq=2)
+            self.assertEqual(len(progress_attempts), 3)
+            self.assertEqual(progress_attempts[0], progress_attempts[1])
+            self.assertEqual(progress_attempts[0]["seq"], 1)
+            self.assertEqual(progress_attempts[0]["delta"], {"content": "First "})
+            self.assertEqual(progress_attempts[2]["seq"], 2)
+            self.assertEqual(progress_attempts[2]["delta"], {"content": "Second"})
+            self.assertEqual(len(submits), 1)
+            self.assertEqual(submits[0]["message"]["content"], "First Second")
+            self.assertEqual(worker.completed_jobs, 1)
 
 if __name__ == "__main__":
     unittest.main()

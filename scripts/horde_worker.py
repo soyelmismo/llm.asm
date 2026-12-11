@@ -37,6 +37,17 @@ CHATML_STOPS = ("<|im_end|>", "<|endoftext|>")
 CHAT_FEATURES = ("seed", "tools", "prompt_overflow_refused")
 VALID_CHAT_FINISH_REASONS = frozenset({"stop", "length", "tool_calls"})
 OVERFLOW_CHARS_PER_TOKEN_UPPER = 5
+DEFAULT_PROGRESS_INTERVAL = 1.0
+DEFAULT_PROGRESS_RETRY_DELAY = 0.5
+_OVERFLOW_ERROR_KEYWORDS = (
+    "context",
+    "overflow",
+    "too long",
+    "exceed",
+    "max_seq",
+    "max_context",
+    "prompt",
+)
 _KOBOLD_TAG_RE = re.compile(r"(\{\{\[(?:INPUT|OUTPUT)\]\}\})")
 _CHAT_ROLE_LINE_RE = re.compile(
     r"^[ \t]*(User|Human|You|KoboldAI|Assistant|AI|Bot)[ \t]*(?::[ \t]*(.*)|[ \t]*)$",
@@ -93,6 +104,8 @@ class ChatCompletionResult:
     finish_reason: str = "stop"
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cancelled: bool = False
+    progress_posts: int = 0
 
 
 def _parse_optional_token_count(value: Any) -> int | None:
@@ -126,6 +139,7 @@ class WorkerConfig:
     enable_thinking: bool = False
     chat_jobs: bool = True
     prompt_jobs: bool = True
+    progress_interval: float = DEFAULT_PROGRESS_INTERVAL
 
     def safe_summary(self) -> dict[str, Any]:
         return {
@@ -777,6 +791,317 @@ class HordeWorker:
             completion_tokens=completion_tokens,
         )
 
+    @staticmethod
+    def _is_overflow_error_text(msg: str) -> bool:
+        msg_lower = msg.lower()
+        return "http 400" in msg_lower and any(
+            kw in msg_lower for kw in _OVERFLOW_ERROR_KEYWORDS
+        )
+
+    def post_chat_progress(
+        self,
+        job_id: str,
+        seq: int,
+        delta: dict[str, str],
+        retry_delay: float = DEFAULT_PROGRESS_RETRY_DELAY,
+    ) -> str:
+        """POST /api/v2/generate/text/progress.
+
+        Returns one of: "ok", "cancelled", "disable".
+        Never raises: transient failures retry once with the same seq/delta,
+        then degrade cleanly to "disable" so the job still finishes via /submit.
+        """
+        if not delta:
+            return "ok"
+        url = f"{self.cfg.horde_url.rstrip('/')}/api/v2/generate/text/progress"
+        payload = {"id": job_id, "seq": seq, "delta": delta}
+        data = json.dumps(payload).encode("utf-8")
+        headers = dict(self._horde_headers)
+
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url, data=data, headers=headers, method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    body: dict[str, Any] = {}
+                    if raw_body.strip():
+                        try:
+                            parsed = json.loads(raw_body)
+                            if isinstance(parsed, dict):
+                                body = parsed
+                        except json.JSONDecodeError:
+                            body = {}
+                    if body.get("cancelled") is True:
+                        return "cancelled"
+                    return "ok"
+            except urllib.error.HTTPError as exc:
+                try:
+                    status = int(exc.code)
+                    try:
+                        err_body = exc.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        err_body = ""
+                finally:
+                    exc.close()
+                rc = ""
+                if err_body.strip():
+                    try:
+                        err_json = json.loads(err_body)
+                        if isinstance(err_json, dict):
+                            rc = str(err_json.get("rc") or "")
+                    except json.JSONDecodeError:
+                        rc = ""
+                if status == 404 and rc == "ChatJobAborted":
+                    return "cancelled"
+                if status == 429 or status >= 500:
+                    if attempt == 0:
+                        if retry_delay > 0:
+                            time.sleep(retry_delay)
+                        continue
+                    self.log.warning(
+                        "Progress HTTP %d for job %s (seq=%d) persisted after retry; disabling progress",
+                        status,
+                        job_id,
+                        seq,
+                    )
+                    return "disable"
+                self.log.debug(
+                    "Disabling progress for job %s (HTTP %d, rc=%s)",
+                    job_id,
+                    status,
+                    rc or "<none>",
+                )
+                return "disable"
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt == 0:
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    continue
+                self.log.warning(
+                    "Progress network error for job %s (seq=%d) persisted after retry (%s); disabling progress",
+                    job_id,
+                    seq,
+                    mask_secret(str(exc), self.cfg.api_key),
+                )
+                return "disable"
+            except Exception as exc:
+                self.log.warning(
+                    "Unexpected progress error for job %s (%s); disabling progress",
+                    job_id,
+                    mask_secret(str(exc), self.cfg.api_key),
+                )
+                return "disable"
+        return "disable"
+
+    def generate_chat_completion_stream(
+        self, job_id: str, req_payload: dict[str, Any]
+    ) -> ChatCompletionResult:
+        url = f"{self.cfg.backend_url.rstrip('/')}/v1/chat/completions"
+        stream_req = dict(req_payload)
+        stream_req["stream"] = True
+        data = json.dumps(stream_req).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": CLIENT_AGENT,
+        }
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+
+        full_content_parts: list[str] = []
+        full_reasoning_parts: list[str] = []
+        pending_content_parts: list[str] = []
+        pending_reasoning_parts: list[str] = []
+        tool_calls_map: dict[int, dict[str, Any]] = {}
+        finish_reason_raw = ""
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
+
+        progress_enabled = True
+        seq = 1
+        progress_posts = 0
+        cancelled = False
+        last_progress_ts = time.monotonic()
+        interval = max(0.0, float(self.cfg.progress_interval))
+
+        def _flush_progress(force: bool = False) -> bool:
+            nonlocal progress_enabled, seq, progress_posts, cancelled, last_progress_ts
+            if not progress_enabled:
+                return False
+            delta: dict[str, str] = {}
+            c_chunk = "".join(pending_content_parts)
+            r_chunk = "".join(pending_reasoning_parts)
+            if c_chunk:
+                delta["content"] = c_chunk
+            if r_chunk:
+                delta["reasoning_content"] = r_chunk
+            if not delta:
+                return False
+            now = time.monotonic()
+            if not force and (now - last_progress_ts) < interval:
+                return False
+            outcome = self.post_chat_progress(job_id, seq, delta)
+            if outcome == "ok":
+                seq += 1
+                progress_posts += 1
+                last_progress_ts = time.monotonic()
+                pending_content_parts.clear()
+                pending_reasoning_parts.clear()
+                return False
+            if outcome == "cancelled":
+                cancelled = True
+                progress_enabled = False
+                return True
+            progress_enabled = False
+            pending_content_parts.clear()
+            pending_reasoning_parts.clear()
+            return False
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.cfg.request_timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        pt = _parse_optional_token_count(usage.get("prompt_tokens"))
+                        ct = _parse_optional_token_count(usage.get("completion_tokens"))
+                        if pt is not None:
+                            prompt_tokens = pt
+                        if ct is not None:
+                            completion_tokens = ct
+
+                    choices = chunk.get("choices")
+                    if isinstance(choices, list) and choices:
+                        choice0 = choices[0]
+                        if isinstance(choice0, dict):
+                            fr = choice0.get("finish_reason")
+                            if isinstance(fr, str) and fr.strip():
+                                finish_reason_raw = fr.strip().lower()
+                            delta_obj = choice0.get("delta")
+                            if isinstance(delta_obj, dict):
+                                c_val = delta_obj.get("content")
+                                if isinstance(c_val, str) and c_val:
+                                    full_content_parts.append(c_val)
+                                    pending_content_parts.append(c_val)
+                                r_val = delta_obj.get("reasoning_content")
+                                if isinstance(r_val, str) and r_val:
+                                    full_reasoning_parts.append(r_val)
+                                    pending_reasoning_parts.append(r_val)
+                                tc_list = delta_obj.get("tool_calls")
+                                if isinstance(tc_list, list):
+                                    for tc in tc_list:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        raw_idx = tc.get("index")
+                                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                                            tc_idx = raw_idx
+                                        else:
+                                            tc_idx = len(tool_calls_map)
+                                        entry = tool_calls_map.setdefault(
+                                            tc_idx,
+                                            {
+                                                "id": "",
+                                                "type": "function",
+                                                "function": {"name": "", "arguments": ""},
+                                            },
+                                        )
+                                        if isinstance(tc.get("id"), str) and tc["id"]:
+                                            entry["id"] = tc["id"]
+                                        if isinstance(tc.get("type"), str) and tc["type"]:
+                                            entry["type"] = tc["type"]
+                                        fn = tc.get("function")
+                                        if isinstance(fn, dict):
+                                            if isinstance(fn.get("name"), str) and fn["name"]:
+                                                entry["function"]["name"] += fn["name"]
+                                            if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                                entry["function"]["arguments"] += fn["arguments"]
+
+                    if _flush_progress(force=False):
+                        break
+        except urllib.error.HTTPError as exc:
+            try:
+                status = int(exc.code)
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = ""
+                err_body = mask_secret(err_body, self.cfg.api_key)[:300]
+            finally:
+                exc.close()
+            msg = f"HTTP {status} from {mask_secret(url, self.cfg.api_key)}: {err_body}"
+            if self._is_overflow_error_text(msg):
+                raise PromptOverflowError(msg) from None
+            raise BackendError(msg) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise BackendError(
+                f"Network error calling {mask_secret(url, self.cfg.api_key)}: "
+                f"{mask_secret(str(exc), self.cfg.api_key)}"
+            ) from None
+
+        if not cancelled:
+            _flush_progress(force=True)
+
+        full_content = "".join(full_content_parts)
+        full_reasoning = "".join(full_reasoning_parts)
+
+        if cancelled:
+            return ChatCompletionResult(
+                message={"role": "assistant", "content": full_content},
+                finish_reason="stop",
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cancelled=True,
+                progress_posts=progress_posts,
+            )
+
+        if prompt_tokens is not None and prompt_tokens > self.cfg.max_context_length:
+            raise PromptOverflowError(
+                f"Prompt tokens ({prompt_tokens}) exceeded max_context_length "
+                f"({self.cfg.max_context_length})"
+            )
+
+        message_obj: dict[str, Any] = {
+            "role": "assistant",
+            "content": full_content,
+        }
+        if full_reasoning:
+            message_obj["reasoning_content"] = full_reasoning
+        if tool_calls_map:
+            message_obj["tool_calls"] = [
+                tool_calls_map[k] for k in sorted(tool_calls_map)
+            ]
+
+        if finish_reason_raw in VALID_CHAT_FINISH_REASONS:
+            finish_reason = finish_reason_raw
+        elif message_obj.get("tool_calls"):
+            finish_reason = "tool_calls"
+        else:
+            finish_reason = "stop"
+
+        return ChatCompletionResult(
+            message=message_obj,
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cancelled=False,
+            progress_posts=progress_posts,
+        )
+
     def generate_chat_completion(
         self, req_payload: dict[str, Any]
     ) -> ChatCompletionResult:
@@ -790,19 +1115,7 @@ class HordeWorker:
                 secret_to_mask=self.cfg.api_key,
             )
         except Exception as exc:
-            msg_lower = str(exc).lower()
-            if "http 400" in msg_lower and any(
-                kw in msg_lower
-                for kw in (
-                    "context",
-                    "overflow",
-                    "too long",
-                    "exceed",
-                    "max_seq",
-                    "max_context",
-                    "prompt",
-                )
-            ):
+            if self._is_overflow_error_text(str(exc)):
                 raise PromptOverflowError(str(exc)) from exc
             raise BackendError(str(exc)) from exc
 
@@ -820,6 +1133,8 @@ class HordeWorker:
             "role": role,
             "content": "" if raw_content is None else str(raw_content),
         }
+        if isinstance(raw_msg.get("reasoning_content"), str) and raw_msg["reasoning_content"]:
+            message_obj["reasoning_content"] = raw_msg["reasoning_content"]
         if isinstance(raw_msg.get("tool_calls"), list) and raw_msg["tool_calls"]:
             message_obj["tool_calls"] = raw_msg["tool_calls"]
 
@@ -1058,10 +1373,15 @@ class HordeWorker:
     def _process_chat_job(self, job: dict[str, Any], t0: float) -> None:
         job_id = str(job["id"])
         job_model_id = str(job.get("model") or self.cfg.horde_model)
+        job_payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+        stream_progress = job_payload.get("stream_progress") is True
 
         try:
             chat_req, _seed = map_horde_chat_job_to_request(job, self.cfg)
-            chat_res = self.generate_chat_completion(chat_req)
+            if stream_progress:
+                chat_res = self.generate_chat_completion_stream(job_id, chat_req)
+            else:
+                chat_res = self.generate_chat_completion(chat_req)
         except PromptOverflowError as exc:
             self.log.warning(
                 "Chat job %s refused due to prompt overflow (%s); reporting faulted",
@@ -1094,6 +1414,15 @@ class HordeWorker:
             )
             return
 
+        if chat_res.cancelled:
+            self.log.info(
+                "Chat job %s cancelled by AI Horde (progress=%d, %.2fs); skipping /submit",
+                job_id,
+                chat_res.progress_posts,
+                time.monotonic() - t0,
+            )
+            return
+
         if self._submit_chat_with_retry(
             job_id,
             model_id=job_model_id,
@@ -1110,35 +1439,43 @@ class HordeWorker:
             p_toks = chat_res.prompt_tokens
             g_toks = chat_res.completion_tokens
             chars = len(chat_res.message.get("content") or "")
+            prog_suffix = (
+                f", progress={chat_res.progress_posts}"
+                if chat_res.progress_posts > 0
+                else ""
+            )
             if p_toks is not None and g_toks is not None:
                 tok_s = g_toks / elapsed if elapsed > 0 else 0.0
                 self.log.info(
-                    "Submitted chat job %s (prompt=%dt, gen=%dt, finish=%s, chars=%d, %.2fs, %.1f tok/s)",
+                    "Submitted chat job %s (prompt=%dt, gen=%dt, finish=%s, chars=%d%s, %.2fs, %.1f tok/s)",
                     job_id,
                     p_toks,
                     g_toks,
                     chat_res.finish_reason,
                     chars,
+                    prog_suffix,
                     elapsed,
                     tok_s,
                 )
             elif g_toks is not None:
                 tok_s = g_toks / elapsed if elapsed > 0 else 0.0
                 self.log.info(
-                    "Submitted chat job %s (gen=%dt, finish=%s, chars=%d, %.2fs, %.1f tok/s)",
+                    "Submitted chat job %s (gen=%dt, finish=%s, chars=%d%s, %.2fs, %.1f tok/s)",
                     job_id,
                     g_toks,
                     chat_res.finish_reason,
                     chars,
+                    prog_suffix,
                     elapsed,
                     tok_s,
                 )
             else:
                 self.log.info(
-                    "Submitted chat job %s (finish=%s, chars=%d, %.2fs)",
+                    "Submitted chat job %s (finish=%s, chars=%d%s, %.2fs)",
                     job_id,
                     chat_res.finish_reason,
                     chars,
+                    prog_suffix,
                     elapsed,
                 )
 
