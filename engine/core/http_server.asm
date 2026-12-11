@@ -2227,6 +2227,32 @@ srv_emit_sse_text_token:
     ret
 
 ; ============================================================================
+; Internal: void srv_emit_sse_keepalive(Conn *c [rdi])
+; Emits ": keepalive\n\n" SSE comment and flushes socket (no-op if CONN_FREE).
+; ============================================================================
+srv_emit_sse_keepalive:
+    push    rbx                         ; 1 push (8) + ret (8) = 16 -> 16B aligned
+    mov     rbx, rdi
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .ka_done
+
+    mov     rdi, [rbx + CONN_RESP_BUF]
+    test    rdi, rdi
+    jz      .ka_done
+    mov     rsi, [rbx + CONN_RESP_LEN]
+    mov     edx, SERVE_RESP_BUF_CAP
+    lea     rcx, [rel s_sse_keepalive]
+    mov     r8d, S_SSE_KEEPALIVE_LEN
+    call    buf_append_bytes
+    mov     [rbx + CONN_RESP_LEN], rax
+
+    mov     rdi, rbx
+    call    srv_flush_conn
+.ka_done:
+    pop     rbx
+    ret
+
+; ============================================================================
 ; Internal: const char *srv_finish_reason_cstr(uint32 reason [edi]) -> rax
 ; ============================================================================
 srv_finish_reason_cstr:
@@ -2780,8 +2806,14 @@ srv_step_active_batch:
     mov     [rbp + SLOT_LAST_TICK], rax
 
     cmp     dword [rsp + 24], 0         ; was this the final prefill chunk?
+    jne     .cp_final_chunk
+    cmp     dword [rbx + CONN_PARSED + SREQ_STREAM], 0
     je      .done
+    mov     rdi, rbx
+    call    srv_emit_sse_keepalive
+    jmp     .done
 
+.cp_final_chunk:
     cmp     dword [rsp + 24], 2
     jne     .cp_tok0_ready
 
@@ -2987,7 +3019,36 @@ srv_step_active_batch:
     jmp     .after_step_batch
 
 .do_sampling_batch:
-    ; Per-slot B=1 execution so sampling slots get full logits via need_logits=2
+    ; Single batched GPU step with need_logits = 2 (FP32 logits for all B slots)
+    mov     rax, [rel g_srv_ops]
+    lea     rdi, [rel g_srv_batch_toks]
+    lea     rsi, [rel g_srv_batch_seqs]
+    lea     rdx, [rel g_srv_batch_poss]
+    mov     ecx, r12d                   ; B
+    mov     r8d, 2                      ; need_logits = 2 (batched FP32 readback)
+    lea     r9,  [rel g_srv_batch_out]
+    call    qword [rax + SERVE_OPS_FN_STEP_BATCH]
+    test    rax, rax
+    js      .step_err
+
+    ; Fetch base pointer to contiguous B * vocab FP32 logits buffer once
+    mov     rax, [rel g_srv_ops]
+    call    qword [rax + SERVE_OPS_FN_GET_LOGITS]
+    test    rax, rax
+    jnz     .samp_have_logits
+
+    ; Defensive fallback if backend returned NULL: zero out g_srv_batch_out[0..B-1]
+    xor     ecx, ecx
+    lea     rdx, [rel g_srv_batch_out]
+.samp_null_lp:
+    cmp     ecx, r12d
+    jae     .after_step_batch
+    mov     dword [rdx + rcx * 4], 0
+    inc     ecx
+    jmp     .samp_null_lp
+
+.samp_have_logits:
+    mov     r15, rax                    ; r15 = float *logits_base
     xor     r14d, r14d
 .samp_lp:
     cmp     r14d, r12d
@@ -3003,50 +3064,21 @@ srv_step_active_batch:
     add     rax, [rel g_srv_conns]
     mov     rbx, rax                    ; rbx = Conn*
 
-    ; Check if this entry produces a decode token (pos + 1 >= prompt_tok_len)
+    ; Skip legacy mid-prefill entries (pos + 1 < prompt_tok_len)
     lea     rax, [rel g_srv_batch_poss]
     mov     eax, [rax + r14 * 4]
     inc     rax
-    xor     r8d, r8d                    ; default need_logits = 0 (mid-prefill)
     cmp     rax, [rbx + CONN_PROMPT_TOK_LEN]
-    jb      .samp_run_step
-    mov     r8d, 1                      ; greedy decode
-    movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
-    ucomiss xmm0, [rel f32_srv_zero]
-    ja      .samp_need_full
-    movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
-    ucomiss xmm0, [rel f32_srv_one]
-    jbe     .samp_run_step
-.samp_need_full:
-    mov     r8d, 2                      ; full logits for CPU sampling
-.samp_run_step:
-    mov     [rsp + 28], r8d             ; save need_logits for this entry
-    lea     rdi, [rel g_srv_batch_toks]
-    lea     rdi, [rdi + r14 * 4]
-    lea     rsi, [rel g_srv_batch_seqs]
-    lea     rsi, [rsi + r14 * 4]
-    lea     rdx, [rel g_srv_batch_poss]
-    lea     rdx, [rdx + r14 * 4]
-    mov     ecx, 1                      ; B = 1
-    lea     r9,  [rel g_srv_batch_out]
-    lea     r9,  [r9 + r14 * 4]
-    mov     rax, [rel g_srv_ops]
-    call    qword [rax + SERVE_OPS_FN_STEP_BATCH]
-    test    rax, rax
-    js      .step_err
+    jb      .samp_next
 
-    cmp     dword [rsp + 28], 2
-    jne     .samp_next
-
+    ; Compute logits_i = logits_base + r14 * vocab * 4
     mov     rax, [rel g_srv_ops]
-    call    qword [rax + SERVE_OPS_FN_GET_LOGITS]
-    test    rax, rax
-    jnz     .samp_got_logits
-    lea     rdx, [rel g_srv_batch_out]
-    mov     dword [rdx + r14 * 4], 0
-    jmp     .samp_next
-.samp_got_logits:
-    mov     r15, rax                    ; r15 = float *logits
+    mov     rsi, [rax + SERVE_OPS_VOCAB_SIZE]
+    mov     rax, r14
+    imul    rax, rsi
+    shl     rax, 2
+    add     rax, r15                    ; rax = float *logits_i
+    mov     [rsp + 24], rax             ; save logits_i across apply_rep_penalty_f32
 
     ; Apply repetition_penalty if rep_pen > 1.0f and SLOT_RECENT_CNT > 0
     movss   xmm0, [rbx + CONN_PARSED + SREQ_REP_PENALTY]
@@ -3055,21 +3087,20 @@ srv_step_active_batch:
     mov     ecx, [rbp + SLOT_RECENT_CNT]
     test    ecx, ecx
     jz      .samp_top_p
-    mov     rdi, r15
-    mov     rax, [rel g_srv_ops]
-    mov     rsi, [rax + SERVE_OPS_VOCAB_SIZE]
+    mov     rdi, rax                    ; logits_i
+    ; rsi = vocab (already loaded above)
     lea     rdx, [rbp + SLOT_RECENT_TOKS]
     call    apply_rep_penalty_f32
 
 .samp_top_p:
-    mov     rdi, r15                    ; logits
+    mov     rdi, [rsp + 24]             ; logits_i
     mov     rsi, [rel g_srv_probs_buf]  ; probs scratch
     mov     rax, [rel g_srv_ops]
     mov     rdx, [rax + SERVE_OPS_VOCAB_SIZE]
     movss   xmm0, [rbx + CONN_PARSED + SREQ_TEMPERATURE]
     movss   xmm1, [rbx + CONN_PARSED + SREQ_TOP_P]
     lea     rcx, [rbp + SLOT_RNG_STATE]
-    call    sample_top_p
+    call    sample_top_p                ; delegates to argmax_f32 if temp <= 0.0f
     lea     rdx, [rel g_srv_batch_out]
     mov     [rdx + r14 * 4], eax
 
@@ -3170,10 +3201,11 @@ srv_step_active_batch:
     jnz     .fin_stop
 
     ; Stream token immediately if stream == 1 and has_tools == 0
+    ; (if stream == 1 and has_tools != 0, emit SSE keepalive every 16 tokens)
     cmp     dword [rbx + CONN_PARSED + SREQ_STREAM], 0
     je      .chk_len
     cmp     dword [rbx + CONN_PARSED + SREQ_HAS_TOOLS], 0
-    jne     .chk_len
+    jne     .chk_tools_keepalive
     mov     rsi, [rsp + 0]
     mov     rdx, [rsp + 8]
     test    rsi, rsi
@@ -3182,6 +3214,15 @@ srv_step_active_batch:
     jz      .chk_len
     mov     rdi, rbx
     call    srv_emit_sse_text_token
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .proc_next
+    jmp     .chk_len
+
+.chk_tools_keepalive:
+    test    qword [rbp + SLOT_GEN_COUNT], 15
+    jnz     .chk_len
+    mov     rdi, rbx
+    call    srv_emit_sse_keepalive
     cmp     dword [rbx + CONN_STATE], CONN_FREE
     je      .proc_next
 
@@ -4029,6 +4070,9 @@ s_sse_headers:      db "HTTP/1.1 200 OK", 13, 10
                     db "Cache-Control: no-cache", 13, 10
                     db "Access-Control-Allow-Origin: *", 13, 10
                     db "Connection: close", 13, 10, 13, 10, 0
+
+s_sse_keepalive:    db ": keepalive", 10, 10
+S_SSE_KEEPALIVE_LEN equ 13
 
 s_err_400_body:     db '{"error":{"message":"invalid request","type":"invalid_request_error"}}'
 s_err_400_body_end:

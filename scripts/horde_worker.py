@@ -74,6 +74,23 @@ class BackendHealth:
 
 
 @dataclass(frozen=True)
+class CompletionResult:
+    text: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+def _parse_optional_token_count(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     backend_url: str
     horde_url: str
@@ -567,7 +584,7 @@ class HordeWorker:
             return None
         return body
 
-    def generate_completion(self, completion_req: dict[str, Any]) -> str:
+    def generate_completion(self, completion_req: dict[str, Any]) -> CompletionResult:
         url = f"{self.cfg.backend_url.rstrip('/')}/v1/completions"
         try:
             _, body = http_json_request(
@@ -588,8 +605,23 @@ class HordeWorker:
             raise BackendError("Backend /v1/completions choice missing 'text'")
         text = str(first["text"])
         if self.cfg.prompt_format == "auto-chatml":
-            return strip_residual_chatml_suffix(text)
-        return text
+            text = strip_residual_chatml_suffix(text)
+        usage = body.get("usage") if isinstance(body, dict) else None
+        prompt_tokens = (
+            _parse_optional_token_count(usage.get("prompt_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
+        completion_tokens = (
+            _parse_optional_token_count(usage.get("completion_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
+        return CompletionResult(
+            text=text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
 
     def submit_result(
         self,
@@ -692,7 +724,8 @@ class HordeWorker:
                     prompt_format=self.cfg.prompt_format,
                     enable_thinking=self.cfg.enable_thinking,
                 )
-                text = self.generate_completion(comp_req)
+                comp_res = self.generate_completion(comp_req)
+                text = comp_res.text
             except Exception as exc:
                 self.log.error(
                     "Job %s inference failed (%s); reporting faulted",
@@ -719,12 +752,45 @@ class HordeWorker:
             ):
                 with self._stats_lock:
                     self.completed_jobs += 1
-                self.log.info(
-                    "Submitted job %s (chars=%d, %.2fs)",
-                    job_id,
-                    len(text),
-                    time.monotonic() - t0,
-                )
+                elapsed = time.monotonic() - t0
+                p_toks = comp_res.prompt_tokens
+                g_toks = comp_res.completion_tokens
+                if p_toks is not None and g_toks is not None:
+                    tok_s = g_toks / elapsed if elapsed > 0 else 0.0
+                    self.log.info(
+                        "Submitted job %s (prompt=%dt, gen=%dt, chars=%d, %.2fs, %.1f tok/s)",
+                        job_id,
+                        p_toks,
+                        g_toks,
+                        len(text),
+                        elapsed,
+                        tok_s,
+                    )
+                elif g_toks is not None:
+                    tok_s = g_toks / elapsed if elapsed > 0 else 0.0
+                    self.log.info(
+                        "Submitted job %s (gen=%dt, chars=%d, %.2fs, %.1f tok/s)",
+                        job_id,
+                        g_toks,
+                        len(text),
+                        elapsed,
+                        tok_s,
+                    )
+                elif p_toks is not None:
+                    self.log.info(
+                        "Submitted job %s (prompt=%dt, chars=%d, %.2fs)",
+                        job_id,
+                        p_toks,
+                        len(text),
+                        elapsed,
+                    )
+                else:
+                    self.log.info(
+                        "Submitted job %s (chars=%d, %.2fs)",
+                        job_id,
+                        len(text),
+                        elapsed,
+                    )
         finally:
             self._slot_sem.release()
 

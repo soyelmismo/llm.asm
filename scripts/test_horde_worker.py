@@ -1036,7 +1036,7 @@ class TestHordeWorker(unittest.TestCase):
                 prompt_format="auto-chatml",
             )
             w_chatml = hw.HordeWorker(cfg_chatml)
-            self.assertEqual(w_chatml.generate_completion({"prompt": "hi"}), "Hola mundo")
+            self.assertEqual(w_chatml.generate_completion({"prompt": "hi"}).text, "Hola mundo")
 
             cfg_raw = hw.WorkerConfig(
                 backend_url="http://127.0.0.1:8080",
@@ -1050,7 +1050,69 @@ class TestHordeWorker(unittest.TestCase):
                 prompt_format="raw",
             )
             w_raw = hw.HordeWorker(cfg_raw)
-            self.assertEqual(w_raw.generate_completion({"prompt": "hi"}), raw_text)
+            self.assertEqual(w_raw.generate_completion({"prompt": "hi"}).text, raw_text)
+
+
+    def test_process_job_logs_usage_telemetry_without_apikey_leak(self) -> None:
+        secret = "SUPER_SECRET_TELEMETRY_KEY_999"
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key=secret,
+            worker_name="telemetry-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_context_length=8192,
+            max_length=256,
+            threads=1,
+            prompt_format="auto-chatml",
+        )
+        worker = hw.HordeWorker(cfg)
+
+        def fake_http_with_usage(url: str, **_kwargs):
+            if url.endswith("/v1/completions"):
+                return 200, {
+                    "choices": [{"text": "Respuesta de prueba<|im_end|>"}],
+                    "usage": {"prompt_tokens": 1240, "completion_tokens": 180},
+                }
+            return 200, {"reward": 1.0}
+
+        with unittest.mock.patch.object(
+            hw, "http_json_request", side_effect=fake_http_with_usage
+        ):
+            with self.assertLogs(worker.log, level="INFO") as cm:
+                worker._slot_sem.acquire()
+                worker._process_job(
+                    {"id": "job-tel-1", "payload": {"prompt": "hola", "max_length": 64}}
+                )
+
+        joined = "\n".join(cm.output)
+        self.assertIn("Submitted job job-tel-1", joined)
+        self.assertIn("prompt=1240t", joined)
+        self.assertIn("gen=180t", joined)
+        self.assertIn("chars=19", joined)
+        self.assertIn("tok/s", joined)
+        self.assertNotIn(secret, joined)
+
+        # Fallback when backend omits usage
+        def fake_http_no_usage(url: str, **_kwargs):
+            if url.endswith("/v1/completions"):
+                return 200, {"choices": [{"text": "Sin usage"}]}
+            return 200, {"reward": 1.0}
+
+        with unittest.mock.patch.object(
+            hw, "http_json_request", side_effect=fake_http_no_usage
+        ):
+            with self.assertLogs(worker.log, level="INFO") as cm2:
+                worker._slot_sem.acquire()
+                worker._process_job(
+                    {"id": "job-tel-2", "payload": {"prompt": "hola", "max_length": 64}}
+                )
+
+        joined2 = "\n".join(cm2.output)
+        self.assertIn("Submitted job job-tel-2 (chars=9,", joined2)
+        self.assertNotIn("prompt=", joined2)
+        self.assertNotIn("tok/s", joined2)
+        self.assertNotIn(secret, joined2)
 
 if __name__ == "__main__":
     unittest.main()

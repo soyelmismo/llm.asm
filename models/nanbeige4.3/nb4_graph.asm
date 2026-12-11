@@ -493,9 +493,12 @@ nb4_vk_init:
     test    rax, rax
     jnz     .err_free
 
-    ; 6b. Allocate mapped logits_buf (649 KiB) for optional B=1 FP32 readback (need_logits==2)
+    ; 6b. Allocate mapped logits_buf (conc * vocab * 4 B, host-visible) for batched FP32 readback (need_logits==2)
+    mov     eax, [rbx + NB4S_VOCAB_SIZE]
+    shl     rax, 2                      ; vocab * 4 bytes (zero-extended)
+    imul    rax, [rbx + NB4S_CONC]      ; conc * vocab * 4 bytes
     mov     rdi, rbx
-    mov     rsi, NB4_LOGITS_BUF_BYTES
+    mov     rsi, rax
     mov     edx, VK_BUFFER_USAGE_TRANSFER_DST_BIT
     lea     rcx, [rbx + NB4S_LOGITS_BUF]
     lea     r8,  [rbx + NB4S_LOGITS_MEM]
@@ -1038,15 +1041,15 @@ nb4_vk_step_batch:
 
     lea     rbx, [rel g_nb4]
     mov     r12d, ecx                   ; B
-    ; Normalize need_logits: 0 = none, 2 = FP32 readback (only when B == 1), else 1 = greedy argmax
+    ; Normalize need_logits: 0 = none, 2 = FP32 readback (1 <= B <= NB4S_CONC), else 1 = greedy argmax
     xor     r13d, r13d
     test    r8d, r8d
     jz      .nl_ok
     mov     r13d, 1
     cmp     r8d, 2
     jne     .nl_ok
-    cmp     r12d, 1
-    jne     .nl_ok
+    cmp     r12, [rbx + NB4S_CONC]
+    ja      .nl_ok
     mov     r13d, 2
 .nl_ok:
     mov     r14, r9                     ; out_toks
@@ -1176,7 +1179,7 @@ nb4_vk_step_batch:
     ; Optional LM head:
     ;   r13d == 0: none
     ;   r13d == 1: fast-path greedy GPU lmhead_argmax
-    ;   r13d == 2: B == 1 FP32 logits via Q4 GEMM -> NB4_ARENA_QKV -> NB4S_LOGITS_BUF
+    ;   r13d == 2: batched FP32 logits via chunked Q4 GEMM (c <= 6) -> NB4_ARENA_QKV -> NB4S_LOGITS_BUF
     test    r13d, r13d
     jz      .end_cmd
     cmp     r13d, 2
@@ -1195,14 +1198,30 @@ nb4_vk_step_batch:
     jmp     .end_cmd
 
 .lmhead_fp32_logits:
+    ; Batched FP32 logits in chunks of c = min(rem, 6) (6 * 166,144 = 996,864 <= 1,048,576 floats in NB4_ARENA_QKV)
+    xor     r15d, r15d                  ; done = 0
+.lmhead_fp32_lp:
+    mov     eax, r12d
+    sub     eax, r15d                   ; rem = B - done
+    cmp     eax, 6
+    jbe     .lmhead_chunk_ok
+    mov     eax, 6                      ; c = min(rem, 6)
+.lmhead_chunk_ok:
+    mov     [rsp + 32], eax             ; save c
+
+    ; x_off = NB4_ARENA_HIDDEN + done * NB4_DIM
+    mov     edx, r15d
+    imul    edx, NB4_DIM
+    add     edx, NB4_ARENA_HIDDEN
+
     mov     rdi, [rbx + NB4S_CMD_MAIN]
     mov     esi, [rbx + NB4S_W_LM_HEAD]
-    mov     edx, NB4_ARENA_HIDDEN
-    mov     ecx, NB4_ARENA_QKV
+    ; edx = x_off
+    mov     ecx, NB4_ARENA_QKV          ; y_off
     mov     r8d, [rbx + NB4S_VOCAB_SIZE]
     mov     r9d, NB4_DIM
     sub     rsp, 16
-    mov     dword [rsp], 1              ; B = 1
+    mov     [rsp], eax                  ; B = c
     call    eng_vk_dispatch_q4_gemm
     add     rsp, 16
 
@@ -1213,14 +1232,33 @@ nb4_vk_step_batch:
     mov     r8d, VK_ACCESS_TRANSFER_READ_BIT
     call    vkrt_barrier
 
+    ; Copy c * vocab * 4 bytes -> NB4S_LOGITS_BUF at dst_off = done * vocab * 4
+    mov     eax, [rbx + NB4S_VOCAB_SIZE]
+    shl     rax, 2                      ; vocab * 4 bytes (u64)
+    mov     r8, r15                     ; done (zero-extended u64)
+    imul    r8, rax                     ; dst_off = done * vocab * 4
+    mov     r9d, [rsp + 32]             ; c (zero-extended u64)
+    imul    r9, rax                     ; size = c * vocab * 4
+
     mov     rdi, [rbx + NB4S_CMD_MAIN]
     mov     rsi, [rbx + NB4S_ARENA_BUF]
     mov     rdx, NB4_ARENA_QKV * 4
     mov     rcx, [rbx + NB4S_LOGITS_BUF]
-    xor     r8d, r8d                    ; dst_off = 0
-    mov     r9d, [rbx + NB4S_VOCAB_SIZE]
-    shl     r9, 2                       ; vocab * 4 bytes (664,576 B)
+    ; r8 = dst_off, r9 = size
     call    eng_vk_cmd_copy
+
+    add     r15d, [rsp + 32]            ; done += c
+    cmp     r15d, r12d
+    jae     .end_cmd
+
+    ; More chunks remain (B > 6): wait for transfer read before overwriting NB4_ARENA_QKV
+    mov     rdi, [rbx + NB4S_CMD_MAIN]
+    mov     esi, VK_PIPELINE_STAGE_TRANSFER_BIT
+    mov     edx, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    mov     ecx, VK_ACCESS_TRANSFER_READ_BIT
+    mov     r8d, VK_ACCESS_SHADER_WRITE_BIT
+    call    vkrt_barrier
+    jmp     .lmhead_fp32_lp
 
 .end_cmd:
     mov     rdi, [rbx + NB4S_CMD_MAIN]
