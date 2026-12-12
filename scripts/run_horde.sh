@@ -7,10 +7,12 @@ set -euo pipefail
 # Extra CLI flags (e.g. --check, --once, --nsfw, --thinking) are forwarded to horde_worker.py.
 #
 # Recommended VRAM profiles (RX 470 4 GiB, Nanbeige4.3-3B Q4_0):
-#   Default (Q4 3x8K = 1,188 MiB, 100% VRAM, max quality):
-#     KV_MODE=q4 CTX=8192 CONC=3 ./scripts/run_horde.sh
+#   Default (Q2 2x8K = 395 MiB, 100% VRAM without GTT spillover):
+#     KV_MODE=q2 CTX=8192 CONC=2 ./scripts/run_horde.sh
+#   Optional Q4 (dedicated GPU without desktop, 2x8K = 791 MiB):
+#     KV_MODE=q4 CTX=8192 CONC=2 ./scripts/run_horde.sh
 #   High concurrency Q4 (6x4K):
-#     CTX=4096 CONC=6 ./scripts/run_horde.sh
+#     KV_MODE=q4 CTX=4096 CONC=6 ./scripts/run_horde.sh
 #   High concurrency + long context Q2 (6x8K):
 #     KV_MODE=q2 CTX=8192 CONC=6 ./scripts/run_horde.sh
 #   Chat-only mode (accept only AI Horde Chat jobs):
@@ -20,7 +22,7 @@ MODEL_PATH="${MODEL_PATH:-models/nanbeige4.3/nanbeige4.3-3b-q4_0.nb4bin}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-8192}"
 CONC="${CONC:-2}"
-KV_MODE="${KV_MODE:-q4}"
+KV_MODE="${KV_MODE:-q2}"
 WORKER_NAME="${WORKER_NAME:-lilseeker}"
 HORDE_MODEL="${HORDE_MODEL:-Nanbeige/Nanbeige4.3-3B}"
 MAX_LENGTH="${MAX_LENGTH:-1024}"
