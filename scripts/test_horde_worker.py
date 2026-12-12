@@ -2610,5 +2610,600 @@ class TestHordeWorker(unittest.TestCase):
             self.assertEqual(submits[0]["message"]["content"], "First Second")
             self.assertEqual(worker.completed_jobs, 1)
 
+    def test_truncate_prompt_left_boundaries_and_edge_cases(self) -> None:
+        # Empty prompt and no-op when already within target_chars
+        self.assertEqual(hw.truncate_prompt_left("", 100), "")
+        self.assertEqual(hw.truncate_prompt_left("", 0), "")
+        self.assertEqual(hw.truncate_prompt_left("short prompt", 100), "short prompt")
+        self.assertEqual(hw.truncate_prompt_left("exact", 5), "exact")
+
+        # target_chars <= 0 never returns empty for non-empty prompt
+        self.assertEqual(hw.truncate_prompt_left("abcdef", 0), "f")
+        self.assertEqual(hw.truncate_prompt_left("abcdef", -10), "f")
+
+        # Clean snap on newline inside snap_window (target_chars=48 -> snap_window=4, '\n' at idx 3)
+        prompt_nl = ("A" * 50) + "halfword\nSecond line content here that is kept intact"
+        res_nl = hw.truncate_prompt_left(prompt_nl, 48)
+        self.assertTrue(res_nl.startswith("Second line content"))
+        self.assertLessEqual(len(res_nl), 48)
+
+        # Clean snap on space when no newline in snap_window (target_chars=44 -> snap_window=4, ' ' at idx 3)
+        prompt_sp = ("X" * 40) + "brokenword clean start of the remaining prompt text"
+        res_sp = hw.truncate_prompt_left(prompt_sp, 44)
+        self.assertTrue(res_sp.startswith("clean start"))
+        self.assertLessEqual(len(res_sp), 44)
+
+        # No spaces or newlines -> returns exact tail
+        no_ws = "a" * 100 + "Z" * 20
+        res_no_ws = hw.truncate_prompt_left(no_ws, 30)
+        self.assertEqual(res_no_ws, no_ws[-30:])
+        self.assertEqual(len(res_no_ws), 30)
+
+        # target_chars=1 never returns empty, even if last char is space or newline
+        self.assertEqual(hw.truncate_prompt_left("hello world", 1), "d")
+        self.assertEqual(hw.truncate_prompt_left("hello ", 1), " ")
+        self.assertEqual(hw.truncate_prompt_left("hello\n", 1), "\n")
+
+        # Trailing whitespace after delimiter falls back to non-empty tail
+        self.assertEqual(hw.truncate_prompt_left("prefix   ", 3), "   ")
+
+    def test_legacy_completion_overflow_pretrim_and_adaptive_retry_preserves_chatml(self) -> None:
+        # max_context_length=64 -> pretrim=384 chars, retry_jump=192 chars
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-trunc-key",
+            worker_name="trunc-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=64,
+            threads=1,
+            prompt_format="auto-chatml",
+            enable_thinking=False,
+        )
+        logger, log_buf = self._make_logger("secret-trunc-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        # Huge prompt (1200+ chars) with lines so pre-trim + adaptive retries both trigger
+        lines = [f"Line {i:03d}: some roleplay context words here." for i in range(40)]
+        raw_prompt = "\n".join(lines) + "\nFinal user question?"
+        original_payload = {
+            "prompt": raw_prompt,
+            "max_length": 32,
+            "seed": 12345,
+        }
+        payload_snapshot = dict(original_payload)
+
+        seen_prompts: list[str] = []
+        submits: list[dict[str, Any]] = []
+
+        def fake_http(url: str, *, payload=None, **_kwargs):
+            if url.endswith("/v1/completions"):
+                prompt_sent = payload["prompt"]
+                seen_prompts.append(prompt_sent)
+                # Verify auto-chatml wrapper is intact on every attempt
+                self.assertIn("<|im_start|>user\n", prompt_sent)
+                self.assertIn(
+                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                    prompt_sent,
+                )
+                # Succeed only once inner prompt is <= 120 chars (wrapped <= 200)
+                if len(prompt_sent) > 200:
+                    raise RuntimeError(
+                        "HTTP 400 from http://127.0.0.1:8080/v1/completions: prompt exceeds max_seq context"
+                    )
+                return 200, {
+                    "choices": [{"text": "Recovered answer!<|im_end|>"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 5},
+                }
+            if url.endswith("/api/v2/generate/text/submit"):
+                submits.append(payload)
+                return 200, {"reward": 1.0}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            worker._slot_sem.acquire()
+            worker._process_job({"id": "job-overflow-ok", "payload": original_payload})
+
+        # Original job_payload was not mutated
+        self.assertEqual(original_payload, payload_snapshot)
+
+        # Pre-trim reduced first attempt well below original len(raw_prompt)
+        self.assertGreaterEqual(len(seen_prompts), 3)
+        self.assertLess(len(seen_prompts[0]), len(raw_prompt))
+        # Each subsequent attempt strictly shrunk the prompt
+        for prev_p, next_p in zip(seen_prompts, seen_prompts[1:]):
+            self.assertLess(len(next_p), len(prev_p))
+        # Tail of the user prompt is preserved
+        self.assertIn("Final user question?", seen_prompts[-1])
+
+        # Submitted as state="ok" with 0 faulted jobs
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["id"], "job-overflow-ok")
+        self.assertEqual(submits[0]["state"], "ok")
+        self.assertEqual(submits[0]["generation"], "Recovered answer!")
+        self.assertEqual(submits[0]["seed"], "12345")
+        self.assertEqual(worker.completed_jobs, 1)
+        self.assertEqual(worker.faulted_jobs, 0)
+
+        joined_logs = "\n".join(log_buf.messages)
+        self.assertIn("WARNING", joined_logs)
+        self.assertIn("left-truncating prompt", joined_logs)
+
+    def test_legacy_completion_non_overflow_error_does_not_retry_and_faults_immediately(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-500-key",
+            worker_name="w-500",
+            horde_model="m",
+            max_length=64,
+            max_context_length=128,
+            threads=1,
+            prompt_format="auto-chatml",
+        )
+        logger, _ = self._make_logger("secret-500-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        backend_calls = 0
+        submits: list[dict[str, Any]] = []
+
+        def fake_http(url: str, *, payload=None, **_kwargs):
+            nonlocal backend_calls
+            if url.endswith("/v1/completions"):
+                backend_calls += 1
+                raise hw.RetryableHttpError(
+                    "HTTP 500 from http://127.0.0.1:8080/v1/completions: internal server error",
+                    status_code=500,
+                )
+            if url.endswith("/api/v2/generate/text/submit"):
+                submits.append(payload)
+                return 200, {"reward": 0}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-500-noretry",
+                    "payload": {"prompt": "Some long prompt " * 20, "max_length": 32},
+                }
+            )
+
+        self.assertEqual(backend_calls, 1)
+        self.assertEqual(worker.completed_jobs, 0)
+        self.assertEqual(worker.faulted_jobs, 1)
+        self.assertEqual(
+            submits,
+            [{"id": "job-500-noretry", "generation": "", "state": "faulted"}],
+        )
+
+    def test_http_json_request_403_worker_maintenance_vs_fatal_auth(self) -> None:
+        cases: list[tuple[int, bytes, type[Exception], bool | None]] = [
+            (
+                403,
+                json.dumps(
+                    {
+                        "rc": "WorkerMaintenance",
+                        "message": "Your worker is in maintenance mode because it was dropping too many jobs.",
+                    }
+                ).encode("utf-8"),
+                hw.WorkerMaintenanceError,
+                True,
+            ),
+            (
+                403,
+                json.dumps(
+                    {
+                        "rc": "WorkerMaintenance",
+                        "message": "Worker is currently in maintenance mode.",
+                    }
+                ).encode("utf-8"),
+                hw.WorkerMaintenanceError,
+                False,
+            ),
+            (
+                403,
+                b"Plain text: worker put in Maintenance Mode by owner",
+                hw.WorkerMaintenanceError,
+                False,
+            ),
+            (
+                403,
+                json.dumps({"rc": "InvalidAPIKey", "message": "Forbidden"}).encode("utf-8"),
+                hw.FatalAuthError,
+                None,
+            ),
+            (
+                401,
+                json.dumps({"rc": "InvalidAPIKey", "message": "Unauthorized"}).encode("utf-8"),
+                hw.FatalAuthError,
+                None,
+            ),
+        ]
+
+        # Confirm WorkerMaintenanceError does NOT inherit from FatalAuthError
+        self.assertFalse(issubclass(hw.WorkerMaintenanceError, hw.FatalAuthError))
+
+        for status_code, body_bytes, expected_exc, expected_auto in cases:
+            def _make_urlopen(code: int, raw: bytes):
+                def _fake_urlopen(req, timeout=None):
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        code,
+                        "Err",
+                        hdrs={},
+                        fp=io.BytesIO(raw),
+                    )
+                return _fake_urlopen
+
+            with mock.patch.object(
+                urllib.request, "urlopen", side_effect=_make_urlopen(status_code, body_bytes)
+            ):
+                with self.assertRaises(expected_exc) as ctx:
+                    hw.http_json_request("https://aihorde.net/api/v2/generate/text/pop", method="POST")
+                if expected_auto is not None:
+                    self.assertIsInstance(ctx.exception, hw.WorkerMaintenanceError)
+                    self.assertNotIsInstance(ctx.exception, hw.FatalAuthError)
+                    self.assertIs(ctx.exception.auto_triggered, expected_auto)
+
+    def test_run_survives_auto_maintenance_clears_with_rate_limit_and_resumes_jobs(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-maint-key",
+            worker_name="my-target-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=4096,
+            threads=1,
+            poll_interval=0.01,
+            prompt_format="raw",
+        )
+        logger, log_buf = self._make_logger("secret-maint-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        pop_count = 0
+        put_calls: list[tuple[str, dict[str, Any]]] = []
+        find_user_calls = 0
+        submits: list[dict[str, Any]] = []
+        wait_delays: list[float] = []
+
+        # Monotonic clock:
+        # hit 1 clear at t=1000.0 (allowed -> PUT #1)
+        # hit 2 clear at t=1100.0 (only 100s since last < 300s cooldown -> skipped!)
+        # hit 3 clear at t=1400.0 (400s since t=1000 -> allowed -> PUT #2)
+        clock_seq = iter([1000.0, 1100.0, 1400.0, 1405.0, 1406.0, 1407.0, 1408.0])
+
+        def fake_http(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            nonlocal pop_count, find_user_calls
+            if url.endswith("/api/v2/generate/text/pop"):
+                pop_count += 1
+                if pop_count <= 3:
+                    raise hw.WorkerMaintenanceError(
+                        "HTTP 403: WorkerMaintenance dropping too many jobs",
+                        auto_triggered=True,
+                    )
+                if pop_count == 4:
+                    return 200, {
+                        "id": "job-after-maint",
+                        "payload": {"prompt": "hello", "max_length": 16, "seed": 77},
+                    }
+                worker.request_stop()
+                return 200, {"id": None}
+            if url.endswith("/api/v2/find_user"):
+                find_user_calls += 1
+                return 200, {"worker_ids": ["wid-other", "wid-target"]}
+            if url.endswith("/api/v2/workers/wid-other") and method == "GET":
+                return 200, {"id": "wid-other", "name": "some-other-worker"}
+            if url.endswith("/api/v2/workers/wid-target") and method == "GET":
+                return 200, {"id": "wid-target", "name": "my-target-worker"}
+            if url.endswith("/api/v2/workers/wid-target") and method == "PUT":
+                put_calls.append((url, dict(payload or {})))
+                return 200, {"maintenance": False}
+            if url.endswith("/v1/completions"):
+                return 200, {"choices": [{"text": "back online!"}]}
+            if url.endswith("/api/v2/generate/text/submit"):
+                submits.append(payload)
+                return 200, {"reward": 1.0}
+            raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+        orig_wait = worker._stop_event.wait
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            if timeout is not None:
+                wait_delays.append(timeout)
+            return orig_wait(0.0)
+
+        with (
+            mock.patch.object(hw, "http_json_request", side_effect=fake_http),
+            mock.patch.object(hw.time, "monotonic", side_effect=lambda: next(clock_seq, 2000.0)),
+            mock.patch.object(worker._stop_event, "wait", side_effect=fake_wait),
+        ):
+            rc = worker.run(once=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(worker.completed_jobs, 1)
+        self.assertEqual(worker.faulted_jobs, 0)
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["id"], "job-after-maint")
+        self.assertEqual(submits[0]["generation"], "back online!")
+
+        # Exponential maintenance backoff: 60s, 120s, 240s
+        self.assertEqual(wait_delays[:3], [60.0, 120.0, 240.0])
+
+        # worker_id resolved once and cached; PUT called twice (hit 2 skipped by cooldown)
+        self.assertEqual(find_user_calls, 1)
+        self.assertEqual(worker._worker_id, "wid-target")
+        self.assertEqual(len(put_calls), 2)
+        self.assertEqual(put_calls[0][1], {"maintenance": False})
+        self.assertEqual(put_calls[1][1], {"maintenance": False})
+
+        joined_logs = "\n".join(log_buf.messages)
+        self.assertNotIn("Fatal", joined_logs)
+        self.assertIn("cooldown active", joined_logs)
+
+    def test_run_does_not_auto_clear_manual_maintenance_and_respects_hourly_cap(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-manual-key",
+            worker_name="manual-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=4096,
+            threads=1,
+            poll_interval=0.01,
+        )
+        logger, _ = self._make_logger("secret-manual-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        pop_count = 0
+        put_calls = 0
+
+        def fake_http_manual(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            nonlocal pop_count, put_calls
+            if url.endswith("/api/v2/generate/text/pop"):
+                pop_count += 1
+                if pop_count <= 2:
+                    raise hw.WorkerMaintenanceError(
+                        "HTTP 403: WorkerMaintenance manual pause",
+                        auto_triggered=False,
+                    )
+                worker.request_stop()
+                return 200, {"id": None}
+            if method == "PUT":
+                put_calls += 1
+            raise AssertionError(f"Should not call {method} {url} during manual maintenance")
+
+        with (
+            mock.patch.object(hw, "http_json_request", side_effect=fake_http_manual),
+            mock.patch.object(worker._stop_event, "wait", return_value=False),
+        ):
+            rc = worker.run(once=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(pop_count, 3)
+        self.assertEqual(put_calls, 0)
+
+        # Also verify once=True exits cleanly with code 0 on WorkerMaintenanceError
+        worker_once = hw.HordeWorker(cfg, logger=logger)
+        with mock.patch.object(
+            hw,
+            "http_json_request",
+            side_effect=hw.WorkerMaintenanceError("HTTP 403: WorkerMaintenance", auto_triggered=True),
+        ):
+            self.assertEqual(worker_once.run(once=True), 0)
+
+        # Verify hourly cap (AUTO_MAINTENANCE_MAX_PER_HOUR = 3)
+        worker_cap = hw.HordeWorker(cfg, logger=logger)
+        worker_cap._worker_id = "wid-cap"
+        cap_puts = 0
+
+        def fake_put(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            nonlocal cap_puts
+            if method == "PUT":
+                cap_puts += 1
+                return 200, {"maintenance": False}
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        # 4 attempts spaced 400s apart within 1 hour: first 3 succeed, 4th blocked; 5th after >3600s succeeds
+        times = iter([1000.0, 1400.0, 1800.0, 2200.0, 4700.0])
+        with (
+            mock.patch.object(hw, "http_json_request", side_effect=fake_put),
+            mock.patch.object(hw.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            self.assertTrue(worker_cap._try_clear_auto_maintenance())
+            self.assertTrue(worker_cap._try_clear_auto_maintenance())
+            self.assertTrue(worker_cap._try_clear_auto_maintenance())
+            self.assertFalse(worker_cap._try_clear_auto_maintenance())
+            self.assertTrue(worker_cap._try_clear_auto_maintenance())
+        self.assertEqual(cap_puts, 4)
+
+    def test_try_clear_auto_maintenance_failed_attempts_consume_cooldown_and_hourly_limit(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-fail-rl",
+            worker_name="rl-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=4096,
+            threads=1,
+        )
+        logger, _ = self._make_logger("secret-fail-rl")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        http_calls = 0
+
+        def always_fail(url: str, **_kwargs):
+            nonlocal http_calls
+            http_calls += 1
+            raise hw.RetryableHttpError("HTTP 503: unavailable", status_code=503)
+
+        # t=1000: fails (consumes slot 1)
+        # t=1100: within 300s cooldown -> skipped (no HTTP call)
+        # t=1400: fails (consumes slot 2)
+        # t=1800: fails (consumes slot 3)
+        # t=2200: hourly cap (3/h) reached -> skipped (no HTTP call)
+        times = iter([1000.0, 1100.0, 1400.0, 1800.0, 2200.0])
+        with (
+            mock.patch.object(hw, "http_json_request", side_effect=always_fail),
+            mock.patch.object(hw.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertFalse(worker._try_clear_auto_maintenance())
+
+        self.assertEqual(http_calls, 3)
+
+    def test_try_clear_auto_maintenance_invalidates_worker_id_on_404_and_reresolves(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-404-key",
+            worker_name="reborn-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=4096,
+            threads=1,
+        )
+        logger, _ = self._make_logger("secret-404-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+        worker._worker_id = "stale-wid"
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_http(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            calls.append((method, url))
+            if method == "PUT" and url.endswith("/api/v2/workers/stale-wid"):
+                # First call: transient 503 should NOT invalidate cached worker_id
+                if len(calls) == 1:
+                    raise hw.RetryableHttpError("HTTP 503 from /workers/stale-wid", status_code=503)
+                # Second call: non-transient 404 MUST invalidate cached worker_id
+                raise RuntimeError("HTTP 404 from /workers/stale-wid: Worker not found")
+            if method == "GET" and url.endswith("/api/v2/find_user"):
+                return 200, {"worker_ids": ["fresh-wid"]}
+            if method == "GET" and url.endswith("/api/v2/workers/fresh-wid"):
+                return 200, {"id": "fresh-wid", "name": "reborn-worker"}
+            if method == "PUT" and url.endswith("/api/v2/workers/fresh-wid"):
+                self.assertEqual(payload, {"maintenance": False})
+                return 200, {"maintenance": False}
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        times = iter([1000.0, 1400.0, 1800.0])
+        with (
+            mock.patch.object(hw, "http_json_request", side_effect=fake_http),
+            mock.patch.object(hw.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            # 1. Transient 503 keeps _worker_id cached
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertEqual(worker._worker_id, "stale-wid")
+
+            # 2. HTTP 404 invalidates _worker_id
+            self.assertFalse(worker._try_clear_auto_maintenance())
+            self.assertIsNone(worker._worker_id)
+
+            # 3. Next attempt re-resolves via /find_user and succeeds on fresh-wid
+            self.assertTrue(worker._try_clear_auto_maintenance())
+            self.assertEqual(worker._worker_id, "fresh-wid")
+
+        self.assertEqual(
+            calls,
+            [
+                ("PUT", "https://aihorde.net/api/v2/workers/stale-wid"),
+                ("PUT", "https://aihorde.net/api/v2/workers/stale-wid"),
+                ("GET", "https://aihorde.net/api/v2/find_user"),
+                ("GET", "https://aihorde.net/api/v2/workers/fresh-wid"),
+                ("PUT", "https://aihorde.net/api/v2/workers/fresh-wid"),
+            ],
+        )
+
+    def test_truncate_prompt_left_chatml_boundary_alignment(self) -> None:
+        chatml_prompt = (
+            "<|im_start|>system\nYou are a helpful roleplay partner.<|im_end|>\n"
+            "<|im_start|>user\nFirst old message with lots of context.<|im_end|>\n"
+            "<|im_start|>assistant\nFirst old reply from the assistant.<|im_end|>\n"
+            "<|im_start|>user\nLatest question here?<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+        # Cut mid-way through the first assistant reply -> should align cleanly to <|im_start|>user
+        target = 85
+        res = hw.truncate_prompt_left(chatml_prompt, target)
+        self.assertTrue(res.startswith("<|im_start|>user\nLatest question here?"))
+        self.assertLessEqual(len(res), target)
+        self.assertFalse(res.startswith("<|im_end|>"))
+
+        # Case with no <|im_start|> in tail, only a leading orphan <|im_end|>
+        orphan_end_prompt = (
+            "<|im_start|>user\n" + ("A" * 100) + "<|im_end|>\nTrailing continuation text that stays"
+        )
+        res_orphan = hw.truncate_prompt_left(orphan_end_prompt, 50)
+        self.assertNotIn("<|im_end|>", res_orphan)
+        self.assertTrue(res_orphan.startswith("Trailing continuation"))
+        self.assertLessEqual(len(res_orphan), 50)
+
+    def test_legacy_completion_exhausting_max_truncation_retries_submits_faulted(self) -> None:
+        cfg = hw.WorkerConfig(
+            backend_url="http://127.0.0.1:8080",
+            horde_url="https://aihorde.net",
+            api_key="secret-exhaust-key",
+            worker_name="exhaust-worker",
+            horde_model="Nanbeige/Nanbeige4.3-3B",
+            max_length=64,
+            max_context_length=64,
+            threads=1,
+            prompt_format="auto-chatml",
+        )
+        logger, _ = self._make_logger("secret-exhaust-key")
+        worker = hw.HordeWorker(cfg, logger=logger)
+
+        backend_calls = 0
+        submits: list[dict[str, Any]] = []
+
+        def fake_http(url: str, *, payload=None, **_kwargs):
+            nonlocal backend_calls
+            if url.endswith("/v1/completions"):
+                backend_calls += 1
+                raise RuntimeError(
+                    "HTTP 400 from http://127.0.0.1:8080/v1/completions: prompt exceeds max_seq context"
+                )
+            if url.endswith("/api/v2/generate/text/submit"):
+                submits.append(payload)
+                return 200, {"reward": 0}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(hw, "http_json_request", side_effect=fake_http):
+            worker._slot_sem.acquire()
+            worker._process_job(
+                {
+                    "id": "job-exhaust-1",
+                    "payload": {"prompt": "word " * 300, "max_length": 32},
+                }
+            )
+
+        self.assertEqual(backend_calls, hw.MAX_PROMPT_TRUNCATE_RETRIES + 1)
+        self.assertEqual(worker.completed_jobs, 0)
+        self.assertEqual(worker.faulted_jobs, 1)
+        self.assertEqual(
+            submits,
+            [{"id": "job-exhaust-1", "generation": "", "state": "faulted"}],
+        )
+
+    def test_truncate_prompt_left_chatml_single_long_user_turn_preserves_body(self) -> None:
+        long_chatml = (
+            "<|im_start|>user\n"
+            + ("hola mundo " * 3000)
+            + "<|im_end|>\n<|im_start|>assistant\n"
+        )
+        res = hw.truncate_prompt_left(long_chatml, 2000)
+        self.assertLessEqual(len(res), 2000)
+        self.assertTrue(res.endswith("<|im_end|>\n<|im_start|>assistant\n"))
+        user_body = res[: -len("<|im_end|>\n<|im_start|>assistant\n")]
+        self.assertGreaterEqual(len(user_body), 1500)
+        self.assertIn("hola mundo", user_body)
+
 if __name__ == "__main__":
     unittest.main()

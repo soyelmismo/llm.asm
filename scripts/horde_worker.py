@@ -39,6 +39,14 @@ VALID_CHAT_FINISH_REASONS = frozenset({"stop", "length", "tool_calls"})
 OVERFLOW_CHARS_PER_TOKEN_UPPER = 5
 DEFAULT_PROGRESS_INTERVAL = 1.0
 DEFAULT_PROGRESS_RETRY_DELAY = 0.5
+PROMPT_PRETRIM_CHARS_PER_TOKEN = 6
+PROMPT_RETRY_JUMP_CHARS_PER_TOKEN = 3
+PROMPT_TRUNCATE_SHRINK_FACTOR = 0.75
+MAX_PROMPT_TRUNCATE_RETRIES = 8
+MAINTENANCE_BACKOFF_BASE = 60.0
+MAINTENANCE_BACKOFF_MAX = 300.0
+AUTO_MAINTENANCE_COOLDOWN_SECONDS = 300.0
+AUTO_MAINTENANCE_MAX_PER_HOUR = 3
 _OVERFLOW_ERROR_KEYWORDS = (
     "context",
     "overflow",
@@ -59,6 +67,14 @@ _USER_ROLES = frozenset({"user", "human", "you"})
 
 class FatalAuthError(RuntimeError):
     """Raised when AI Horde rejects the API key (HTTP 401/403)."""
+
+
+class WorkerMaintenanceError(RuntimeError):
+    """Raised when AI Horde reports the worker is in maintenance mode (HTTP 403)."""
+
+    def __init__(self, message: str, auto_triggered: bool = False) -> None:
+        super().__init__(message)
+        self.auto_triggered: bool = bool(auto_triggered)
 
 
 class RetryableHttpError(RuntimeError):
@@ -271,11 +287,31 @@ def http_json_request(
                 err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 err_body = ""
-            err_body = mask_secret(err_body, secret_to_mask)[:300]
+            raw_err_body = mask_secret(err_body, secret_to_mask)
+            err_body = raw_err_body[:300]
             retry_after = _parse_retry_after(exc.headers)
         finally:
             exc.close()
         msg = f"HTTP {status} from {mask_secret(url, secret_to_mask)}: {err_body}"
+        if status == 403:
+            rc = ""
+            if raw_err_body.strip():
+                try:
+                    err_json = json.loads(raw_err_body)
+                    if isinstance(err_json, dict):
+                        rc = str(err_json.get("rc") or "")
+                except json.JSONDecodeError:
+                    rc = ""
+            err_lower = raw_err_body.lower()
+            if (
+                rc == "WorkerMaintenance"
+                or "workermaintenance" in err_lower
+                or "maintenance mode" in err_lower
+            ):
+                auto_triggered = "dropping too many jobs" in err_lower
+                raise WorkerMaintenanceError(
+                    msg, auto_triggered=auto_triggered
+                ) from None
         if status in (401, 403):
             raise FatalAuthError(msg) from None
         if status == 429 or status >= 500:
@@ -489,6 +525,54 @@ def _merge_stop_sequences(
             if len(merged) >= MAX_STOP_SEQUENCES:
                 break
     return merged
+
+
+def truncate_prompt_left(prompt: str, target_chars: int) -> str:
+    """Keep the rightmost target_chars of prompt, snapping to a clean ChatML/newline/space boundary."""
+    if not prompt:
+        return ""
+    if target_chars <= 0:
+        return prompt[-1:]
+    if len(prompt) <= target_chars:
+        return prompt
+
+    tail = prompt[-target_chars:]
+    snap_window = min(256, max(1, target_chars // 10))
+
+    if "<|im_start|>" in prompt or "<|im_end|>" in prompt:
+        start_idx = tail.find("<|im_start|>")
+        if start_idx == 0:
+            return tail
+        if start_idx > 0:
+            candidate = tail[start_idx:]
+            nl = candidate.find("\n")
+            if (
+                (start_idx < snap_window or len(candidate) >= target_chars // 2)
+                and nl != -1
+                and candidate[nl + 1 :].strip() != ""
+            ):
+                return candidate
+        end_idx = tail.find("<|im_end|>")
+        if end_idx != -1 and end_idx < snap_window:
+            candidate = tail[end_idx + len("<|im_end|>") :].lstrip("\r\n")
+            if candidate.strip():
+                return candidate
+
+    prefix = tail[:snap_window]
+
+    nl_idx = prefix.find("\n")
+    if nl_idx != -1:
+        candidate = tail[nl_idx + 1 :]
+        if candidate.strip():
+            return candidate
+
+    sp_idx = prefix.find(" ")
+    if sp_idx != -1:
+        candidate = tail[sp_idx + 1 :]
+        if candidate.strip():
+            return candidate
+
+    return tail
 
 
 def map_horde_job_to_completion(
@@ -732,6 +816,8 @@ class HordeWorker:
         self._stats_lock = threading.Lock()
         self.completed_jobs = 0
         self.faulted_jobs = 0
+        self._worker_id: str | None = None
+        self._auto_maint_timestamps: list[float] = []
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -797,6 +883,181 @@ class HordeWorker:
         return "http 400" in msg_lower and any(
             kw in msg_lower for kw in _OVERFLOW_ERROR_KEYWORDS
         )
+
+    def _infer_prompt_with_truncation(
+        self, job_id: str, job_payload: dict[str, Any]
+    ) -> tuple[CompletionResult, int]:
+        raw_prompt = str(job_payload.get("prompt") or "")
+        orig_chars = len(raw_prompt)
+        cur_prompt = raw_prompt
+        truncated = False
+
+        pretrim_limit = self.cfg.max_context_length * PROMPT_PRETRIM_CHARS_PER_TOKEN
+        if len(cur_prompt) > pretrim_limit:
+            cur_prompt = truncate_prompt_left(cur_prompt, pretrim_limit)
+            truncated = len(cur_prompt) < orig_chars
+
+        for attempt in range(MAX_PROMPT_TRUNCATE_RETRIES + 1):
+            attempt_payload = dict(job_payload)
+            attempt_payload["prompt"] = cur_prompt
+            comp_req, seed = map_horde_job_to_completion(
+                attempt_payload,
+                self.cfg.max_length,
+                prompt_format=self.cfg.prompt_format,
+                enable_thinking=self.cfg.enable_thinking,
+            )
+            try:
+                comp_res = self.generate_completion(comp_req)
+            except BackendError as exc:
+                if not self._is_overflow_error_text(str(exc)):
+                    raise
+                if attempt >= MAX_PROMPT_TRUNCATE_RETRIES or len(cur_prompt) <= 1:
+                    raise
+                jump_limit = (
+                    self.cfg.max_context_length * PROMPT_RETRY_JUMP_CHARS_PER_TOKEN
+                )
+                if attempt == 0 and len(cur_prompt) > jump_limit:
+                    next_chars = jump_limit
+                else:
+                    next_chars = max(
+                        1,
+                        min(
+                            len(cur_prompt) - 1,
+                            int(len(cur_prompt) * PROMPT_TRUNCATE_SHRINK_FACTOR),
+                        ),
+                    )
+                new_prompt = truncate_prompt_left(cur_prompt, next_chars)
+                if len(new_prompt) >= len(cur_prompt):
+                    new_prompt = cur_prompt[-(len(cur_prompt) - 1) :]
+                self.log.warning(
+                    "Job %s prompt overflow on attempt %d/%d (%d -> %d chars); retrying after left-truncation",
+                    job_id,
+                    attempt + 1,
+                    MAX_PROMPT_TRUNCATE_RETRIES + 1,
+                    len(cur_prompt),
+                    len(new_prompt),
+                )
+                cur_prompt = new_prompt
+                truncated = True
+                continue
+
+            if truncated or attempt > 0:
+                self.log.warning(
+                    "Job %s succeeded after left-truncating prompt (%d -> %d chars, attempts=%d)",
+                    job_id,
+                    orig_chars,
+                    len(cur_prompt),
+                    attempt + 1,
+                )
+            return comp_res, seed
+
+        raise BackendError("Exhausted prompt truncation retries")
+
+    def _try_clear_auto_maintenance(self) -> bool:
+        if self._stop_event.is_set():
+            return False
+        now = time.monotonic()
+        self._auto_maint_timestamps = [
+            ts for ts in self._auto_maint_timestamps if (now - ts) < 3600.0
+        ]
+        if self._auto_maint_timestamps:
+            since_last = now - self._auto_maint_timestamps[-1]
+            if since_last < AUTO_MAINTENANCE_COOLDOWN_SECONDS:
+                self.log.warning(
+                    "Skipping auto-maintenance clear for '%s': cooldown active (%.0fs remaining)",
+                    self.cfg.worker_name,
+                    AUTO_MAINTENANCE_COOLDOWN_SECONDS - since_last,
+                )
+                return False
+        if len(self._auto_maint_timestamps) >= AUTO_MAINTENANCE_MAX_PER_HOUR:
+            self.log.warning(
+                "Skipping auto-maintenance clear for '%s': hourly limit (%d/h) reached",
+                self.cfg.worker_name,
+                AUTO_MAINTENANCE_MAX_PER_HOUR,
+            )
+            return False
+
+        # Consume rate-limit slot before issuing any HTTP requests so failed attempts also respect limits
+        self._auto_maint_timestamps.append(now)
+
+        base = self.cfg.horde_url.rstrip("/")
+        try:
+            if self._worker_id is None:
+                _, user_info = http_json_request(
+                    f"{base}/api/v2/find_user",
+                    method="GET",
+                    headers=self._horde_headers,
+                    timeout=15.0,
+                    secret_to_mask=self.cfg.api_key,
+                )
+                worker_ids = (
+                    user_info.get("worker_ids") if isinstance(user_info, dict) else None
+                )
+                if isinstance(worker_ids, list):
+                    for wid in worker_ids:
+                        if self._stop_event.is_set():
+                            return False
+                        if not wid:
+                            continue
+                        try:
+                            _, w_info = http_json_request(
+                                f"{base}/api/v2/workers/{wid}",
+                                method="GET",
+                                headers=self._horde_headers,
+                                timeout=15.0,
+                                secret_to_mask=self.cfg.api_key,
+                            )
+                        except Exception as exc:
+                            self.log.warning(
+                                "Failed to inspect worker %s while resolving '%s': %s",
+                                wid,
+                                self.cfg.worker_name,
+                                mask_secret(str(exc), self.cfg.api_key),
+                            )
+                            continue
+                        if (
+                            isinstance(w_info, dict)
+                            and w_info.get("name") == self.cfg.worker_name
+                        ):
+                            self._worker_id = str(wid)
+                            break
+                if self._worker_id is None:
+                    self.log.warning(
+                        "Could not resolve worker_id for '%s' to clear auto-maintenance",
+                        self.cfg.worker_name,
+                    )
+                    return False
+
+            if self._stop_event.is_set():
+                return False
+
+            try:
+                http_json_request(
+                    f"{base}/api/v2/workers/{self._worker_id}",
+                    method="PUT",
+                    payload={"maintenance": False},
+                    headers=self._horde_headers,
+                    timeout=15.0,
+                    secret_to_mask=self.cfg.api_key,
+                )
+            except Exception as exc:
+                if not isinstance(exc, RetryableHttpError):
+                    self._worker_id = None
+                raise
+
+            self.log.warning(
+                "Cleared auto-triggered maintenance mode for worker '%s' (id=%s)",
+                self.cfg.worker_name,
+                self._worker_id,
+            )
+            return True
+        except Exception as exc:
+            self.log.warning(
+                "Failed to clear auto-maintenance for worker '%s': %s",
+                self.cfg.worker_name,
+                mask_secret(str(exc), self.cfg.api_key),
+            )
+            return False
 
     def post_chat_progress(
         self,
@@ -1492,13 +1753,9 @@ class HordeWorker:
                 return
             # Phase 1: local inference (on failure -> report faulted)
             try:
-                comp_req, seed = map_horde_job_to_completion(
-                    job_payload,
-                    self.cfg.max_length,
-                    prompt_format=self.cfg.prompt_format,
-                    enable_thinking=self.cfg.enable_thinking,
+                comp_res, seed = self._infer_prompt_with_truncation(
+                    job_id, job_payload
                 )
-                comp_res = self.generate_completion(comp_req)
                 text = comp_res.text
             except Exception as exc:
                 self.log.error(
@@ -1581,6 +1838,7 @@ class HordeWorker:
             prev_sigterm = signal.signal(signal.SIGTERM, _handle_sig)
 
         failures = 0
+        maint_hits = 0
         exit_code = 0
         futures: set[Future[None]] = set()
         executor = ThreadPoolExecutor(
@@ -1594,6 +1852,32 @@ class HordeWorker:
 
                 try:
                     job = self.pop_job()
+                except WorkerMaintenanceError as exc:
+                    self._slot_sem.release()
+                    maint_hits += 1
+                    self.log.warning(
+                        "Worker '%s' is in maintenance mode (auto_triggered=%s, hit=%d): %s",
+                        self.cfg.worker_name,
+                        exc.auto_triggered,
+                        maint_hits,
+                        mask_secret(str(exc), self.cfg.api_key),
+                    )
+                    if once:
+                        exit_code = 0
+                        break
+                    delay = min(
+                        MAINTENANCE_BACKOFF_MAX,
+                        MAINTENANCE_BACKOFF_BASE * (2 ** min(maint_hits - 1, 3)),
+                    )
+                    self.log.warning(
+                        "Backing off %.1fs while worker '%s' is in maintenance mode",
+                        delay,
+                        self.cfg.worker_name,
+                    )
+                    self._stop_event.wait(delay)
+                    if not self._stop_event.is_set() and exc.auto_triggered:
+                        self._try_clear_auto_maintenance()
+                    continue
                 except FatalAuthError as exc:
                     self._slot_sem.release()
                     self.log.error("Fatal AI Horde auth error: %s", exc)
@@ -1632,6 +1916,7 @@ class HordeWorker:
                     continue
 
                 failures = 0
+                maint_hits = 0
                 if job is None:
                     self._slot_sem.release()
                     if once:
