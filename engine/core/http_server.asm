@@ -2228,7 +2228,13 @@ srv_emit_sse_text_token:
 
 ; ============================================================================
 ; Internal: void srv_emit_sse_keepalive(Conn *c [rdi])
-; Emits ": keepalive\n\n" SSE comment and flushes socket (no-op if CONN_FREE).
+; Emits a valid OpenAI SSE data: heartbeat chunk and flushes the socket
+; (no-op if CONN_FREE or CONN_RESP_BUF == NULL).
+;   - Backpressure guard: if CONN_RESP_LEN >= SERVE_RESP_BUF_CAP / 2, skips
+;     appending and flushes directly to avoid saturating the response buffer.
+;   - Chat completions: data: {...,"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n
+;   - Legacy completions: data: {...,"choices":[{"index":0,"text":"","finish_reason":null}]}\n\n
+; Resets upstream proxy idle_chunk timers that ignore SSE ":" comments.
 ; ============================================================================
 srv_emit_sse_keepalive:
     push    rbx                         ; 1 push (8) + ret (8) = 16 -> 16B aligned
@@ -2239,13 +2245,43 @@ srv_emit_sse_keepalive:
     mov     rdi, [rbx + CONN_RESP_BUF]
     test    rdi, rdi
     jz      .ka_done
+
+    ; Backpressure guard: avoid growing response buffer past half capacity
     mov     rsi, [rbx + CONN_RESP_LEN]
+    cmp     rsi, SERVE_RESP_BUF_CAP / 2
+    jae     .ka_flush
+
+    cmp     dword [rbx + CONN_PARSED + SREQ_IS_COMPLETIONS], 0
+    jne     .ka_cmpl
+
+    ; Chat completions: emit empty-delta OpenAI SSE data chunk
+    mov     rdi, rbx
+    lea     rsi, [rel s_sse_keepalive]  ; valid pointer with len = 0
+    xor     edx, edx
+    call    srv_emit_sse_raw_delta
+    jmp     .ka_flush
+
+.ka_cmpl:
+    ; Legacy completions: emit empty-text OpenAI SSE data chunk
+    ; rdi = CONN_RESP_BUF, rsi = CONN_RESP_LEN already loaded
     mov     edx, SERVE_RESP_BUF_CAP
-    lea     rcx, [rel s_sse_keepalive]
-    mov     r8d, S_SSE_KEEPALIVE_LEN
-    call    buf_append_bytes
+    mov     rcx, rbx
+    call    srv_append_chunk_prefix
+    mov     rsi, rax
+
+    mov     rdi, [rbx + CONN_RESP_BUF]
+    mov     edx, SERVE_RESP_BUF_CAP
+    lea     rcx, [rel s_cmpl_text_open]
+    call    buf_append_cstr
+    mov     rsi, rax
+
+    mov     rdi, [rbx + CONN_RESP_BUF]
+    mov     edx, SERVE_RESP_BUF_CAP
+    lea     rcx, [rel s_sse_cmpl_null_end]
+    call    buf_append_cstr
     mov     [rbx + CONN_RESP_LEN], rax
 
+.ka_flush:
     mov     rdi, rbx
     call    srv_flush_conn
 .ka_done:

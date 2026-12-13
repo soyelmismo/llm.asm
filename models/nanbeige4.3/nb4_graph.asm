@@ -1002,10 +1002,11 @@ nb4_record_layers:
     ;   attn_mode == 3 (chunked prefill):
     ;     start_pos >= 65536             : flush every layer (1 layer/submit)
     ;     16384 <= start_pos < 65536     : flush every 2 layers (layer_idx & 1 == 1)
-    ;     B >= 64 || start_pos >= 2048   : flush every 4 layers (layer_idx & 3 == 3)
+    ;     8192  <= start_pos < 16384     : flush every 4 layers (layer_idx & 3 == 3)
+    ;     B >= 64 || start_pos >= 2048   : flush every 8 layers (layer_idx & 7 == 7)
     ;     B <  64 && start_pos <  2048   : no per-layer flush (flushed at loop 0 -> loop 1)
     ;   attn_mode != 3 (step_batch / mixed):
-    ;     B >= 32                        : flush every 4 layers (layer_idx & 3 == 3)
+    ;     B >= 32                        : flush every 8 layers (layer_idx & 7 == 7)
     ;     B <  32                        : no per-layer flush (preserves cacheable cmdbuf for B < 16)
     cmp     dword [rsp + 68], 3
     jne     .tdr_non_prefill
@@ -1015,14 +1016,22 @@ nb4_record_layers:
     jae     .do_layer_flush             ; every layer (1 layer/submit)
     cmp     eax, 16384
     jae     .tdr_every2                 ; every 2 layers
+    cmp     eax, 8192
+    jae     .tdr_every4                 ; every 4 layers
     cmp     dword [rsp + 56], 64        ; B >= 64?
-    jae     .tdr_every4                 ; every 4 layers
+    jae     .tdr_every8                 ; every 8 layers
     cmp     eax, 2048                   ; start_pos >= 2048?
-    jae     .tdr_every4                 ; every 4 layers
+    jae     .tdr_every8                 ; every 8 layers
     jmp     .no_layer_flush
 .tdr_non_prefill:
     cmp     dword [rsp + 56], 32        ; B >= 32 in step_batch?
     jb      .no_layer_flush
+.tdr_every8:
+    mov     eax, [rsp + 80]             ; layer_idx
+    and     eax, 7
+    cmp     eax, 7
+    jne     .no_layer_flush
+    jmp     .do_layer_flush
 .tdr_every4:
     mov     eax, [rsp + 80]             ; layer_idx
     and     eax, 3
