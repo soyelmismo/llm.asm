@@ -519,6 +519,9 @@ srv_alloc_conn:
     mov     qword [rax + CONN_PROMPT_TOK_LEN], 0
     mov     dword [rax + CONN_SLOT_ID], -1
     mov     dword [rax + CONN_UTF8_LEN], 0
+    mov     dword [rax + CONN_TSTREAM_STATE], 0
+    mov     qword [rax + CONN_TSTREAM_POS], 0
+    mov     qword [rax + CONN_TSTREAM_TC_OFF], 0
     ret
 .full:
     jmp     sys_close
@@ -549,6 +552,9 @@ srv_close_conn:
     mov     qword [rbx + CONN_RESP_LEN], 0
     mov     qword [rbx + CONN_RESP_SENT], 0
     mov     dword [rbx + CONN_UTF8_LEN], 0
+    mov     dword [rbx + CONN_TSTREAM_STATE], 0
+    mov     qword [rbx + CONN_TSTREAM_POS], 0
+    mov     qword [rbx + CONN_TSTREAM_TC_OFF], 0
     pop     rbx
     ret
 
@@ -1254,6 +1260,9 @@ srv_read_conn:
 
     mov     [rbx + CONN_PROMPT_TOK_LEN], rax
     mov     qword [rbx + CONN_RAW_GEN_LEN], 0
+    mov     dword [rbx + CONN_TSTREAM_STATE], 0
+    mov     qword [rbx + CONN_TSTREAM_POS], 0
+    mov     qword [rbx + CONN_TSTREAM_TC_OFF], 0
     inc     qword [rel g_srv_next_req_id]
     mov     rax, [rel g_srv_next_req_id]
     mov     [rbx + CONN_REQ_ID], rax
@@ -2289,6 +2298,407 @@ srv_emit_sse_keepalive:
     ret
 
 ; ============================================================================
+; Internal: void srv_emit_sse_chat_field(Conn *c [rdi], const char *bytes [rsi],
+;                                        uint64 len [rdx], uint32 is_reasoning [ecx])
+; Emits bytes[0..len) as OpenAI SSE chat.completion.chunk deltas in <=256B
+; chunks with UTF-8 carry (CONN_UTF8_BUF/LEN). Uses reasoning_content if
+; is_reasoning != 0, otherwise content. Flushes socket after each chunk and
+; stops immediately if CONN_STATE becomes CONN_FREE.
+; ============================================================================
+srv_emit_sse_chat_field:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 520                    ; 6 pushes (48) + 520 + ret (8) = 576 -> 16B aligned
+
+    mov     rbx, rdi                    ; Conn*
+    mov     r12, rsi                    ; cur_ptr
+    mov     r13, rdx                    ; rem_len
+    mov     ebp, ecx                    ; is_reasoning
+
+.cf_loop:
+    test    r13, r13
+    jz      .cf_done
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .cf_done
+
+    ; Clamp chunk_len to 256 bytes (256 + <=3 carry <= 512B stack buffer)
+    mov     r15, r13
+    cmp     r15, 256
+    jbe     .cf_chunk_ok
+    mov     r15, 256
+.cf_chunk_ok:
+    ; Copy pending UTF-8 carry bytes [0..carry_len) into [rsp]
+    mov     ecx, [rbx + CONN_UTF8_LEN]
+    cmp     ecx, 3
+    jbe     .cf_carry_ok
+    xor     ecx, ecx
+.cf_carry_ok:
+    xor     eax, eax
+.cf_cp_carry:
+    cmp     eax, ecx
+    jae     .cf_cp_carry_done
+    movzx   edx, byte [rbx + CONN_UTF8_BUF + rax]
+    mov     [rsp + rax], dl
+    inc     eax
+    jmp     .cf_cp_carry
+.cf_cp_carry_done:
+    ; Append chunk_len bytes from r12 into [rsp + rcx]
+    xor     eax, eax
+.cf_cp_chunk:
+    cmp     rax, r15
+    jae     .cf_cp_chunk_done
+    movzx   edx, byte [r12 + rax]
+    mov     [rsp + rcx], dl
+    inc     rcx
+    inc     rax
+    jmp     .cf_cp_chunk
+.cf_cp_chunk_done:
+    add     r12, r15
+    sub     r13, r15
+    mov     r15, rcx                    ; r15 = total_len
+
+    ; Trim incomplete UTF-8 tail and save remainder (0..3 bytes) into CONN_UTF8_BUF
+    mov     rdi, rsp
+    mov     rsi, r15
+    call    utf8_trim_incomplete_tail   ; rax = clean_len
+    mov     r14, rax                    ; r14 = clean_len
+    mov     rcx, r15
+    sub     rcx, r14                    ; rcx = rem_carry
+    cmp     rcx, 3
+    jbe     .cf_save_carry
+    xor     ecx, ecx
+.cf_save_carry:
+    mov     [rbx + CONN_UTF8_LEN], ecx
+    lea     rsi, [rsp + r14]
+    xor     eax, eax
+.cf_cp_rem:
+    cmp     eax, ecx
+    jae     .cf_cp_rem_done
+    movzx   edx, byte [rsi + rax]
+    mov     [rbx + CONN_UTF8_BUF + rax], dl
+    inc     eax
+    jmp     .cf_cp_rem
+.cf_cp_rem_done:
+    test    r14, r14
+    jz      .cf_loop
+
+    mov     r15, [rbx + CONN_RESP_BUF]
+    test    r15, r15
+    jz      .cf_done
+    mov     rsi, [rbx + CONN_RESP_LEN]
+
+    mov     rdi, r15
+    mov     edx, SERVE_RESP_BUF_CAP
+    mov     rcx, rbx
+    call    srv_append_chunk_prefix
+    mov     rsi, rax
+
+    mov     rdi, r15
+    mov     edx, SERVE_RESP_BUF_CAP
+    lea     rcx, [rel s_delta_content]
+    test    ebp, ebp
+    jz      .cf_field_open
+    lea     rcx, [rel s_delta_reasoning]
+.cf_field_open:
+    call    buf_append_cstr
+    mov     rsi, rax
+
+    mov     rdi, r15
+    mov     edx, SERVE_RESP_BUF_CAP
+    mov     rcx, rsp
+    mov     r8, r14
+    call    json_escape_append
+    mov     rsi, rax
+
+    mov     rdi, r15
+    mov     edx, SERVE_RESP_BUF_CAP
+    lea     rcx, [rel s_sse_quote_null_end]
+    call    buf_append_cstr
+    mov     [rbx + CONN_RESP_LEN], rax
+
+    mov     rdi, rbx
+    call    srv_flush_conn
+    jmp     .cf_loop
+
+.cf_done:
+    add     rsp, 520
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; Internal: void srv_stream_tools_step(Conn *c [rdi], KvSlot *slot [rsi])
+; Incremental streaming state machine for chat completions with has_tools != 0.
+; Streams <think>...</think> as delta.reasoning_content and normal text as
+; delta.content; switches to TOOL_BUF upon <tool_call> or <|tool_call>.
+; States: 0=INIT, 1=THINK, 2=TRIM_NL, 3=CONTENT, 4=TOOL_BUF.
+; ============================================================================
+srv_stream_tools_step:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6 pushes (48) + 8 + ret (8) = 64 -> 16B aligned
+
+    mov     rbx, rdi                    ; Conn*
+    mov     rbp, rsi                    ; KvSlot*
+    mov     r12, [rbx + CONN_RAW_GEN_BUF]
+    test    r12, r12
+    jz      .ts_ret
+    mov     r13, [rbx + CONN_RAW_GEN_LEN]
+    mov     r14, [rbx + CONN_TSTREAM_POS]
+    mov     r15d, [rbx + CONN_TSTREAM_STATE]
+
+.ts_loop:
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .ts_ret
+    cmp     r15d, 4
+    je      .ts_state_tool_buf
+
+    cmp     r14, r13
+    jae     .ts_ret
+
+    test    r15d, r15d
+    jz      .ts_state_init
+    cmp     r15d, 1
+    je      .ts_state_think
+    cmp     r15d, 2
+    je      .ts_state_trim_nl
+    cmp     r15d, 3
+    je      .ts_state_content
+    jmp     .ts_ret
+
+; --- STATE 0: INIT (detect leading "<think>", 7B) ---
+.ts_state_init:
+    mov     rax, r13
+    sub     rax, r14                    ; rem = len - pos
+    mov     rdx, rax
+    cmp     rdx, 7
+    jbe     .ts_init_clamped
+    mov     rdx, 7
+.ts_init_clamped:
+    lea     rsi, [rel s_tag_think_open]
+    lea     rdi, [r12 + r14]
+    xor     ecx, ecx
+.ts_init_cmp:
+    cmp     rcx, rdx
+    jae     .ts_init_matched
+    movzx   r8d, byte [rdi + rcx]
+    cmp     r8b, byte [rsi + rcx]
+    jne     .ts_init_to_content
+    inc     rcx
+    jmp     .ts_init_cmp
+.ts_init_matched:
+    cmp     rax, 7
+    jb      .ts_ret                     ; prefix of <think>, wait for more bytes
+    add     r14, 7
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     r15d, 1
+    mov     dword [rbx + CONN_TSTREAM_STATE], 1
+    jmp     .ts_loop
+.ts_init_to_content:
+    mov     r15d, 3
+    mov     dword [rbx + CONN_TSTREAM_STATE], 3
+    jmp     .ts_loop
+
+; --- STATE 1: THINK (emit reasoning_content until "</think>", 8B) ---
+.ts_state_think:
+    mov     rax, r14
+.ts_think_scan:
+    cmp     rax, r13
+    jae     .ts_think_scan_done
+    cmp     byte [r12 + rax], '<'
+    je      .ts_think_scan_done
+    inc     rax
+    jmp     .ts_think_scan
+.ts_think_scan_done:
+    cmp     rax, r14
+    je      .ts_think_at_lt
+    ; Emit [r14..rax) as reasoning_content
+    lea     rsi, [r12 + r14]
+    mov     rdx, rax
+    sub     rdx, r14
+    mov     r14, rax
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     rdi, rbx
+    mov     ecx, 1
+    call    srv_emit_sse_chat_field
+    jmp     .ts_loop
+
+.ts_think_at_lt:
+    mov     rax, r13
+    sub     rax, r14                    ; rem = len - pos
+    mov     rdx, rax
+    cmp     rdx, 8
+    jbe     .ts_think_clamped
+    mov     rdx, 8
+.ts_think_clamped:
+    lea     rsi, [rel s_tag_think_close]
+    lea     rdi, [r12 + r14]
+    xor     ecx, ecx
+.ts_think_cmp:
+    cmp     rcx, rdx
+    jae     .ts_think_matched
+    movzx   r8d, byte [rdi + rcx]
+    cmp     r8b, byte [rsi + rcx]
+    jne     .ts_think_emit_lt
+    inc     rcx
+    jmp     .ts_think_cmp
+.ts_think_matched:
+    cmp     rax, 8
+    jb      .ts_ret                     ; prefix of </think>, wait for more bytes
+    add     r14, 8
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     dword [rbx + CONN_UTF8_LEN], 0
+    mov     r15d, 2
+    mov     dword [rbx + CONN_TSTREAM_STATE], 2
+    jmp     .ts_loop
+.ts_think_emit_lt:
+    lea     rsi, [r12 + r14]
+    inc     r14
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     rdi, rbx
+    mov     edx, 1
+    mov     ecx, 1
+    call    srv_emit_sse_chat_field
+    jmp     .ts_loop
+
+; --- STATE 2: TRIM_NL (skip '\r' and '\n' after </think>) ---
+.ts_state_trim_nl:
+.ts_trim_loop:
+    cmp     r14, r13
+    jae     .ts_trim_wait
+    movzx   eax, byte [r12 + r14]
+    cmp     al, 10
+    je      .ts_trim_adv
+    cmp     al, 13
+    je      .ts_trim_adv
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     r15d, 3
+    mov     dword [rbx + CONN_TSTREAM_STATE], 3
+    jmp     .ts_loop
+.ts_trim_adv:
+    inc     r14
+    jmp     .ts_trim_loop
+.ts_trim_wait:
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    jmp     .ts_ret
+
+; --- STATE 3: CONTENT (emit content until "<tool_call>" 11B or "<|tool_call>" 12B) ---
+.ts_state_content:
+    mov     rax, r14
+.ts_cont_scan:
+    cmp     rax, r13
+    jae     .ts_cont_scan_done
+    cmp     byte [r12 + rax], '<'
+    je      .ts_cont_scan_done
+    inc     rax
+    jmp     .ts_cont_scan
+.ts_cont_scan_done:
+    cmp     rax, r14
+    je      .ts_cont_at_lt
+    ; Emit [r14..rax) as content
+    lea     rsi, [r12 + r14]
+    mov     rdx, rax
+    sub     rdx, r14
+    mov     r14, rax
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     rdi, rbx
+    xor     ecx, ecx
+    call    srv_emit_sse_chat_field
+    jmp     .ts_loop
+
+.ts_cont_at_lt:
+    mov     rax, r13
+    sub     rax, r14                    ; rem = len - pos
+    lea     rdi, [r12 + r14]
+
+    ; Check "<tool_call>" (11B)
+    mov     rdx, rax
+    cmp     rdx, 11
+    jbe     .ts_tc1_clamped
+    mov     rdx, 11
+.ts_tc1_clamped:
+    lea     rsi, [rel s_tag_tc_open1]
+    xor     ecx, ecx
+.ts_tc1_cmp:
+    cmp     rcx, rdx
+    jae     .ts_tc1_matched
+    movzx   r8d, byte [rdi + rcx]
+    cmp     r8b, byte [rsi + rcx]
+    jne     .ts_chk_tc2
+    inc     rcx
+    jmp     .ts_tc1_cmp
+.ts_tc1_matched:
+    cmp     rax, 11
+    jb      .ts_ret                     ; prefix of <tool_call>, wait for more bytes
+    jmp     .ts_enter_tool_buf
+
+.ts_chk_tc2:
+    ; Check "<|tool_call>" (12B)
+    mov     rdx, rax
+    cmp     rdx, 12
+    jbe     .ts_tc2_clamped
+    mov     rdx, 12
+.ts_tc2_clamped:
+    lea     rsi, [rel s_tag_tc_open2]
+    xor     ecx, ecx
+.ts_tc2_cmp:
+    cmp     rcx, rdx
+    jae     .ts_tc2_matched
+    movzx   r8d, byte [rdi + rcx]
+    cmp     r8b, byte [rsi + rcx]
+    jne     .ts_cont_emit_lt
+    inc     rcx
+    jmp     .ts_tc2_cmp
+.ts_tc2_matched:
+    cmp     rax, 12
+    jb      .ts_ret                     ; prefix of <|tool_call>, wait for more bytes
+
+.ts_enter_tool_buf:
+    mov     [rbx + CONN_TSTREAM_TC_OFF], r14
+    mov     dword [rbx + CONN_UTF8_LEN], 0
+    mov     dword [rbx + CONN_TSTREAM_STATE], 4
+    jmp     .ts_ret
+
+.ts_cont_emit_lt:
+    lea     rsi, [r12 + r14]
+    inc     r14
+    mov     [rbx + CONN_TSTREAM_POS], r14
+    mov     rdi, rbx
+    mov     edx, 1
+    xor     ecx, ecx
+    call    srv_emit_sse_chat_field
+    jmp     .ts_loop
+
+; --- STATE 4: TOOL_BUF (buffer tool call JSON, emit keepalive every 16 tokens) ---
+.ts_state_tool_buf:
+    test    qword [rbp + SLOT_GEN_COUNT], 15
+    jnz     .ts_ret
+    mov     rdi, rbx
+    call    srv_emit_sse_keepalive
+
+.ts_ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ; Internal: const char *srv_finish_reason_cstr(uint32 reason [edi]) -> rax
 ; ============================================================================
 srv_finish_reason_cstr:
@@ -2333,7 +2743,6 @@ srv_finish_slot:
     mov     edi, eax
     call    srv_kv_pool_export_slot
 .fin_after_export:
-    mov     dword [rbx + CONN_UTF8_LEN], 0
     mov     rdi, [rbx + CONN_RAW_GEN_BUF]
     mov     rsi, [rbx + CONN_RAW_GEN_LEN]
     call    utf8_trim_incomplete_tail
@@ -2348,9 +2757,41 @@ srv_finish_slot:
     cmp     dword [rbx + CONN_PARSED + SREQ_HAS_TOOLS], 0
     je      .sse_final_chunk
 
-    ; has_tools == 1: build assistant message JSON in scratch & emit as SSE delta
-    mov     rdi, [rbx + CONN_RAW_GEN_BUF]
+    ; has_tools == 1: finalize according to incremental tool-streaming state
+    mov     eax, [rbx + CONN_TSTREAM_STATE]
+    cmp     eax, 4                      ; TOOL_BUF
+    je      .sse_fin_tool_buf
+    cmp     eax, 2                      ; TRIM_NL
+    je      .sse_final_chunk
+
+    ; Flush any remaining buffered tail in INIT (0), THINK (1), or CONTENT (3)
+    mov     rcx, [rbx + CONN_TSTREAM_POS]
+    mov     rdx, [rbx + CONN_RAW_GEN_LEN]
+    cmp     rcx, rdx
+    jae     .sse_final_chunk
+    sub     rdx, rcx
+    mov     rsi, [rbx + CONN_RAW_GEN_BUF]
+    add     rsi, rcx
+    xor     ecx, ecx                    ; is_reasoning = 0 (INIT / CONTENT)
+    cmp     eax, 1                      ; THINK?
+    jne     .sse_fin_flush_field
+    mov     ecx, 1                      ; is_reasoning = 1
+.sse_fin_flush_field:
+    mov     rdi, rbx
+    call    srv_emit_sse_chat_field
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .sse_release_closed
+    jmp     .sse_final_chunk
+
+.sse_fin_tool_buf:
+    ; Parse & emit only the tail starting at CONN_TSTREAM_TC_OFF
+    mov     rax, [rbx + CONN_TSTREAM_TC_OFF]
     mov     rsi, [rbx + CONN_RAW_GEN_LEN]
+    cmp     rax, rsi
+    jae     .sse_final_chunk
+    sub     rsi, rax
+    mov     rdi, [rbx + CONN_RAW_GEN_BUF]
+    add     rdi, rax
     mov     edx, 1
     mov     rcx, [rel g_srv_body_scratch]
     xor     r8d, r8d
@@ -2366,6 +2807,7 @@ srv_finish_slot:
     call    srv_emit_sse_raw_delta
 
 .sse_final_chunk:
+    mov     dword [rbx + CONN_UTF8_LEN], 0
     mov     r14, [rbx + CONN_RESP_BUF]
     mov     rsi, [rbx + CONN_RESP_LEN]
     mov     rdi, r14
@@ -2423,7 +2865,14 @@ srv_finish_slot:
     call    srv_flush_conn
     jmp     .done
 
+.sse_release_closed:
+    mov     dword [rbp + SLOT_BUSY], 0
+    mov     dword [rbp + SLOT_CONN_IDX], -1
+    mov     dword [rbx + CONN_SLOT_ID], -1
+    jmp     .done
+
 .non_stream:
+    mov     dword [rbx + CONN_UTF8_LEN], 0
     mov     r14, [rel g_srv_body_scratch]
     xor     esi, esi
     cmp     dword [rbx + CONN_PARSED + SREQ_IS_COMPLETIONS], 0
@@ -3255,6 +3704,16 @@ srv_step_active_batch:
     jmp     .chk_len
 
 .chk_tools_keepalive:
+    cmp     dword [rbx + CONN_PARSED + SREQ_IS_COMPLETIONS], 0
+    jne     .chk_tools_ka_legacy
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    srv_stream_tools_step
+    cmp     dword [rbx + CONN_STATE], CONN_FREE
+    je      .proc_next
+    jmp     .chk_len
+
+.chk_tools_ka_legacy:
     test    qword [rbp + SLOT_GEN_COUNT], 15
     jnz     .chk_len
     mov     rdi, rbx
@@ -4147,6 +4606,11 @@ s_delta_role:       db '"role":"assistant"'
 s_delta_role_end:
 s_delta_open:       db '"delta":{', 0
 s_delta_content:    db '"delta":{"content":"', 0
+s_delta_reasoning:  db '"delta":{"reasoning_content":"', 0
+s_tag_think_open:   db '<think>'
+s_tag_think_close:  db '</think>'
+s_tag_tc_open1:     db '<tool_call>'
+s_tag_tc_open2:     db '<|tool_call>'
 s_cmpl_text_open:   db '"text":"', 0
 s_sse_null_end:     db '},"finish_reason":null}]}', 10, 10, 0
 s_sse_quote_null_end: db '"},"finish_reason":null}]}', 10, 10, 0

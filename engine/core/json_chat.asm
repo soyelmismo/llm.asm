@@ -894,7 +894,7 @@ j_parse_common_opts:
     mov     [r14 + SREQ_MAX_TOKENS], eax
 
 .chk_temp:
-    ; 3. "temperature" (clamp 0.0 .. 5.0)
+    ; 3. "temperature" (linear map [0.0, 1.0] -> [0.1, 0.5]; default 0.0f if omitted)
     mov     rdi, r12
     mov     rsi, r13
     lea     rdx, [rel k_temperature]
@@ -907,7 +907,9 @@ j_parse_common_opts:
     test    edx, edx
     jz      .chk_top_p
     maxss   xmm0, [rel f32_0]
-    minss   xmm0, [rel f32_5]
+    minss   xmm0, [rel f32_1]
+    mulss   xmm0, [rel f32_0_4]
+    addss   xmm0, [rel f32_0_1]
     movss   [r14 + SREQ_TEMPERATURE], xmm0
 
 .chk_top_p:
@@ -2466,6 +2468,8 @@ f64_0_1:            dq 0x3FB999999999999A   ; 0.1
 align 4
 f32_0:              dd 0x00000000           ; 0.0f
 f32_0_01:           dd 0x3C23D70A           ; 0.01f
+f32_0_1:            dd 0x3DCCCCCD           ; 0.1f
+f32_0_4:            dd 0x3ECCCCCD           ; 0.4f
 f32_1:              dd 0x3F800000           ; 1.0f
 f32_2:              dd 0x40000000           ; 2.0f
 f32_5:              dd 0x40A00000           ; 5.0f

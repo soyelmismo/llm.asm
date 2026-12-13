@@ -48,7 +48,7 @@ SREQ_PROMPT_LEN         equ 24          ; uint64 (bytes written to prompt_buf)
 SREQ_N_STOPS            equ 32          ; uint32 (0..4)
 SREQ_STOP_LENS          equ 36          ; uint32[4] (offsets 36, 40, 44, 48)
 SREQ_STOP_BUFS          equ 64          ; char[4][32] (128 bytes: offsets 64, 96, 128, 160; max 31B + NUL)
-SREQ_TEMPERATURE        equ 192         ; float32 (default 0.0, clamped 0.0..5.0)
+SREQ_TEMPERATURE        equ 192         ; float32 (default 0.0, normalized 0.1..0.5 when specified)
 SREQ_TOP_P              equ 196         ; float32 (default 0.95, clamped 0.01..1.0)
 SREQ_REP_PENALTY        equ 200         ; float32 (default 1.0, clamped 1.0..2.0)
 SREQ_TOP_K              equ 204         ; uint32  (default 0, >= 0)
@@ -60,6 +60,9 @@ SREQ_STRUCT_SIZE        equ 256
 ; --- ServeConn UTF-8 Carry Extension (offsets 400..411 inside 512B ServeConn) ---
 CONN_UTF8_BUF           equ 400         ; uint8[8] (carry buffer for split UTF-8 multibyte in SSE)
 CONN_UTF8_LEN           equ 408         ; uint32   (0..3 pending UTF-8 bytes)
+CONN_TSTREAM_STATE      equ 412         ; uint32   (0=INIT, 1=THINK, 2=TRIM_NL, 3=CONTENT, 4=TOOL_BUF)
+CONN_TSTREAM_POS        equ 416         ; uint64   (bytes already consumed/emitted from CONN_RAW_GEN_BUF)
+CONN_TSTREAM_TC_OFF     equ 424         ; uint64   (start offset of first <tool_call> / <|tool_call>)
 CONN_STRUCT_SIZE        equ 512         ; power-of-2 stride (shl 9)
 
 ; --- ServeSlot Sampling & Repetition-Penalty Extension (512B power-of-2 stride) ---
